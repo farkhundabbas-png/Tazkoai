@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Do NOT specify `version:` here — package.json declares `"packageManager": "pnpm@12.28.0"`
+      # Uses `"packageManager": "pnpm@12.28.0"` from package.json
       - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v4
@@ -43,15 +43,16 @@ jobs:
       - name: Install reproducible workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate Prisma client, push schema, apply native pgvector migration & seed
+      - name: Generate Prisma client & build entire monorepo
         run: |
           pnpm --filter @tazko/database run generate
-          pnpm --filter @tazko/database run push
-          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d tazko -v ON_ERROR_STOP=1 -f infrastructure/docker/migrate-pgvector.sql
-          pnpm --filter @tazko/database run seed
+          pnpm build
 
-      - name: Build entire monorepo (packages, API, worker, Next.js web)
-        run: pnpm build
+      - name: Push schema, apply native pgvector migration & seed synthetic workspaces
+        run: |
+          pnpm --filter @tazko/database run push
+          pnpm --filter @tazko/database exec prisma db execute --file ../../infrastructure/docker/migrate-pgvector.sql --schema prisma/schema.prisma
+          pnpm --filter @tazko/database run seed
 
       - name: Run Vitest unit, real PostgreSQL vertical-slice, native pgvector & security tests
         run: pnpm test
@@ -98,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Start PostgreSQL (pgvector), Redis & MinIO via Docker Compose
+      - name: Start PostgreSQL (pgvector), Redis & S3 (MinIO fork) via Docker Compose
         run: |
           docker compose up -d
           for i in $(seq 1 30); do
@@ -126,7 +127,7 @@ jobs:
 
           # Restart persistence verification
           docker compose restart postgres
-          for i in $(seq 1 20); do
+          for i in $(seq 20); do
             if docker compose exec -T postgres pg_isready -U postgres -d tazko > /dev/null 2>&1; then break; fi
             sleep 1
           done
