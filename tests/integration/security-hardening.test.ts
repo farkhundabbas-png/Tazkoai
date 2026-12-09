@@ -1,0 +1,365 @@
+import { createTazkoApp } from '../../apps/api/src/main.js';
+import type { NestFastifyApplication } from '@nestjs/platform-fastify';
+import { validateSafeExternalUrlWithDns } from '@tazko/security';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const RUN_DB_TESTS = process.env.TAZKO_RUN_INTEGRATION === '1';
+
+describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widget Hardening', () => {
+  let app: NestFastifyApplication;
+  let tokenA = '';
+  let wsA = '';
+  let emailA = '';
+  let tokenB = '';
+  let wsB = '';
+
+  beforeAll(async () => {
+    app = await createTazkoApp();
+    await app.init();
+    await app.getHttpAdapter().getInstance().ready();
+
+    const suffix = Date.now();
+    emailA = `sec_a_${suffix}@tazko.test`;
+    const regA = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        name: 'Tenant A Owner',
+        email: emailA,
+        password: 'StrongPassword!123',
+        workspaceName: `Tenant A ${suffix}`,
+        businessCategory: 'RETAIL_SHOP',
+      },
+    });
+    tokenA = regA.json().token;
+    wsA = regA.json().workspace.id;
+
+    const regB = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        name: 'Tenant B Owner',
+        email: `sec_b_${suffix}@tazko.test`,
+        password: 'StrongPassword!123',
+        workspaceName: `Tenant B ${suffix}`,
+        businessCategory: 'ONLINE_BRAND',
+      },
+    });
+    tokenB = regB.json().token;
+    wsB = regB.json().workspace.id;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('blocks DNS-rebinding SSRF to private and cloud metadata IPs', async () => {
+    const metaCheck = await validateSafeExternalUrlWithDns('https://evil.example.com/secret', async () => [
+      { address: '169.254.169.254' },
+    ]);
+    expect(metaCheck.safe).toBe(false);
+    expect(metaCheck.reason).toContain('blocked private/internal IP');
+
+    const rfc1918Check = await validateSafeExternalUrlWithDns('https://intranet.example.com', async () => [
+      { address: '10.0.0.5' },
+    ]);
+    expect(rfc1918Check.safe).toBe(false);
+
+    const publicCheck = await validateSafeExternalUrlWithDns('https://tazko.ai', async () => [
+      { address: '93.184.216.34' },
+    ]);
+    expect(publicCheck.safe).toBe(true);
+  });
+
+  it('enforces single-use password reset token under concurrent replay', async () => {
+    const reqReset = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/password-reset/request',
+      payload: { email: emailA },
+    });
+    expect(reqReset.statusCode).toBe(201);
+    const resetToken = reqReset.json().devResetToken as string;
+    expect(resetToken).toBeTruthy();
+
+    // Concurrent replay of the exact same token — exactly 1 must succeed!
+    const [r1, r2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/password-reset/confirm',
+        payload: { token: resetToken, newPassword: 'NewStrongPassword!456' },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/password-reset/confirm',
+        payload: { token: resetToken, newPassword: 'NewStrongPassword!789' },
+      }),
+    ]);
+
+    const codes = [r1.statusCode, r2.statusCode].sort();
+    expect(codes).toEqual([201, 400]);
+
+    // Re-login with new password to refresh tokenA (previous sessions were revoked!)
+    const oldSessionCheck = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/customers`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(oldSessionCheck.statusCode).toBe(401);
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: emailA, password: r1.statusCode === 201 ? 'NewStrongPassword!456' : 'NewStrongPassword!789' },
+    });
+    expect(loginRes.statusCode).toBe(201);
+    tokenA = loginRes.json().token;
+  });
+
+  it('enforces tenant isolation on object storage and rejects malicious MIME types', async () => {
+    const boundary = '----TazkoTestBoundary';
+    const goodPayload = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="file"; filename="receipt.txt"',
+      'Content-Type: text/plain',
+      '',
+      'Tenant A confidential receipt text',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+
+    const uploadRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/storage/upload/receipts`,
+      headers: {
+        authorization: `Bearer ${tokenA}`,
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      payload: goodPayload,
+    });
+    expect(uploadRes.statusCode).toBe(201);
+    const downloadUrl = uploadRes.json().upload.url as string;
+
+    // Tenant A can download
+    const okDownload = await app.inject({
+      method: 'GET',
+      url: downloadUrl,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(okDownload.statusCode).toBe(200);
+    expect(okDownload.body).toContain('Tenant A confidential receipt text');
+
+    // Tenant B MUST receive 403 Forbidden
+    const blockedDownload = await app.inject({
+      method: 'GET',
+      url: downloadUrl,
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(blockedDownload.statusCode).toBe(403);
+
+    // Malicious executable MIME type MUST be rejected with 400
+    const badPayload = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="file"; filename="malware.exe"',
+      'Content-Type: application/x-msdownload',
+      '',
+      'MZ-fake-binary',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+    const badUpload = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/storage/upload/media`,
+      headers: {
+        authorization: `Bearer ${tokenA}`,
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      payload: badPayload,
+    });
+    expect(badUpload.statusCode).toBe(400);
+  });
+
+  it('enforces tenant isolation and AI Firewall on Hybrid RAG Knowledge Base', async () => {
+    const createDoc = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        title: 'Secret Return Policy',
+        sourceType: 'POLICY',
+        content: 'UniqueTokenZebra99: Returns accepted within 14 days with original receipt.',
+      },
+    });
+    expect(createDoc.statusCode).toBe(201);
+
+    // Tenant A RAG search finds the document
+    const searchA = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge/search`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { query: 'UniqueTokenZebra99 returns policy' },
+    });
+    expect(searchA.statusCode).toBe(201);
+    expect(searchA.json().results.length).toBeGreaterThan(0);
+
+    // Tenant B RAG search MUST NOT see Tenant A's document
+    const searchB = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsB}/ai/knowledge/search`,
+      headers: { authorization: `Bearer ${tokenB}` },
+      payload: { query: 'UniqueTokenZebra99 returns policy' },
+    });
+    expect(searchB.statusCode).toBe(201);
+    expect(searchB.json().results).toHaveLength(0);
+
+    // Workspace AI Firewall disables RAG search with 403
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsA}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { aiEnabled: false },
+    });
+    const blockedRag = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge/search`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { query: 'UniqueTokenZebra99' },
+    });
+    expect(blockedRag.statusCode).toBe(403);
+
+    // Re-enable workspace AI
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsA}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { aiEnabled: true },
+    });
+  });
+
+  it('prevents non-super-admin role escalation to Platform Admin portal', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/overview',
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(res.statusCode).toBe(403);
+  });
+
+  it('maintains exact Khata ledger consistency under concurrent transactions & concurrent rider delivery', async () => {
+    const custRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/customers`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { name: 'Concurrent Khata Customer', phone: '+92 300 0000888' },
+    });
+    const custId = custRes.json().customer.id as string;
+
+    // Fire 5 simultaneous +100 CREDIT_SALE and 2 simultaneous -40 PAYMENT_COLLECTION => exact expected balance = 420.00!
+    const ops = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/v1/workspaces/${wsA}/khata/transactions`,
+          headers: { authorization: `Bearer ${tokenA}` },
+          payload: { customerId: custId, type: 'CREDIT_SALE', amount: 100, note: `Sale ${i}` },
+        }),
+      ),
+      ...Array.from({ length: 2 }, (_, i) =>
+        app.inject({
+          method: 'POST',
+          url: `/api/v1/workspaces/${wsA}/khata/transactions`,
+          headers: { authorization: `Bearer ${tokenA}` },
+          payload: { customerId: custId, type: 'PAYMENT_COLLECTION', amount: 40, note: `Pay ${i}` },
+        }),
+      ),
+    ];
+    const results = await Promise.all(ops);
+    expect(results.every((r) => r.statusCode === 201)).toBe(true);
+
+    const khataRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/khata`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    const updatedCust = khataRes.json().customers.find((c: { id: string }) => c.id === custId);
+    expect(Number(updatedCust.khataBalance)).toBe(420);
+
+    // Now test concurrent Rider Portal delivery completion: 3 simultaneous posts -> Khata must increase EXACTLY ONCE (+200 => 620)
+    const orderRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/orders`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        customerId: custId,
+        items: [{ name: 'Rice Bag', unit: 'bag', quantity: 1, unitPrice: 500 }],
+        confirmImmediately: true,
+      },
+    });
+    const orderId = orderRes.json().order.id as string;
+    const assignRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/orders/${orderId}/assign-rider`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {},
+    });
+    const riderToken = assignRes.json().riderToken as string;
+
+    const [d1, d2, d3] = await Promise.all([
+      app.inject({ method: 'POST', url: `/api/v1/rider/${riderToken}/complete`, payload: { paymentMode: 'PARTIAL_CASH_UDHAAR', cashCollected: 300 } }),
+      app.inject({ method: 'POST', url: `/api/v1/rider/${riderToken}/complete`, payload: { paymentMode: 'PARTIAL_CASH_UDHAAR', cashCollected: 300 } }),
+      app.inject({ method: 'POST', url: `/api/v1/rider/${riderToken}/complete`, payload: { paymentMode: 'PARTIAL_CASH_UDHAAR', cashCollected: 300 } }),
+    ]);
+
+    const nonReplays = [d1, d2, d3].filter((r) => r.json().idempotentReplay === false);
+    expect(nonReplays).toHaveLength(1);
+
+    const khataAfter = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/khata`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    const finalCust = khataAfter.json().customers.find((c: { id: string }) => c.id === custId);
+    expect(Number(finalCust.khataBalance)).toBe(620);
+  });
+
+  it('delivers live Website Chat widget messages without ever leaking internal team notes', async () => {
+    const visitorId = `vis_sec_${Date.now()}`;
+    const postRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/widget/${wsA}/messages`,
+      payload: { visitorId, name: 'Public Visitor', body: 'Hello from website!' },
+    });
+    expect(postRes.statusCode).toBe(201);
+
+    const convsRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/conversations`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    const conv = convsRes.json().conversations.find((c: { customer: { name: string } }) => c.customer.name === 'Public Visitor');
+    expect(conv).toBeTruthy();
+
+    // Agent writes a private internal note AND a public reply
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/conversations/${conv.id}/messages`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { body: 'SECRET INTERNAL NOTE DO NOT SHOW VISITOR', direction: 'NOTE' },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/conversations/${conv.id}/messages`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { body: 'Welcome! How can we help?', direction: 'OUTBOUND' },
+    });
+
+    const threadRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/widget/${wsA}/thread/${visitorId}`,
+    });
+    expect(threadRes.statusCode).toBe(200);
+    const texts = (threadRes.json().messages as Array<{ body: string }>).map((m) => m.body);
+    expect(texts).toContain('Hello from website!');
+    expect(texts).toContain('Welcome! How can we help?');
+    expect(texts.join(' ')).not.toContain('SECRET INTERNAL NOTE');
+  });
+});
