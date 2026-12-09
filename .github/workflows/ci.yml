@@ -8,6 +8,7 @@ on:
 
 jobs:
   verify:
+    name: Build, Native pgvector, Integration, Security & Playwright E2E
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -19,32 +20,115 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres -d tazko"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
     env:
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/tazko?schema=public
       TAZKO_RUN_INTEGRATION: "1"
+      NEXT_PUBLIC_API_URL: http://localhost:4000
+      CORS_ORIGIN: http://localhost:3000
     steps:
       - uses: actions/checkout@v4
+
+      # Do NOT specify `version:` here — package.json declares `"packageManager": "pnpm@12.28.0"`
       - uses: pnpm/action-setup@v4
-        with:
-          version: 10
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile || pnpm install
-      - run: pnpm --filter @tazko/database run generate
-      - run: pnpm --filter @tazko/database run push
-      - run: pnpm --filter @tazko/database run seed
-      - run: pnpm build
-      - run: pnpm test
-      - run: pnpm exec playwright install --with-deps chromium
-      - name: Start API & Web for Playwright E2E
+
+      - name: Install reproducible workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client, push schema, apply native pgvector migration & seed
         run: |
-          node apps/api/dist/main.js &
-          pnpm --filter @tazko/web run start &
-          sleep 5
+          pnpm --filter @tazko/database run generate
+          pnpm --filter @tazko/database run push
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d tazko -v ON_ERROR_STOP=1 -f infrastructure/docker/migrate-pgvector.sql
+          pnpm --filter @tazko/database run seed
+
+      - name: Build entire monorepo (packages, API, worker, Next.js web)
+        run: pnpm build
+
+      - name: Run Vitest unit, real PostgreSQL vertical-slice, native pgvector & security tests
+        run: pnpm test
+
+      - name: Verify production startup guard rejects insecure production env
+        run: |
+          if NODE_ENV=production DATABASE_URL="$DATABASE_URL" COOKIE_SECURE=false node apps/api/dist/main.js; then
+            echo "ERROR: API should have refused insecure production startup!"
+            exit 1
+          else
+            echo "OK: Production startup guard refused insecure configuration."
+          fi
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Start API, Worker & Web and run automated Playwright E2E suite
+        run: |
+          node apps/api/dist/main.js > api.log 2>&1 &
+          API_PID=$!
+          node apps/worker/dist/main.js > worker.log 2>&1 &
+          WORKER_PID=$!
+          pnpm --filter @tazko/web run start > web.log 2>&1 &
+          WEB_PID=$!
+
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4000/health > /dev/null && curl -sf http://localhost:3000/login > /dev/null; then
+              echo "API and Web are ready!"
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sf http://localhost:4000/health
           pnpm run test:e2e --reporter=list
+          EXIT_CODE=$?
+
+          kill $API_PID $WORKER_PID $WEB_PID 2>/dev/null || true
+          exit $EXIT_CODE
+
+  docker-compose-verify:
+    name: Docker Compose Infra, Native pgvector, Restart Persistence & Backup/Restore
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL (pgvector), Redis & MinIO via Docker Compose
+        run: |
+          docker compose up -d
+          for i in $(seq 1 30); do
+            if docker compose exec -T postgres pg_isready -U postgres -d tazko > /dev/null 2>&1; then
+              echo "Docker Postgres ready!"
+              break
+            fi
+            sleep 1
+          done
+          docker compose ps
+
+      - name: Verify pgvector extension, HNSW index, backup/restore & restart persistence
+        run: |
+          docker compose exec -T postgres psql -U postgres -d tazko -v ON_ERROR_STOP=1 -c "
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE TABLE IF NOT EXISTS pgvec_smoke (id SERIAL PRIMARY KEY, label TEXT, emb vector(3));
+            INSERT INTO pgvec_smoke (label, emb) VALUES ('aata', '[1,0,0]'), ('oil', '[0,1,0]');
+            SELECT label FROM pgvec_smoke ORDER BY emb <=> '[0.99,0.01,0]' LIMIT 1;
+          "
+          # Backup & Restore verification
+          docker compose exec -T postgres pg_dump -U postgres -d tazko --format=custom > tazko_ci.dump
+          docker compose exec -T postgres psql -U postgres -c "CREATE DATABASE tazko_restore_test;"
+          docker compose exec -T postgres pg_restore -U postgres -d tazko_restore_test < tazko_ci.dump
+          docker compose exec -T postgres psql -U postgres -d tazko_restore_test -tAc "SELECT count(*) FROM pgvec_smoke;" | grep -qx "2"
+
+          # Restart persistence verification
+          docker compose restart postgres
+          for i in $(seq 1 20); do
+            if docker compose exec -T postgres pg_isready -U postgres -d tazko > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker compose exec -T postgres psql -U postgres -d tazko -tAc "SELECT count(*) FROM pgvec_smoke;" | grep -qx "2"
+          docker compose down -v

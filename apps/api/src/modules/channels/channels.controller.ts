@@ -1,8 +1,8 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, HttpException, HttpStatus, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { CONNECTOR_REGISTRY, getConnector, type ConnectorCredentials } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
-import { decryptSecret, encryptSecret } from '@tazko/security';
+import { decryptSecret, encryptSecret, generateSecureToken } from '@tazko/security';
 import { getPlanEntitlements, type ChannelProvider } from '@tazko/shared';
 import { z } from 'zod';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
@@ -35,13 +35,38 @@ const ConfigureChannelSchema = z.object({
 @ApiTags('Channels & Webhooks')
 @Controller('api/v1')
 export class ChannelsController {
+  private readonly widgetRateBucket = new Map<string, { count: number; resetAt: number }>();
+  private readonly oauthStateStore = new Map<string, { workspaceId: string; provider: ChannelProvider; expiresAt: number }>();
+
   constructor(@Inject(RealtimeService) private readonly realtime: RealtimeService) {}
 
   @RequirePermission('inbox:read')
   @Get('workspaces/:workspaceId/channels')
   async listChannels(@Param('workspaceId') workspaceId: string) {
-    const stored = await prisma.channelConnection.findMany({ where: { workspaceId } });
+    const [stored, inboundAgg, outboundAgg, mediaAgg] = await Promise.all([
+      prisma.channelConnection.findMany({ where: { workspaceId } }),
+      prisma.message.groupBy({ by: ['provider'], where: { workspaceId, direction: 'INBOUND' }, _count: true }),
+      prisma.message.groupBy({ by: ['provider'], where: { workspaceId, direction: 'OUTBOUND', deliveryStatus: { in: ['SENT', 'DELIVERED', 'READ'] } }, _count: true }),
+      prisma.message.groupBy({ by: ['provider'], where: { workspaceId, contentType: { in: ['VOICE', 'IMAGE', 'DOCUMENT', 'RECEIPT'] } }, _count: true }),
+    ]);
+
     const byProvider = new Map(stored.map((c) => [c.provider, c]));
+    const inboundSet = new Set(inboundAgg.map((r) => r.provider));
+    const outboundSet = new Set(outboundAgg.map((r) => r.provider));
+    const mediaSet = new Set(mediaAgg.map((r) => r.provider));
+
+    const setupGuides: Record<ChannelProvider, string> = {
+      WHATSAPP: 'Meta Developers -> WhatsApp Business Cloud API -> Permanent System User Token + Phone Number ID + App Secret. Webhook: /api/v1/webhooks/whatsapp/<workspaceId>. 24h free reply window enforced.',
+      TELEGRAM: 'Message @BotFather -> /newbot -> enter Bot Token & random Webhook Secret. Respect Telegram Bot data & AI processing consent policies.',
+      WEBCHAT: 'First-party embeddable live chat widget — active out of the box. Copy the <iframe> snippet into your website.',
+      MESSENGER: 'Meta App -> Messenger Platform OAuth (requires pages_messaging permission & Meta App Review for live users).',
+      INSTAGRAM: 'Meta App -> Instagram Messaging API OAuth (requires Instagram Professional account & Meta App Review).',
+      GMAIL: 'Google Cloud OAuth 2.0 client (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET) with Gmail read/send scopes.',
+      OUTLOOK: 'Microsoft Entra ID Graph OAuth (MICROSOFT_CLIENT_ID / MICROSOFT_CLIENT_SECRET) with Mail.ReadWrite & Mail.Send scopes.',
+      SMS: 'Twilio Account SID, Auth Token & verified From Number.',
+      LINKEDIN: 'Official LinkedIn Partner Messaging API approval required (no unofficial scraping).',
+      X_DM: 'Official X Direct Messages API tier & approval required (no unofficial scraping).',
+    };
 
     const channels = Object.values(CONNECTOR_REGISTRY).map((connector) => {
       const dbRow = byProvider.get(connector.provider);
@@ -49,22 +74,105 @@ export class ChannelsController {
         dbRow?.status ??
         (connector.capabilities.requiresProviderApproval ? 'APPROVAL_REQUIRED' : 'NOT_CONFIGURED');
 
+      const connectionValidated = status === 'CONNECTED' && !dbRow?.sandboxMode;
+      const inboundVerified = inboundSet.has(connector.provider);
+      const outboundVerified = outboundSet.has(connector.provider);
+      const mediaVerified = mediaSet.has(connector.provider);
+
+      const verificationState =
+        status === 'APPROVAL_REQUIRED'
+          ? 'APPROVAL_REQUIRED'
+          : dbRow?.sandboxMode
+            ? 'SANDBOX_VERIFIED'
+            : connectionValidated && inboundVerified && outboundVerified
+              ? 'LIVE_VERIFIED'
+              : connectionValidated
+                ? 'CONNECTION_VALIDATED'
+                : 'NOT_CONFIGURED';
+
       return {
         provider: connector.provider,
         displayName: connector.displayName,
         slashCommand: connector.slashCommand,
         priority: connector.priority,
         capabilities: connector.capabilities,
+        setupGuide: setupGuides[connector.provider],
         status,
+        verificationState,
+        connectionValidated,
+        inboundVerified,
+        outboundVerified,
+        mediaVerified,
         accountLabel: dbRow?.accountLabel ?? null,
         sandboxMode: dbRow?.sandboxMode ?? false,
         lastHealthCheckAt: dbRow?.lastHealthCheckAt ?? null,
         lastError: dbRow?.lastError ?? null,
-        liveVerified: status === 'CONNECTED' && !dbRow?.sandboxMode,
+        liveVerified: verificationState === 'LIVE_VERIFIED',
       };
     });
 
     return { channels };
+  }
+
+  @RequirePermission('channels:manage')
+  @Get('workspaces/:workspaceId/channels/:provider/oauth/start')
+  async startOAuthFlow(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+  ) {
+    const provider = providerRaw.toUpperCase() as ChannelProvider;
+    const state = generateSecureToken(24);
+    const apiBase = process.env.PUBLIC_API_URL ?? `http://localhost:${process.env.API_PORT ?? 4000}`;
+    const redirectUri = `${apiBase}/api/v1/oauth/${provider.toLowerCase()}/callback`;
+
+    const envMap: Partial<Record<ChannelProvider, { clientIdEnv: string; authBase: string; scope: string }>> = {
+      MESSENGER: { clientIdEnv: 'META_APP_ID', authBase: 'https://www.facebook.com/v21.0/dialog/oauth', scope: 'pages_messaging,pages_show_list' },
+      INSTAGRAM: { clientIdEnv: 'META_APP_ID', authBase: 'https://www.facebook.com/v21.0/dialog/oauth', scope: 'instagram_basic,instagram_manage_messages' },
+      GMAIL: { clientIdEnv: 'GOOGLE_CLIENT_ID', authBase: 'https://accounts.google.com/o/oauth2/v2/auth', scope: 'https://www.googleapis.com/auth/gmail.modify' },
+      OUTLOOK: { clientIdEnv: 'MICROSOFT_CLIENT_ID', authBase: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize', scope: 'Mail.ReadWrite Mail.Send offline_access' },
+    };
+
+    const spec = envMap[provider];
+    if (!spec) {
+      throw new BadRequestException(`OAuth flow is not applicable for ${provider}; use credential configuration.`);
+    }
+    const clientId = process.env[spec.clientIdEnv];
+    if (!clientId) {
+      return {
+        configured: false,
+        provider,
+        missingEnv: spec.clientIdEnv,
+        redirectUri,
+        message: `Set ${spec.clientIdEnv} in server environment and register callback ${redirectUri} with provider.`,
+      };
+    }
+
+    this.oauthStateStore.set(state, { workspaceId, provider, expiresAt: Date.now() + 10 * 60 * 1000 });
+    const authorizeUrl = `${spec.authBase}?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(spec.scope)}&state=${encodeURIComponent(state)}`;
+    return { configured: true, provider, authorizeUrl, redirectUri };
+  }
+
+  @PublicRoute()
+  @Get('oauth/:provider/callback')
+  async handleOAuthCallback(
+    @Param('provider') providerRaw: string,
+    @Query('state') state?: string,
+    @Query('code') code?: string,
+  ) {
+    if (!state || !code) {
+      throw new BadRequestException('OAuth callback missing required state or code parameter');
+    }
+    const entry = this.oauthStateStore.get(state);
+    this.oauthStateStore.delete(state); // single-use CSRF state token!
+    if (!entry || entry.expiresAt < Date.now() || entry.provider !== providerRaw.toUpperCase()) {
+      throw new UnauthorizedException('Invalid or expired OAuth CSRF state token');
+    }
+    return {
+      ok: true,
+      workspaceId: entry.workspaceId,
+      provider: entry.provider,
+      message: 'OAuth authorization code verified; complete token exchange with configured client secret.',
+    };
   }
 
   @RequirePermission('channels:manage')
@@ -303,6 +411,22 @@ export class ChannelsController {
       }
     }
 
+    // Process delivery/read/failed status callbacks (e.g., Meta WhatsApp statuses[])
+    let statusesUpdated = 0;
+    if (connector.normalizeStatusWebhook) {
+      const statusEvents = connector.normalizeStatusWebhook(payload);
+      for (const st of statusEvents) {
+        const res = await prisma.message.updateMany({
+          where: { workspaceId, provider, providerMessageId: st.providerMessageId },
+          data: {
+            deliveryStatus: st.status,
+            ...(st.errorMessage ? { metadata: { providerStatusError: st.errorMessage } } : {}),
+          },
+        });
+        statusesUpdated += res.count;
+      }
+    }
+
     const events = connector.normalizeInboundWebhook(payload);
     const ingestedMessageIds: string[] = [];
 
@@ -435,7 +559,7 @@ export class ChannelsController {
       });
     }
 
-    return { ok: true, received: events.length, ingested: ingestedMessageIds.length, messageIds: ingestedMessageIds };
+    return { ok: true, received: events.length, ingested: ingestedMessageIds.length, statusesUpdated, messageIds: ingestedMessageIds };
   }
 
   // ============================================================================
@@ -469,13 +593,26 @@ export class ChannelsController {
   ) {
     const data = z
       .object({
-        visitorId: z.string().min(3).max(120),
+        visitorId: z.string().regex(/^[a-zA-Z0-9_-]{3,80}$/, 'Invalid visitorId format'),
         name: z.string().min(1).max(100).optional(),
         phone: z.string().max(32).optional(),
         email: z.string().email().optional(),
         body: z.string().min(1).max(2000),
       })
       .parse(body);
+
+    // Public Webchat abuse guard: max 20 messages per minute per workspace+visitor
+    const rateKey = `${workspaceId}:${data.visitorId}`;
+    const now = Date.now();
+    const bucket = this.widgetRateBucket.get(rateKey);
+    if (bucket && bucket.resetAt > now) {
+      if (bucket.count >= 20) {
+        throw new HttpException('Rate limit exceeded for live chat widget (max 20 msgs/min)', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      bucket.count++;
+    } else {
+      this.widgetRateBucket.set(rateKey, { count: 1, resetAt: now + 60_000 });
+    }
 
     const conn = await prisma.channelConnection.findUnique({
       where: { workspaceId_provider: { workspaceId, provider: 'WEBCHAT' } },

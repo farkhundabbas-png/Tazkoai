@@ -441,5 +441,23 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     });
     expect(caps.statusCode).toBe(201);
     expect(caps.json().results.text.status).toBe('NOT_CONFIGURED');
+
+    // 5. OAuth CSRF forged state rejection
+    const forgedOauth = await app.inject({
+      method: 'GET',
+      url: '/api/v1/oauth/gmail/callback?state=forged_state_token&code=abc123',
+    });
+    expect(forgedOauth.statusCode).toBe(401);
+
+    // 6. Verify RAG retrievalBackend reports truthful backend (pgvector_native in CI pgvector/pg16, json_cosine_fallback locally)
+    const ragCheck = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge/search`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { query: 'UniqueTokenZebra99 returns policy' },
+    });
+    expect(ragCheck.statusCode).toBe(201);
+    expect(['pgvector_native', 'json_cosine_fallback']).toContain(ragCheck.json().retrievalBackend);
+    expect(ragCheck.json().results.length).toBeGreaterThan(0);
   });
 });

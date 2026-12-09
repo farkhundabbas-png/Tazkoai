@@ -336,7 +336,13 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
           displayName: string;
           slashCommand: string;
           priority: string;
+          setupGuide?: string;
           status: string;
+          verificationState?: string;
+          connectionValidated?: boolean;
+          inboundVerified?: boolean;
+          outboundVerified?: boolean;
+          mediaVerified?: boolean;
           accountLabel: string | null;
           sandboxMode: boolean;
           liveVerified: boolean;
@@ -464,6 +470,19 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
                 <code className="text-[11px]">{ch.slashCommand}</code>
               </div>
               <div className="text-xs mt-2" style={{ color: 'var(--text-muted)' }}>{ch.accountLabel ?? 'No live credentials configured'}</div>
+              <div className="flex flex-wrap gap-1 mt-2 text-[10px]">
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                  {ch.verificationState ?? ch.status}
+                </span>
+                {ch.inboundVerified && <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">Inbound ✓</span>}
+                {ch.outboundVerified && <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700">Outbound ✓</span>}
+                {ch.mediaVerified && <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700">Media ✓</span>}
+              </div>
+              {ch.setupGuide && (
+                <div className="text-[11px] mt-2 leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                  {ch.setupGuide}
+                </div>
+              )}
             </div>
             <div className="flex gap-1.5">
               <button type="button" onClick={() => runDiagnostic(ch.provider)} className="px-2.5 py-1.5 rounded-xl text-xs font-bold border" style={{ borderColor: 'var(--border-strong)' }}>

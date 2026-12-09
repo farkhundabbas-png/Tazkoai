@@ -74,6 +74,14 @@ export interface ConnectorCredentials {
   sandboxMode?: boolean;
 }
 
+export interface NormalizedStatusEvent {
+  provider: ChannelProvider;
+  providerMessageId: string;
+  status: 'SENT' | 'DELIVERED' | 'READ' | 'FAILED';
+  errorMessage?: string;
+  timestamp: Date;
+}
+
 export interface ChannelConnector {
   readonly provider: ChannelProvider;
   readonly displayName: string;
@@ -94,6 +102,7 @@ export interface ChannelConnector {
   ): boolean;
 
   normalizeInboundWebhook(payload: unknown): NormalizedInboundEvent[];
+  normalizeStatusWebhook?(payload: unknown): NormalizedStatusEvent[];
 
   sendMessage(input: OutboundMessageInput, creds: ConnectorCredentials): Promise<OutboundSendResult>;
 }
@@ -215,6 +224,48 @@ export class WhatsAppCloudConnector implements ChannelConnector {
       }
     }
     return events;
+  }
+
+  normalizeStatusWebhook(payload: unknown): NormalizedStatusEvent[] {
+    const out: NormalizedStatusEvent[] = [];
+    const data = payload as {
+      entry?: Array<{
+        changes?: Array<{
+          value?: {
+            statuses?: Array<{
+              id?: string;
+              status?: string;
+              timestamp?: string;
+              errors?: Array<{ code?: number; title?: string; message?: string }>;
+            }>;
+          };
+        }>;
+      }>;
+    };
+    const mapStatus = (s?: string): NormalizedStatusEvent['status'] | null => {
+      if (s === 'sent') return 'SENT';
+      if (s === 'delivered') return 'DELIVERED';
+      if (s === 'read') return 'READ';
+      if (s === 'failed') return 'FAILED';
+      return null;
+    };
+    for (const entry of data?.entry ?? []) {
+      for (const change of entry.changes ?? []) {
+        for (const st of change.value?.statuses ?? []) {
+          const mapped = mapStatus(st.status);
+          if (!st.id || !mapped) continue;
+          const err = st.errors?.[0];
+          out.push({
+            provider: 'WHATSAPP',
+            providerMessageId: st.id,
+            status: mapped,
+            errorMessage: err ? `${err.code ?? ''} ${err.title ?? err.message ?? ''}`.trim() : undefined,
+            timestamp: st.timestamp ? new Date(Number(st.timestamp) * 1000) : new Date(),
+          });
+        }
+      }
+    }
+    return out;
   }
 
   async sendMessage(input: OutboundMessageInput, creds: ConnectorCredentials): Promise<OutboundSendResult> {

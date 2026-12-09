@@ -145,12 +145,108 @@ export class AiController {
     });
   }
 
+  private pgvectorChecked: boolean | null = null;
+
+  private async hasNativePgvector(): Promise<boolean> {
+    if (this.pgvectorChecked !== null) return this.pgvectorChecked;
+    try {
+      const rows = await prisma.$queryRaw<Array<{ ok: boolean }>>`
+        SELECT (
+          EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')
+          AND EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'KnowledgeChunk' AND column_name = 'embeddingVector'
+          )
+        ) AS ok
+      `;
+      this.pgvectorChecked = Boolean(rows[0]?.ok);
+    } catch {
+      this.pgvectorChecked = false;
+    }
+    return this.pgvectorChecked;
+  }
+
+  private async syncNativeVectorsForDoc(docId: string, model: string, dims: number) {
+    if (!(await this.hasNativePgvector())) return;
+    const chunks = await prisma.knowledgeChunk.findMany({ where: { docId }, select: { id: true, embedding: true } });
+    for (const c of chunks) {
+      if (!Array.isArray(c.embedding) || c.embedding.length !== dims) continue;
+      const vecLiteral = `[${(c.embedding as number[]).join(',')}]`;
+      await prisma.$executeRaw`
+        UPDATE "KnowledgeChunk"
+        SET "embeddingVector" = ${vecLiteral}::vector,
+            "embeddingModel" = ${model},
+            "embeddingDims" = ${dims}
+        WHERE id = ${c.id}
+      `;
+    }
+  }
+
   private async searchKnowledgeChunks(workspaceId: string, query: string, topK = 4) {
     const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
     if (!workspaceAiEnabled) {
       throw new ForbiddenException('Workspace AI processing is disabled by AI Firewall');
     }
     const qEmbed = await this.gateway.embedText({ text: query, workspaceAiEnabled, providerConfigs: configs });
+    const usePgvector = await this.hasNativePgvector();
+
+    if (usePgvector && qEmbed.embedding.length > 0) {
+      const vecLiteral = `[${qEmbed.embedding.join(',')}]`;
+      const dims = qEmbed.embedding.length;
+      const rows = await prisma.$queryRaw<
+        Array<{
+          chunkId: string;
+          docId: string;
+          title: string;
+          sourceType: string;
+          sourceUrl: string | null;
+          content: string;
+          cosineSim: number;
+        }>
+      >`
+        SELECT
+          kc.id AS "chunkId",
+          kd.id AS "docId",
+          kd.title AS "title",
+          kd."sourceType" AS "sourceType",
+          kd."sourceUrl" AS "sourceUrl",
+          kc.content AS "content",
+          (1 - (kc."embeddingVector" <=> ${vecLiteral}::vector))::float8 AS "cosineSim"
+        FROM "KnowledgeChunk" kc
+        INNER JOIN "KnowledgeDoc" kd ON kd.id = kc."docId"
+        WHERE kd."workspaceId" = ${workspaceId}
+          AND kc."embeddingVector" IS NOT NULL
+          AND kc."embeddingDims" = ${dims}
+        ORDER BY kc."embeddingVector" <=> ${vecLiteral}::vector ASC
+        LIMIT ${Math.max(topK * 3, 12)}
+      `;
+
+      const qTokens = query
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((w) => w.length >= 2);
+      const hybrid = rows
+        .map((r) => {
+          const lower = r.content.toLowerCase();
+          const kwScore = qTokens.length > 0 ? qTokens.filter((t) => lower.includes(t)).length / qTokens.length : 0;
+          const score = Number((kwScore * 0.55 + Math.max(0, r.cosineSim) * 0.45).toFixed(4));
+          return { ...r, score };
+        })
+        .filter((s) => s.score > 0.05)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+
+      if (hybrid.length > 0) {
+        return {
+          embeddingMode: qEmbed.mode,
+          embeddingModel: qEmbed.model,
+          embeddingDims: dims,
+          retrievalBackend: 'pgvector_native' as const,
+          results: hybrid,
+        };
+      }
+    }
+
     const chunks = await prisma.knowledgeChunk.findMany({
       where: { doc: { workspaceId } },
       include: { doc: { select: { id: true, title: true, sourceType: true, sourceUrl: true } } },
@@ -160,7 +256,9 @@ export class AiController {
     const scored = chunks
       .map((c) => {
         const vec = Array.isArray(c.embedding) ? (c.embedding as number[]) : null;
-        const score = hybridScoreChunk(query, qEmbed.embedding, c.content, vec);
+        // Guard: never compute cosine similarity across mismatched dimensions!
+        const safeVec = vec && vec.length === qEmbed.embedding.length ? vec : null;
+        const score = hybridScoreChunk(query, qEmbed.embedding, c.content, safeVec);
         return {
           chunkId: c.id,
           docId: c.doc.id,
@@ -175,7 +273,13 @@ export class AiController {
       .sort((a, b) => b.score - a.score)
       .slice(0, topK);
 
-    return { embeddingMode: qEmbed.mode, results: scored };
+    return {
+      embeddingMode: qEmbed.mode,
+      embeddingModel: qEmbed.model,
+      embeddingDims: qEmbed.embedding.length,
+      retrievalBackend: usePgvector ? ('pgvector_native' as const) : ('json_cosine_fallback' as const),
+      results: scored,
+    };
   }
 
   // ============================================================================
@@ -1102,7 +1206,7 @@ export class AiController {
       }
     }
 
-    const chunks = await this.buildEmbeddedChunks(data.content, workspaceAiEnabled, configs);
+    const { chunks, model, dims } = await this.buildEmbeddedChunks(data.content, workspaceAiEnabled, configs);
     const doc = await prisma.knowledgeDoc.create({
       data: {
         workspaceId,
@@ -1115,7 +1219,8 @@ export class AiController {
       },
       include: { _count: { select: { chunks: true } } },
     });
-    return { doc };
+    await this.syncNativeVectorsForDoc(doc.id, model, dims);
+    return { doc, embeddingModel: model, embeddingDims: dims };
   }
 
   @RequirePermission('ai:configure')
@@ -1141,7 +1246,7 @@ export class AiController {
       throw new BadRequestException('Could not extract readable text from uploaded document');
     }
 
-    const chunks = await this.buildEmbeddedChunks(parsed.text, workspaceAiEnabled, configs);
+    const { chunks, model, dims } = await this.buildEmbeddedChunks(parsed.text, workspaceAiEnabled, configs);
     const doc = await prisma.knowledgeDoc.create({
       data: {
         workspaceId,
@@ -1153,8 +1258,9 @@ export class AiController {
       },
       include: { _count: { select: { chunks: true } } },
     });
+    await this.syncNativeVectorsForDoc(doc.id, model, dims);
 
-    return { doc, upload: saved };
+    return { doc, upload: saved, embeddingModel: model, embeddingDims: dims };
   }
 
   @RequirePermission('ai:configure')
@@ -1169,7 +1275,7 @@ export class AiController {
       throw new BadRequestException(`Website ingestion blocked/failed: ${fetched.error ?? 'empty content'}`);
     }
 
-    const chunks = await this.buildEmbeddedChunks(fetched.text.slice(0, 40000), workspaceAiEnabled, configs);
+    const { chunks, model, dims } = await this.buildEmbeddedChunks(fetched.text.slice(0, 40000), workspaceAiEnabled, configs);
     const doc = await prisma.knowledgeDoc.create({
       data: {
         workspaceId,
@@ -1182,7 +1288,8 @@ export class AiController {
       },
       include: { _count: { select: { chunks: true } } },
     });
-    return { doc };
+    await this.syncNativeVectorsForDoc(doc.id, model, dims);
+    return { doc, embeddingModel: model, embeddingDims: dims };
   }
 
   @RequirePermission('ai:configure')
@@ -1194,7 +1301,7 @@ export class AiController {
     const doc = await prisma.knowledgeDoc.findFirst({ where: { id: docId, workspaceId } });
     if (!doc) throw new NotFoundException('Knowledge document not found');
 
-    const chunks = await this.buildEmbeddedChunks(doc.content, workspaceAiEnabled, configs);
+    const { chunks, model, dims } = await this.buildEmbeddedChunks(doc.content, workspaceAiEnabled, configs);
     const updated = await prisma.$transaction(async (tx) => {
       await tx.knowledgeChunk.deleteMany({ where: { docId: doc.id } });
       return tx.knowledgeDoc.update({
@@ -1203,7 +1310,8 @@ export class AiController {
         include: { _count: { select: { chunks: true } } },
       });
     });
-    return { doc: updated };
+    await this.syncNativeVectorsForDoc(updated.id, model, dims);
+    return { doc: updated, embeddingModel: model, embeddingDims: dims };
   }
 
   @RequirePermission('ai:configure')
@@ -1237,13 +1345,17 @@ export class AiController {
 
   private async buildEmbeddedChunks(content: string, workspaceAiEnabled: boolean, configs: AiProviderConfig[]) {
     const chunks: Array<{ chunkIndex: number; content: string; embedding: number[] }> = [];
+    let model = 'deterministic-64d';
+    let dims = 64;
     for (let i = 0; i < content.length; i += 600) {
       const slice = content.slice(i, i + 600).trim();
       if (!slice) continue;
       const emb = await this.gateway.embedText({ text: slice, workspaceAiEnabled, providerConfigs: configs });
+      model = emb.model;
+      dims = emb.embedding.length;
       chunks.push({ chunkIndex: chunks.length, content: slice, embedding: emb.embedding });
       if (chunks.length >= 60) break;
     }
-    return chunks;
+    return { chunks, model, dims };
   }
 }
