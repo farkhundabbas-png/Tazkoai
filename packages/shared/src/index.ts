@@ -172,39 +172,49 @@ export function parseSlashCommand(input: string, knownContactNames: string[] = [
     return { kind: 'channel', rawCommand: cmd, channel, body: '' };
   }
 
-  // Match longest contact name prefix first (case-insensitive)
+  // 1. Match full contact name prefix first (longest first, case-insensitive)
   const sortedNames = [...knownContactNames]
     .filter((n) => n.trim().length > 0)
     .sort((a, b) => b.length - a.length);
 
   const lowerRest = rest.toLowerCase();
   for (const name of sortedNames) {
-    const firstToken = name.split(/\s+/)[0] ?? name;
-    for (const candidate of [name, firstToken]) {
-      const lowerCand = candidate.toLowerCase();
-      if (lowerRest === lowerCand) {
-        return { kind: 'channel', rawCommand: cmd, channel, targetQuery: name, body: '' };
-      }
-      if (lowerRest.startsWith(`${lowerCand} `)) {
-        return {
-          kind: 'channel',
-          rawCommand: cmd,
-          channel,
-          targetQuery: name,
-          body: rest.slice(candidate.length).trim(),
-        };
-      }
+    const lowerCand = name.toLowerCase();
+    if (lowerRest === lowerCand) {
+      return { kind: 'channel', rawCommand: cmd, channel, targetQuery: name, body: '' };
+    }
+    if (lowerRest.startsWith(`${lowerCand} `)) {
+      return {
+        kind: 'channel',
+        rawCommand: cmd,
+        channel,
+        targetQuery: name,
+        body: rest.slice(name.length).trim(),
+      };
     }
   }
 
-  // Fallback: first token as contact query if more than 1 word
+  // 2. Match first-token ONLY if unambiguous (exactly 1 contact shares that first name)
   const firstSpace = rest.indexOf(' ');
+  const firstWord = firstSpace === -1 ? rest : rest.slice(0, firstSpace);
+  const firstWordMatches = sortedNames.filter((n) => (n.split(/\s+/)[0] ?? '').toLowerCase() === firstWord.toLowerCase());
+  if (firstWordMatches.length === 1) {
+    return {
+      kind: 'channel',
+      rawCommand: cmd,
+      channel,
+      targetQuery: firstWordMatches[0],
+      body: firstSpace === -1 ? '' : rest.slice(firstSpace + 1).trim(),
+    };
+  }
+
+  // 3. Fallback: pass raw first token as targetQuery so controller catches ambiguous/unknown matches safely
   if (firstSpace !== -1) {
     return {
       kind: 'channel',
       rawCommand: cmd,
       channel,
-      targetQuery: rest.slice(0, firstSpace),
+      targetQuery: firstWord,
       body: rest.slice(firstSpace + 1).trim(),
     };
   }
@@ -245,3 +255,4 @@ export function formatCurrency(amount: string | number | Decimal, currency = 'PK
 }
 
 export * from './languages.js';
+export * from './entitlements.js';

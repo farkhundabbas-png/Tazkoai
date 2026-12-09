@@ -12,7 +12,7 @@ import {
 import { matchOrderTextToRateList } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
 import { decryptSecret, safeFetchExternalText, validateSafeExternalUrlWithDns } from '@tazko/security';
-import { getLanguageByCode } from '@tazko/shared';
+import { getLanguageByCode, getPlanEntitlements } from '@tazko/shared';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { extractDocumentText } from '../../common/document-parser.js';
@@ -200,10 +200,12 @@ export class AiController {
   async testConnection(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
     const parsed = z
       .object({
-        provider: z.enum(['gemini', 'openai', 'anthropic', 'openai_compatible', 'local']),
+        provider: z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']),
         apiKey: z.string().optional(),
         baseUrl: z.string().optional(),
         lightModel: z.string().min(2),
+        heavyModel: z.string().min(2).optional(),
+        embeddingModel: z.string().optional(),
       })
       .parse(body);
 
@@ -220,9 +222,42 @@ export class AiController {
       apiKey: keyToUse,
       baseUrl: parsed.baseUrl,
       lightModel: parsed.lightModel,
-      heavyModel: parsed.lightModel,
+      heavyModel: parsed.heavyModel ?? parsed.lightModel,
+      embeddingModel: parsed.embeddingModel,
     });
     return { test: result, capabilities: AI_PROVIDER_CAPABILITIES[parsed.provider] };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('test-capabilities')
+  async testCapabilities(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
+    const parsed = z
+      .object({
+        provider: z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']),
+        apiKey: z.string().optional(),
+        baseUrl: z.string().optional(),
+        lightModel: z.string().min(2),
+        heavyModel: z.string().min(2).optional(),
+        embeddingModel: z.string().optional(),
+      })
+      .parse(body);
+
+    let keyToUse = parsed.apiKey;
+    if (!keyToUse) {
+      const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      if (ws.aiEncryptedApiKey && ws.aiProvider === parsed.provider) {
+        keyToUse = decryptSecret(ws.aiEncryptedApiKey, ENC_KEY());
+      }
+    }
+
+    return this.gateway.runCapabilitySuite({
+      provider: parsed.provider,
+      apiKey: keyToUse,
+      baseUrl: parsed.baseUrl,
+      lightModel: parsed.lightModel,
+      heavyModel: parsed.heavyModel ?? parsed.lightModel,
+      embeddingModel: parsed.embeddingModel,
+    });
   }
 
   // ============================================================================
@@ -339,6 +374,16 @@ export class AiController {
     });
 
     const totalOutstandingKhata = khataCustomers.reduce((sum, c) => sum + Number(c.khataBalance), 0);
+
+    await this.logUsage(workspaceId, 'morning_briefing', {
+      provider: 'db_grounded',
+      model: 'briefing-aggregator',
+      mode: 'deterministic_fallback',
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: 5,
+    });
 
     return {
       language: lang,
@@ -900,6 +945,15 @@ export class AiController {
       })
       .parse(body);
 
+    const [ws, ruleCount] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.aiRule.count({ where: { workspaceId } }),
+    ]);
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    if (ruleCount >= limits.maxAiRules) {
+      throw new ForbiddenException(`Plan limit reached (${limits.displayName}: max ${limits.maxAiRules} AI rules).`);
+    }
+
     const rule = await prisma.aiRule.create({
       data: {
         workspaceId,
@@ -1031,6 +1085,15 @@ export class AiController {
 
     const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
     if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks Knowledge Base indexing');
+
+    const [ws, docCount] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.knowledgeDoc.count({ where: { workspaceId } }),
+    ]);
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    if (docCount >= limits.maxKnowledgeDocs) {
+      throw new ForbiddenException(`Plan limit reached (${limits.displayName}: max ${limits.maxKnowledgeDocs} KB documents).`);
+    }
 
     if (data.sourceUrl) {
       const ssrf = await validateSafeExternalUrlWithDns(data.sourceUrl);

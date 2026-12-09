@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import {
   calculateDeliveryPaymentSplit,
@@ -9,6 +9,7 @@ import {
 } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
 import { generateSecureToken, hashToken } from '@tazko/security';
+import { getPlanEntitlements } from '@tazko/shared';
 import { Decimal } from 'decimal.js';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
@@ -251,7 +252,18 @@ export class CommerceController {
     @Body() body: unknown,
   ) {
     const data = CreateOrderSchema.parse(body);
-    const customer = await prisma.customer.findFirst({ where: { id: data.customerId, workspaceId } });
+    const startOfMonth = new Date();
+    startOfMonth.setDate(1);
+    startOfMonth.setHours(0, 0, 0, 0);
+    const [ws, monthlyOrderCount, customer] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.order.count({ where: { workspaceId, createdAt: { gte: startOfMonth } } }),
+      prisma.customer.findFirst({ where: { id: data.customerId, workspaceId } }),
+    ]);
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    if (monthlyOrderCount >= limits.maxMonthlyOrders) {
+      throw new ForbiddenException(`Plan limit reached (${limits.displayName}: max ${limits.maxMonthlyOrders} monthly orders).`);
+    }
     if (!customer) throw new NotFoundException('Customer not found in workspace');
 
     const totals = calculateOrderTotals({
@@ -593,7 +605,7 @@ export class CommerceController {
       where: { riderTokenHash: hashToken(rawToken) },
       include: {
         workspace: { select: { name: true, currency: true, paymentAccountDetails: true } },
-        customer: { select: { name: true, phone: true, savedAddress: true } },
+        customer: { select: { name: true, phone: true, savedAddress: true, gpsPinUrl: true } },
         rider: { select: { name: true, phone: true } },
         items: true,
       },
@@ -615,6 +627,7 @@ export class CommerceController {
         udhaarAdded: order.udhaarAdded.toString(),
         currency: order.currency,
         deliveryAddress: order.deliveryAddress ?? order.customer.savedAddress,
+        gpsPinUrl: order.deliveredGpsPin ?? order.customer.gpsPinUrl,
         deliveryNotes: order.deliveryNotes,
         shopName: order.workspace.name,
         paymentAccountDetails: order.workspace.paymentAccountDetails,
@@ -798,6 +811,20 @@ export class CommerceController {
       cashCollected: split.cashCollected,
       udhaarAdded: split.udhaarAdded,
       newKhataBalance: result.updatedCustomer.khataBalance.toString(),
+    });
+
+    await prisma.notification.create({
+      data: {
+        workspaceId: order.workspaceId,
+        title: `Order ${order.orderNumber} delivered`,
+        body: `${result.updatedCustomer.name}: Cash ${split.cashCollected}, Udhaar +${split.udhaarAdded} (New Khata: ${result.updatedCustomer.khataBalance.toString()})`,
+        severity:
+          Number(result.updatedCustomer.creditLimit) > 0 &&
+          Number(result.updatedCustomer.khataBalance) > Number(result.updatedCustomer.creditLimit)
+            ? 'WARN'
+            : 'INFO',
+        linkUrl: '/orders',
+      },
     });
 
     return {

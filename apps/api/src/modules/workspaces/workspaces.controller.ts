@@ -1,7 +1,8 @@
-import { Body, Controller, Get, Param, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { prisma } from '@tazko/database';
 import { encryptSecret, generateSecureToken, hashToken } from '@tazko/security';
+import { getPlanEntitlements, ManualPilotBillingAdapter } from '@tazko/shared';
 import { z } from 'zod';
 import { AuthOnlyNoWorkspace, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 
@@ -23,7 +24,7 @@ const UpdateWorkspaceSchema = z.object({
   currency: z.string().min(2).max(8).optional(),
   aiTrustMode: z.enum(['COPILOT', 'AFTER_HOURS', 'SMART_AUTOPILOT']).optional(),
   aiEnabled: z.boolean().optional(),
-  aiProvider: z.enum(['gemini', 'openai', 'anthropic', 'openai_compatible', 'local']).optional(),
+  aiProvider: z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']).optional(),
   aiLightModel: z.string().min(2).max(100).optional(),
   aiHeavyModel: z.string().min(2).max(100).optional(),
   aiApiKey: z.string().min(4).max(300).optional(),
@@ -272,6 +273,17 @@ export class WorkspacesController {
       })
       .parse(body);
 
+    const [ws, memberCount] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.workspaceMembership.count({ where: { workspaceId } }),
+    ]);
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    if (memberCount >= limits.maxUsers) {
+      throw new ForbiddenException(
+        `Plan limit reached (${limits.displayName}: max ${limits.maxUsers} users). Upgrade plan via Platform Admin.`,
+      );
+    }
+
     const rawToken = generateSecureToken(24);
     const invitation = await prisma.workspaceInvitation.create({
       data: {
@@ -303,13 +315,117 @@ export class WorkspacesController {
 
   @RequirePermission('inbox:read')
   @Get(':workspaceId/notifications')
-  async listNotifications(@Param('workspaceId') workspaceId: string) {
+  async listNotifications(
+    @Param('workspaceId') workspaceId: string,
+    @Query('unreadOnly') unreadOnly?: string,
+    @Query('severity') severity?: string,
+  ) {
     const notifications = await prisma.notification.findMany({
-      where: { workspaceId },
+      where: {
+        workspaceId,
+        ...(unreadOnly === 'true' ? { readAt: null } : {}),
+        ...(severity && severity !== 'ALL' ? { severity } : {}),
+      },
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
-    return { notifications };
+    const unreadCount = await prisma.notification.count({ where: { workspaceId, readAt: null } });
+    return { notifications, unreadCount };
+  }
+
+  @RequirePermission('inbox:read')
+  @Patch(':workspaceId/notifications/:notificationId/read')
+  async markNotificationRead(
+    @Param('workspaceId') workspaceId: string,
+    @Param('notificationId') notificationId: string,
+  ) {
+    await prisma.notification.updateMany({
+      where: { id: notificationId, workspaceId },
+      data: { readAt: new Date() },
+    });
+    return { ok: true };
+  }
+
+  @RequirePermission('inbox:read')
+  @Post(':workspaceId/notifications/read-all')
+  async markAllNotificationsRead(@Param('workspaceId') workspaceId: string) {
+    await prisma.notification.updateMany({
+      where: { workspaceId, readAt: null },
+      data: { readAt: new Date() },
+    });
+    return { ok: true };
+  }
+
+  @RequirePermission('inbox:read')
+  @Get(':workspaceId/entitlements')
+  async getEntitlements(@Param('workspaceId') workspaceId: string) {
+    const startOfMonth = new Date();
+    startOfMonth.setDate(1);
+    startOfMonth.setHours(0, 0, 0, 0);
+
+    const [ws, users, channels, aiRules, knowledgeDocs, monthlyOrders, aiSpend] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.workspaceMembership.count({ where: { workspaceId } }),
+      prisma.channelConnection.count({ where: { workspaceId, status: { in: ['CONNECTED', 'SANDBOX_MODE'] } } }),
+      prisma.aiRule.count({ where: { workspaceId } }),
+      prisma.knowledgeDoc.count({ where: { workspaceId } }),
+      prisma.order.count({ where: { workspaceId, createdAt: { gte: startOfMonth } } }),
+      prisma.aiUsageLog.aggregate({ where: { workspaceId, createdAt: { gte: startOfMonth } }, _sum: { estimatedCostUsd: true } }),
+    ]);
+
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    const billing = new ManualPilotBillingAdapter();
+    return {
+      plan: limits,
+      usage: {
+        users,
+        channels,
+        aiRules,
+        knowledgeDocs,
+        monthlyOrders,
+        monthlyAiSpendUsd: aiSpend._sum.estimatedCostUsd?.toString() ?? '0.000000',
+      },
+      billingProvider: { name: billing.providerName, configured: billing.configured },
+    };
+  }
+
+  /**
+   * 10-Step Pilot Setup Checklist computed strictly from actual PostgreSQL records (zero fake toggles!).
+   */
+  @RequirePermission('inbox:read')
+  @Get(':workspaceId/setup-checklist')
+  async getSetupChecklist(@Param('workspaceId') workspaceId: string) {
+    const [ws, channelsCount, messagesCount, briefingCalls, kbCount, rateCount, ordersCount, deliveredCount, khataCount] =
+      await Promise.all([
+        prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+        prisma.channelConnection.count({ where: { workspaceId, status: { in: ['CONNECTED', 'SANDBOX_MODE'] } } }),
+        prisma.message.count({ where: { workspaceId } }),
+        prisma.aiUsageLog.count({ where: { workspaceId, feature: 'morning_briefing' } }),
+        prisma.knowledgeDoc.count({ where: { workspaceId } }),
+        prisma.rateListItem.count({ where: { workspaceId } }),
+        prisma.order.count({ where: { workspaceId } }),
+        prisma.order.count({ where: { workspaceId, status: 'DELIVERED' } }),
+        prisma.khataTransaction.count({ where: { workspaceId } }),
+      ]);
+
+    const hasAiProvider = Boolean(ws.aiEncryptedApiKey || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY);
+    const steps = [
+      { id: 1, title: 'Configure business profile', completed: Boolean(ws.name && ws.onboardingCompleted), targetView: 'settings' },
+      { id: 2, title: 'Configure live AI provider', completed: hasAiProvider, targetView: 'settings' },
+      { id: 3, title: 'Connect first messaging channel', completed: channelsCount > 0, targetView: 'channels' },
+      { id: 4, title: 'Send and receive a test message', completed: messagesCount > 0, targetView: 'inbox' },
+      { id: 5, title: 'Generate first AI briefing', completed: briefingCalls > 0, targetView: 'today' },
+      { id: 6, title: 'Upload knowledge documents', completed: kbCount > 0, targetView: 'brain' },
+      { id: 7, title: 'Import or add rate list items', completed: rateCount > 0, targetView: 'ratelist' },
+      { id: 8, title: 'Create and confirm first order', completed: ordersCount > 0, targetView: 'orders' },
+      { id: 9, title: 'Complete first rider delivery', completed: deliveredCount > 0, targetView: 'orders' },
+      { id: 10, title: 'Review first Khata statement / entry', completed: khataCount > 0, targetView: 'khata' },
+    ];
+    return {
+      completedCount: steps.filter((s) => s.completed).length,
+      totalCount: steps.length,
+      steps,
+    };
   }
 
   @RequirePermission('reports:read')

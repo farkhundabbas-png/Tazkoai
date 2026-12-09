@@ -1,9 +1,9 @@
-import { BadRequestException, Body, Controller, Delete, Get, Headers, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { CONNECTOR_REGISTRY, getConnector, type ConnectorCredentials } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
 import { decryptSecret, encryptSecret } from '@tazko/security';
-import type { ChannelProvider } from '@tazko/shared';
+import { getPlanEntitlements, type ChannelProvider } from '@tazko/shared';
 import { z } from 'zod';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
@@ -82,6 +82,19 @@ export class ChannelsController {
     }
 
     const parsed = ConfigureChannelSchema.parse(body);
+    const [ws, existingConn, activeChannels] = await Promise.all([
+      prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+      prisma.channelConnection.findUnique({ where: { workspaceId_provider: { workspaceId, provider } } }),
+      prisma.channelConnection.count({ where: { workspaceId, status: { in: ['CONNECTED', 'SANDBOX_MODE'] } } }),
+    ]);
+    const limits = getPlanEntitlements(ws.subscriptionTier);
+    const alreadyActive = existingConn && (existingConn.status === 'CONNECTED' || existingConn.status === 'SANDBOX_MODE');
+    if (!alreadyActive && activeChannels >= limits.maxChannels) {
+      throw new ForbiddenException(
+        `Plan limit reached (${limits.displayName}: max ${limits.maxChannels} active channels).`,
+      );
+    }
+
     const creds: ConnectorCredentials = {
       ...parsed.credentials,
       sandboxMode: parsed.sandboxMode,
@@ -158,6 +171,81 @@ export class ChannelsController {
       },
     });
     return { ok: true, provider, status: 'DISCONNECTED' };
+  }
+
+  /**
+   * Real Channel Diagnostic & Live Connection Test (never fakes live auth!).
+   */
+  @RequirePermission('channels:manage')
+  @Post('workspaces/:workspaceId/channels/:provider/test')
+  async testChannelDiagnostics(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+  ) {
+    const provider = providerRaw.toUpperCase() as ChannelProvider;
+    const connector = CONNECTOR_REGISTRY[provider];
+    if (!connector) throw new BadRequestException(`Unsupported channel provider: ${providerRaw}`);
+
+    const [conn, lastInbound, lastOutbound, failedCount] = await Promise.all([
+      prisma.channelConnection.findUnique({ where: { workspaceId_provider: { workspaceId, provider } } }),
+      prisma.message.findFirst({ where: { workspaceId, provider, direction: 'INBOUND' }, orderBy: { createdAt: 'desc' } }),
+      prisma.message.findFirst({ where: { workspaceId, provider, direction: 'OUTBOUND' }, orderBy: { createdAt: 'desc' } }),
+      prisma.message.count({ where: { workspaceId, provider, direction: 'OUTBOUND', deliveryStatus: 'FAILED' } }),
+    ]);
+
+    const creds = this.readCreds(conn?.encryptedCredentials);
+    let liveProbe: { ok: boolean; mode: 'live' | 'sandbox' | 'not_configured'; detail: string } = {
+      ok: false,
+      mode: 'not_configured',
+      detail: 'No live credentials configured for this channel.',
+    };
+
+    if (provider === 'WEBCHAT' && conn?.status === 'CONNECTED') {
+      liveProbe = { ok: true, mode: 'live', detail: 'First-party Website Live Chat widget is active and accepting messages.' };
+    } else if (conn?.sandboxMode) {
+      liveProbe = { ok: true, mode: 'sandbox', detail: 'Channel is in Sandbox Mode (local webhook/send simulation active; live provider unverified).' };
+    } else if (provider === 'WHATSAPP' && creds.accessToken && creds.phoneNumberId) {
+      try {
+        const resp = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(creds.phoneNumberId)}`, {
+          headers: { Authorization: `Bearer ${creds.accessToken}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        liveProbe = resp.ok
+          ? { ok: true, mode: 'live', detail: 'Verified Meta WhatsApp Phone Number ID & Access Token.' }
+          : { ok: false, mode: 'live', detail: `Meta Graph API returned HTTP ${resp.status}. Verify permanent access token & phoneNumberId.` };
+      } catch (err) {
+        liveProbe = { ok: false, mode: 'live', detail: err instanceof Error ? err.message : 'Network error probing Meta Graph API' };
+      }
+    } else if (provider === 'TELEGRAM' && creds.botToken) {
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${creds.botToken}/getMe`, { signal: AbortSignal.timeout(10_000) });
+        const json = (await resp.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
+        liveProbe = resp.ok && json.ok
+          ? { ok: true, mode: 'live', detail: `Verified Telegram bot @${json.result?.username ?? 'bot'}.` }
+          : { ok: false, mode: 'live', detail: json.description ?? `Telegram API HTTP ${resp.status}` };
+      } catch (err) {
+        liveProbe = { ok: false, mode: 'live', detail: err instanceof Error ? err.message : 'Network error probing Telegram API' };
+      }
+    }
+
+    if (conn) {
+      await prisma.channelConnection.update({
+        where: { id: conn.id },
+        data: { lastHealthCheckAt: new Date(), lastError: liveProbe.ok ? null : liveProbe.detail },
+      });
+    }
+
+    return {
+      provider,
+      displayName: connector.displayName,
+      status: conn?.status ?? (connector.capabilities.requiresProviderApproval ? 'APPROVAL_REQUIRED' : 'NOT_CONFIGURED'),
+      webhookUrl: `/api/v1/webhooks/${provider.toLowerCase()}/${workspaceId}`,
+      liveProbe,
+      lastInboundAt: lastInbound?.createdAt ?? null,
+      lastOutboundAt: lastOutbound?.createdAt ?? null,
+      failedOutboundCount: failedCount,
+      capabilities: connector.capabilities,
+    };
   }
 
   // ============================================================================
@@ -334,6 +422,16 @@ export class ChannelsController {
       this.realtime.emitToWorkspace(workspaceId, 'message:new', {
         conversationId: conversation.id,
         message: savedMsg,
+      });
+
+      await prisma.notification.create({
+        data: {
+          workspaceId,
+          title: `New ${provider} message from ${evt.senderName ?? evt.externalSenderId}`,
+          body: evt.body.slice(0, 140),
+          severity: 'INFO',
+          linkUrl: `/inbox?conversationId=${conversation.id}`,
+        },
       });
     }
 

@@ -5,7 +5,10 @@ const prisma = new PrismaClient();
 const ENC_KEY = process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 async function main() {
-  console.log('Seeding TAZKO development workspaces (clearly labeled synthetic data)...');
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SECURITY BLOCK: Demo seed script is forbidden when NODE_ENV=production');
+  }
+  console.log('Seeding 4 TAZKO synthetic pilot workspaces (Retail, Pro Online Brand, Wholesale, Agency)...');
 
   // 1. Seed Development Users (Temporary local test accounts — NEVER deploy to production)
   const demoPasswordHash = hashPassword('TazkoDemo!2026');
@@ -122,8 +125,27 @@ async function main() {
     },
   });
 
+  const agencyWs = await prisma.workspace.upsert({
+    where: { slug: 'tazko-agency-demo' },
+    update: {},
+    create: {
+      name: 'TAZKO Agency Demo (Apex Digital Agency)',
+      slug: 'tazko-agency-demo',
+      mode: 'PRO',
+      businessCategory: 'AGENCY_SERVICES',
+      defaultLanguage: 'en',
+      currency: 'USD',
+      aiTrustMode: 'COPILOT',
+      paymentAccountDetails: 'SWIFT / Wire Demo IBAN: US00DEMO0000000104 (Synthetic Demo)',
+      subscriptionTier: 'ENTERPRISE',
+      isDemoSeeded: true,
+      onboardingCompleted: true,
+      enabledModules: ['today', 'inbox', 'orders', 'khata', 'brain', 'channels', 'contacts', 'commitments', 'team', 'reports'],
+    },
+  });
+
   // Memberships
-  for (const ws of [retailWs, proWs, wholesaleWs]) {
+  for (const ws of [retailWs, proWs, wholesaleWs, agencyWs]) {
     await prisma.workspaceMembership.upsert({
       where: { workspaceId_userId: { workspaceId: ws.id, userId: owner.id } },
       update: {},
@@ -517,7 +539,62 @@ async function main() {
     });
   }
 
-  console.log(`Seed complete! Demo workspaces ready: ${retailWs.slug}, ${proWs.slug}, ${wholesaleWs.slug}`);
+  // Seed 4th Pilot Workspace (Agency Demo)
+  const existingAgencyCustomers = await prisma.customer.count({ where: { workspaceId: agencyWs.id } });
+  if (existingAgencyCustomers === 0) {
+    await prisma.channelConnection.upsert({
+      where: { workspaceId_provider: { workspaceId: agencyWs.id, provider: 'WEBCHAT' } },
+      update: {},
+      create: {
+        workspaceId: agencyWs.id,
+        provider: 'WEBCHAT',
+        displayName: 'Website Live Chat Widget',
+        accountLabel: `widget://${agencyWs.slug}`,
+        status: 'CONNECTED',
+        encryptedCredentials: encryptSecret(JSON.stringify({ widgetKey: `wk_${agencyWs.slug}_demo` }), ENC_KEY),
+      },
+    });
+    const client = await prisma.customer.create({
+      data: {
+        workspaceId: agencyWs.id,
+        name: 'Sarah Jenkins [DEMO]',
+        email: 'sarah.agency.demo@example.invalid',
+        preferredLang: 'en',
+        tags: ['Retainer', 'Dubai'],
+      },
+    });
+    const conv = await prisma.conversation.create({
+      data: {
+        workspaceId: agencyWs.id,
+        customerId: client.id,
+        primaryChannel: 'WEBCHAT',
+        priority: 'HIGH',
+        unreadCount: 1,
+        lastMessagePreview: 'Please send the revised Q4 retainer proposal before 4 PM.',
+      },
+    });
+    await prisma.message.create({
+      data: {
+        workspaceId: agencyWs.id,
+        conversationId: conv.id,
+        provider: 'WEBCHAT',
+        direction: 'INBOUND',
+        body: 'Please send the revised Q4 retainer proposal before 4 PM.',
+      },
+    });
+    await prisma.commitment.create({
+      data: {
+        workspaceId: agencyWs.id,
+        customerId: client.id,
+        conversationId: conv.id,
+        owner: 'MINE',
+        summary: 'Deliver revised Q4 retainer PDF invoice & proposal by 4 PM',
+        status: 'UPCOMING',
+      },
+    });
+  }
+
+  console.log(`Seed complete! 4 pilot workspaces ready: ${retailWs.slug}, ${proWs.slug}, ${wholesaleWs.slug}, ${agencyWs.slug}`);
   console.log('Local dev test accounts (password: TazkoDemo!2026): owner@tazko.demo | agent@tazko.demo | admin@tazko.demo');
   void demoRiderId;
 }

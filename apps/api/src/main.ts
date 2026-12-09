@@ -10,6 +10,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateRuntimeEnvironment } from '@tazko/security';
 import { AppModule } from './app.module.js';
 import { RealtimeService } from './common/realtime.gateway.js';
 
@@ -61,6 +62,12 @@ export async function createTazkoApp() {
 }
 
 async function bootstrap() {
+  const envCheck = validateRuntimeEnvironment(process.env);
+  if (!envCheck.ok) {
+    console.error('TAZKO STARTUP REFUSED — Invalid environment configuration:');
+    for (const err of envCheck.errors) console.error(`  - ${err}`);
+    process.exit(1);
+  }
   const app = await createTazkoApp();
   const port = Number(process.env.API_PORT ?? 4000);
   await app.listen(port, '0.0.0.0');

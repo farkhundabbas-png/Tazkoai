@@ -160,6 +160,21 @@ export class KhataController {
       balanceAfter: result.customer.khataBalance.toString(),
     });
 
+    const overLimit =
+      Number(result.customer.creditLimit) > 0 &&
+      Number(result.customer.khataBalance) > Number(result.customer.creditLimit);
+    await prisma.notification.create({
+      data: {
+        workspaceId,
+        title: overLimit
+          ? `⚠️ Credit Limit Exceeded: ${result.customer.name}`
+          : `Khata ${data.type.replace('_', ' ')}: ${result.customer.name}`,
+        body: `Delta: ${result.transaction.amount} | New Balance: ${result.customer.khataBalance.toString()}`,
+        severity: overLimit ? 'URGENT' : 'INFO',
+        linkUrl: '/khata',
+      },
+    });
+
     return {
       transaction: result.transaction,
       newBalance: result.customer.khataBalance.toString(),

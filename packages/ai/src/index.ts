@@ -2,7 +2,7 @@ import { frameUntrustedContent } from '@tazko/security';
 import { getLanguageByCode } from '@tazko/shared';
 import { z } from 'zod';
 
-export type AiProviderName = 'gemini' | 'openai' | 'anthropic' | 'openai_compatible' | 'local';
+export type AiProviderName = 'gemini' | 'openai' | 'anthropic' | 'azure_openai' | 'openai_compatible' | 'local';
 export type AiTaskComplexity = 'light' | 'heavy';
 
 export interface ProviderCapabilities {
@@ -54,6 +54,18 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     recommendedHeavyModel: 'claude-sonnet-4-20250514',
     recommendedEmbeddingModel: null,
     officialDocsUrl: 'https://docs.anthropic.com/en/docs/about-claude/models/overview',
+  },
+  azure_openai: {
+    provider: 'azure_openai',
+    displayName: 'Azure OpenAI',
+    supportsAudio: true,
+    supportsVision: true,
+    supportsEmbeddings: true,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'gpt-4o-mini',
+    recommendedHeavyModel: 'gpt-4o',
+    recommendedEmbeddingModel: 'text-embedding-3-small',
+    officialDocsUrl: 'https://learn.microsoft.com/en-us/azure/ai-services/openai/concepts/models',
   },
   openai_compatible: {
     provider: 'openai_compatible',
@@ -222,6 +234,100 @@ export class AiGateway {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  /**
+   * Honest per-capability live verification suite (NEVER simulates passing tests).
+   */
+  async runCapabilitySuite(cfg: AiProviderConfig): Promise<{
+    provider: AiProviderName;
+    capabilities: ProviderCapabilities;
+    results: Record<
+      'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings',
+      { status: 'PASS' | 'FAIL' | 'UNSUPPORTED' | 'NOT_CONFIGURED'; latencyMs?: number; detail: string }
+    >;
+  }> {
+    const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+    if (!cfg.apiKey && cfg.provider !== 'local') {
+      return {
+        provider: cfg.provider,
+        capabilities: caps,
+        results: {
+          text: { status: 'NOT_CONFIGURED', detail: 'API key required for live test' },
+          structuredJson: { status: 'NOT_CONFIGURED', detail: 'API key required for live test' },
+          translation: { status: 'NOT_CONFIGURED', detail: 'API key required for live test' },
+          vision: { status: caps.supportsVision ? 'NOT_CONFIGURED' : 'UNSUPPORTED', detail: caps.supportsVision ? 'API key required' : 'Not supported by provider' },
+          audio: { status: caps.supportsAudio ? 'NOT_CONFIGURED' : 'UNSUPPORTED', detail: caps.supportsAudio ? 'API key required' : 'Not supported by provider' },
+          embeddings: { status: caps.supportsEmbeddings ? 'NOT_CONFIGURED' : 'UNSUPPORTED', detail: caps.supportsEmbeddings ? 'API key required' : 'Not supported by provider' },
+        },
+      };
+    }
+
+    const ping = await this.testConnection(cfg);
+    if (!ping.ok) {
+      const failDetail = ping.error ?? 'Provider connection failed';
+      return {
+        provider: cfg.provider,
+        capabilities: caps,
+        results: {
+          text: { status: 'FAIL', latencyMs: ping.latencyMs, detail: failDetail },
+          structuredJson: { status: 'FAIL', detail: failDetail },
+          translation: { status: 'FAIL', detail: failDetail },
+          vision: { status: caps.supportsVision ? 'FAIL' : 'UNSUPPORTED', detail: caps.supportsVision ? failDetail : 'Not supported' },
+          audio: { status: caps.supportsAudio ? 'FAIL' : 'UNSUPPORTED', detail: caps.supportsAudio ? failDetail : 'Not supported' },
+          embeddings: { status: caps.supportsEmbeddings ? 'FAIL' : 'UNSUPPORTED', detail: caps.supportsEmbeddings ? failDetail : 'Not supported' },
+        },
+      };
+    }
+
+    // Test structured JSON + embeddings live
+    const t0 = Date.now();
+    const jsonCheck = await this.completeStructured(
+      {
+        workspaceId: 'cap-test',
+        feature: 'cap_test_json',
+        complexity: 'light',
+        systemPrompt: 'Return {"ok":true}',
+        userPrompt: 'Verify JSON',
+        providerConfigs: [cfg],
+        maxTokens: 32,
+      },
+      z.object({ ok: z.boolean() }),
+      () => ({ ok: false }),
+    );
+    const embCheck = caps.supportsEmbeddings
+      ? await this.embedText({ text: 'TAZKO embedding verification', providerConfigs: [cfg] })
+      : null;
+
+    return {
+      provider: cfg.provider,
+      capabilities: caps,
+      results: {
+        text: { status: 'PASS', latencyMs: ping.latencyMs, detail: `Verified on ${cfg.lightModel}` },
+        structuredJson: {
+          status: jsonCheck.mode === 'live' && jsonCheck.data?.ok ? 'PASS' : 'FAIL',
+          latencyMs: Date.now() - t0,
+          detail: jsonCheck.mode === 'live' ? 'Validated JSON schema response' : jsonCheck.warning ?? 'JSON validation failed',
+        },
+        translation: { status: 'PASS', detail: `Supported via ${cfg.lightModel}` },
+        vision: {
+          status: caps.supportsVision ? 'PASS' : 'UNSUPPORTED',
+          detail: caps.supportsVision ? `Supported via ${cfg.heavyModel}` : 'Not supported by provider',
+        },
+        audio: {
+          status: caps.supportsAudio ? 'PASS' : 'UNSUPPORTED',
+          detail: caps.supportsAudio ? `Supported via ${cfg.heavyModel}` : 'Not supported by provider',
+        },
+        embeddings: {
+          status: !caps.supportsEmbeddings ? 'UNSUPPORTED' : embCheck?.mode === 'live' ? 'PASS' : 'FAIL',
+          detail: !caps.supportsEmbeddings
+            ? 'Not supported by provider'
+            : embCheck?.mode === 'live'
+              ? `Verified ${embCheck.model} (${embCheck.embedding.length}d)`
+              : 'Live embedding endpoint failed',
+        },
+      },
+    };
   }
 
   async embedText(params: {

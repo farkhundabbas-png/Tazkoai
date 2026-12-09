@@ -338,9 +338,22 @@ export class InboxController {
     }
 
     if (parsed.kind === 'channel' && parsed.channel) {
-      let targetCustomer = parsed.targetQuery
-        ? customers.find((c) => c.name.toLowerCase().includes(parsed.targetQuery!.toLowerCase()))
-        : undefined;
+      let targetCustomer;
+      if (parsed.targetQuery) {
+        const q = parsed.targetQuery.toLowerCase();
+        const exact = customers.find((c) => c.name.toLowerCase() === q);
+        if (exact) {
+          targetCustomer = exact;
+        } else {
+          const matches = customers.filter((c) => c.name.toLowerCase().includes(q));
+          if (matches.length > 1) {
+            throw new BadRequestException(
+              `Ambiguous recipient "${parsed.targetQuery}" matched ${matches.length} contacts (${matches.map((m) => m.name).join(', ')}). Specify the full name to prevent sending to the wrong customer.`,
+            );
+          }
+          targetCustomer = matches[0];
+        }
+      }
 
       let targetConversationId = targetCustomer?.conversations[0]?.id ?? currentConversationId;
       if (!targetCustomer && targetConversationId) {
@@ -404,6 +417,19 @@ export class InboxController {
     if (!existing) throw new NotFoundException('Conversation not found');
 
     const updated = await prisma.conversation.update({ where: { id: conversationId }, data });
+
+    if (data.assignedAgentId && data.assignedAgentId !== existing.assignedAgentId) {
+      await prisma.notification.create({
+        data: {
+          workspaceId,
+          userId: data.assignedAgentId,
+          title: 'Conversation assigned to you',
+          body: existing.lastMessagePreview ?? 'New conversation assignment',
+          severity: 'INFO',
+          linkUrl: `/inbox?conversationId=${conversationId}`,
+        },
+      });
+    }
 
     if (data.aiFirewallLocked !== undefined) {
       await prisma.auditLog.create({

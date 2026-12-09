@@ -318,3 +318,5 @@ export function frameUntrustedContent(label: string, content: string): string {
   const sanitized = content.replace(/<\/?untrusted_data[^>]*>/gi, '');
   return `<untrusted_data source="${label}">\n${sanitized}\n</untrusted_data>`;
 }
+
+export * from './env-guard.js';
