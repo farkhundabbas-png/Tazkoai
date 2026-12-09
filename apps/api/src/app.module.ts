@@ -1,0 +1,36 @@
+import { Module } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { TazkoAuthGuard } from './common/auth.guard.js';
+import { GlobalExceptionFilter } from './common/exception.filter.js';
+import { RealtimeService } from './common/realtime.gateway.js';
+import { StorageService } from './common/storage.service.js';
+import { AdminController } from './modules/admin/admin.controller.js';
+import { AiController } from './modules/ai/ai.controller.js';
+import { AuthController } from './modules/auth/auth.controller.js';
+import { ChannelsController } from './modules/channels/channels.controller.js';
+import { CommerceController } from './modules/commerce/commerce.controller.js';
+import { HealthController } from './modules/health/health.controller.js';
+import { InboxController } from './modules/inbox/inbox.controller.js';
+import { KhataController } from './modules/khata/khata.controller.js';
+import { WorkspacesController } from './modules/workspaces/workspaces.controller.js';
+
+@Module({
+  controllers: [
+    HealthController,
+    AuthController,
+    WorkspacesController,
+    ChannelsController,
+    InboxController,
+    AiController,
+    CommerceController,
+    KhataController,
+    AdminController,
+  ],
+  providers: [
+    RealtimeService,
+    StorageService,
+    { provide: APP_GUARD, useClass: TazkoAuthGuard },
+    { provide: APP_FILTER, useClass: GlobalExceptionFilter },
+  ],
+})
+export class AppModule {}

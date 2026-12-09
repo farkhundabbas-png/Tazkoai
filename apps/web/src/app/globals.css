@@ -1,0 +1,133 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   TAZKO Production Design Tokens — Exact Porcelain & Indigo + Obsidian Dark
+   ========================================================================== */
+
+:root {
+  --bg-app: #F6F7FB;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F2F4FA;
+  --bg-hover: #EDF0F8;
+  --bg-active: #EEF2FF;
+  --bg-glass: rgba(255, 255, 255, 0.94);
+
+  --border-subtle: #E6EAF2;
+  --border-strong: #D0D7E5;
+
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #7C899E;
+
+  --accent: #4F46E5;
+  --accent-hover: #4338CA;
+  --accent-soft: #EEF2FF;
+  --accent-border: #C7D2FE;
+
+  --emerald: #059669;
+  --emerald-soft: #ECFDF5;
+  --emerald-border: #A7F3D0;
+
+  --amber: #D97706;
+  --amber-soft: #FFFBEB;
+  --amber-border: #FDE68A;
+
+  --rose: #E11D48;
+  --rose-soft: #FFF1F2;
+  --rose-border: #FECDD3;
+
+  --note-bg: #FEF9C3;
+  --note-border: #FDE047;
+  --note-text: #713F12;
+
+  --bubble-in: #FFFFFF;
+  --bubble-out: #4F46E5;
+  --bubble-out-text: #FFFFFF;
+
+  --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+[data-theme="dark"] {
+  --bg-app: #0B0F1A;
+  --bg-surface: #111827;
+  --bg-subtle: #182133;
+  --bg-hover: #1E293B;
+  --bg-active: rgba(99, 102, 241, 0.16);
+  --bg-glass: rgba(17, 24, 39, 0.95);
+
+  --border-subtle: #1F2937;
+  --border-strong: #334155;
+
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+
+  --accent: #6366F1;
+  --accent-hover: #818CF8;
+  --accent-soft: rgba(99, 102, 241, 0.16);
+  --accent-border: rgba(99, 102, 241, 0.38);
+
+  --emerald: #10B981;
+  --emerald-soft: rgba(16, 185, 129, 0.14);
+  --emerald-border: rgba(16, 185, 129, 0.34);
+
+  --amber: #F59E0B;
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --amber-border: rgba(245, 158, 11, 0.34);
+
+  --rose: #FB7185;
+  --rose-soft: rgba(244, 63, 94, 0.14);
+  --rose-border: rgba(244, 63, 94, 0.34);
+
+  --note-bg: rgba(234, 179, 8, 0.18);
+  --note-border: rgba(234, 179, 8, 0.45);
+  --note-text: #FEF08A;
+
+  --bubble-in: #1A2234;
+  --bubble-out: #4F46E5;
+  --bubble-out-text: #FFFFFF;
+}
+
+html,
+body {
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tazko-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+}
+
+.tazko-briefing {
+  background: linear-gradient(135deg, #4F46E5 0%, #6366F1 60%, #7C3AED 100%);
+  color: #FFFFFF;
+  border-radius: 20px;
+}
+
+.tazko-brand-logo {
+  background: linear-gradient(135deg, #4F46E5 0%, #7C3AED 100%);
+}
+
+.tazko-dukan-cta {
+  background: linear-gradient(135deg, #059669 0%, #10B981 100%);
+  color: #FFFFFF;
+}
+
+.tazko-input {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 10px;
+}
+
+.tazko-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}

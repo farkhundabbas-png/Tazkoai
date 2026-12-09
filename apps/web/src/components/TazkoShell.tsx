@@ -1,0 +1,456 @@
+'use client';
+
+import { apiFetch } from '@/lib/api';
+import { useUiStore, type NavView, type UserSummary, type WorkspaceSummary } from '@/lib/store';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
+import { InboxView } from './views/InboxView';
+import {
+  BrainView,
+  ChannelsView,
+  CommitmentsView,
+  ContactsView,
+  NotificationsView,
+  PlatformAdminView,
+  ReportsView,
+  SettingsView,
+  TeamView,
+} from './views/PlatformViews';
+import { TodayView } from './views/TodayView';
+
+interface MeResponse {
+  user: UserSummary;
+  workspaces: WorkspaceSummary[];
+}
+
+export function TazkoShell() {
+  const router = useRouter();
+  const qc = useQueryClient();
+  const {
+    activeView,
+    setActiveView,
+    activeWorkspaceId,
+    setActiveWorkspaceId,
+    language,
+    setLanguage,
+    theme,
+    toggleTheme,
+    askAiOpen,
+    setAskAiOpen,
+    langPickerOpen,
+    setLangPickerOpen,
+    toastMessage,
+    showToast,
+  } = useUiStore();
+
+  const [askQuery, setAskQuery] = useState('');
+  const [askAnswer, setAskAnswer] = useState<{ answer: string; sources: Array<{ label: string; excerpt: string }> } | null>(null);
+  const [langSearch, setLangSearch] = useState('');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['me'],
+    queryFn: () => apiFetch<MeResponse>('/api/v1/auth/me'),
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (error) {
+      router.push('/login');
+    }
+  }, [error, router]);
+
+  useEffect(() => {
+    if (data?.workspaces && data.workspaces.length > 0 && !activeWorkspaceId) {
+      setActiveWorkspaceId(data.workspaces[0]!.id);
+    }
+  }, [data, activeWorkspaceId, setActiveWorkspaceId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setAskAiOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setAskAiOpen]);
+
+  if (isLoading || !data) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-sm" style={{ color: 'var(--text-secondary)' }}>
+        Loading TAZKO Production Workspace...
+      </div>
+    );
+  }
+
+  const activeWorkspace = data.workspaces.find((w) => w.id === activeWorkspaceId) ?? data.workspaces[0];
+
+  if (!activeWorkspace) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="tazko-card p-6 max-w-md text-center space-y-3">
+          <h2 className="font-bold text-lg">No Workspace Found</h2>
+          <button
+            type="button"
+            onClick={() => router.push('/login')}
+            className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-bold"
+          >
+            Create Workspace
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const isDukan = activeWorkspace.mode === 'DUKAN';
+  const currentLang = getLanguageByCode(language);
+
+  async function switchWorkspaceMode(mode: 'PRO' | 'DUKAN') {
+    if (!activeWorkspace || activeWorkspace.mode === mode) return;
+    await apiFetch(`/api/v1/workspaces/${activeWorkspace.id}`, {
+      method: 'PATCH',
+      workspaceId: activeWorkspace.id,
+      body: { mode },
+    });
+    showToast(`Switched to ${mode === 'DUKAN' ? '🏪 Simple Dukan Mode' : '🏢 Business Pro Mode'} (zero data loss)`);
+    void qc.invalidateQueries({ queryKey: ['me'] });
+  }
+
+  async function runAskAi(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeWorkspace || !askQuery.trim()) return;
+    try {
+      const res = await apiFetch<{ answer: string; sources: Array<{ label: string; excerpt: string }> }>(
+        `/api/v1/workspaces/${activeWorkspace.id}/ai/ask`,
+        { method: 'POST', workspaceId: activeWorkspace.id, body: { question: askQuery, lang: language } },
+      );
+      setAskAnswer(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'AI query blocked');
+    }
+  }
+
+  async function logout() {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+    window.localStorage.removeItem('tazko_token');
+    router.push('/login');
+  }
+
+  const navItems: Array<{ id: NavView; icon: string; label: string; hideInDukan?: boolean; superAdminOnly?: boolean }> = [
+    { id: 'today', icon: '☀️', label: isDukan ? 'Aaj Ka Hisab' : 'Today' },
+    { id: 'inbox', icon: '💬', label: isDukan ? 'Messages' : 'Unified Inbox' },
+    { id: 'orders', icon: '🧾', label: isDukan ? 'Orders & Parchi' : 'Orders' },
+    { id: 'khata', icon: '📒', label: 'Udhaar Khata' },
+    { id: 'ratelist', icon: '📋', label: 'Rate List' },
+    { id: 'riders', icon: '🛵', label: 'Riders' },
+    { id: 'brain', icon: '🧠', label: 'AI Brain', hideInDukan: true },
+    { id: 'channels', icon: '🔌', label: isDukan ? 'Apps' : 'Channels' },
+    { id: 'contacts', icon: '👥', label: 'Contacts' },
+    { id: 'commitments', icon: '🤝', label: 'Commitments' },
+    { id: 'team', icon: '🛡️', label: 'Team' },
+    { id: 'reports', icon: '📊', label: 'Reports' },
+    { id: 'notifications', icon: '🔔', label: 'Notifications' },
+    { id: 'settings', icon: '⚙️', label: 'Settings & AI' },
+    { id: 'admin', icon: '🏛️', label: 'Platform Admin', superAdminOnly: true },
+  ];
+
+  const visibleNav = navItems.filter(
+    (item) => (!item.hideInDukan || !isDukan) && (!item.superAdminOnly || data.user.isSuperAdmin),
+  );
+
+  return (
+    <div className="min-h-screen flex" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
+      {/* Sidebar */}
+      <aside
+        className={`${
+          mobileNavOpen ? 'fixed inset-y-0 left-0 z-40 flex' : 'hidden md:flex'
+        } w-60 flex-col border-r p-3 shrink-0`}
+        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl tazko-brand-logo text-white flex items-center justify-center font-bold">
+              ⚡
+            </div>
+            <div>
+              <div className="font-extrabold text-sm leading-tight" style={{ fontFamily: 'var(--font-display)' }}>
+                TAZKO{' '}
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                    isDukan ? 'bg-emerald-100 text-emerald-800' : 'bg-indigo-100 text-indigo-700'
+                  }`}
+                >
+                  {isDukan ? 'Dukan' : 'Pro'}
+                </span>
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                AI Chief of Staff
+              </div>
+            </div>
+          </div>
+          <button type="button" className="md:hidden text-sm" onClick={() => setMobileNavOpen(false)}>
+            ✕
+          </button>
+        </div>
+
+        {/* Workspace Switcher */}
+        <select
+          className="w-full px-2.5 py-1.5 text-xs font-semibold tazko-input mb-2.5"
+          value={activeWorkspace.id}
+          onChange={(e) => setActiveWorkspaceId(e.target.value)}
+        >
+          {data.workspaces.map((w) => (
+            <option key={w.id} value={w.id}>
+              {w.name}
+            </option>
+          ))}
+        </select>
+
+        {/* 1-Click Pro <-> Dukan Adaptive Switch */}
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl mb-3" style={{ background: 'var(--bg-subtle)' }}>
+          <button
+            type="button"
+            onClick={() => switchWorkspaceMode('PRO')}
+            className={`py-1.5 rounded-lg text-xs font-bold transition ${
+              !isDukan ? 'bg-indigo-600 text-white shadow' : ''
+            }`}
+          >
+            🏢 Pro
+          </button>
+          <button
+            type="button"
+            onClick={() => switchWorkspaceMode('DUKAN')}
+            className={`py-1.5 rounded-lg text-xs font-bold transition ${
+              isDukan ? 'bg-emerald-600 text-white shadow' : ''
+            }`}
+          >
+            🏪 Dukan
+          </button>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex-1 overflow-y-auto space-y-0.5">
+          {visibleNav.map((item) => {
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveView(item.id);
+                  setMobileNavOpen(false);
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition"
+                style={{
+                  background: active ? (isDukan ? 'var(--emerald-soft)' : 'var(--bg-active)') : 'transparent',
+                  color: active ? (isDukan ? 'var(--emerald)' : 'var(--accent)') : 'var(--text-secondary)',
+                }}
+              >
+                <span>{item.icon}</span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* User Footer */}
+        <div className="pt-3 mt-2 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 rounded-full bg-indigo-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+              {data.user.avatarInitials}
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate">{data.user.name}</div>
+              <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                {activeWorkspace.role}
+              </div>
+            </div>
+          </div>
+          <button type="button" onClick={logout} className="text-xs font-bold text-rose-600 shrink-0">
+            Logout
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Topbar */}
+        <header
+          className="h-14 border-b px-4 flex items-center justify-between gap-3 shrink-0"
+          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 flex-1 max-w-lg">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="md:hidden px-2 py-1 rounded-lg border text-xs font-bold"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              ☰
+            </button>
+            <button
+              type="button"
+              onClick={() => setAskAiOpen(true)}
+              className="flex-1 min-w-0 text-left px-3 py-1.5 rounded-xl text-xs flex items-center justify-between gap-2 border whitespace-nowrap overflow-hidden"
+              style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+            >
+              <span className="truncate">✨ Ask TAZKO Chief of Staff...</span>
+              <kbd className="hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/70 border shrink-0">Ctrl K</kbd>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setLangPickerOpen(true)}
+              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold border"
+              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+            >
+              {currentLang.flag} {currentLang.native} ▾
+            </button>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold border"
+              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+            >
+              {theme === 'light' ? '🌙' : '☀️'}
+            </button>
+          </div>
+        </header>
+
+        {/* Active View */}
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {activeView === 'today' && <TodayView workspace={activeWorkspace} />}
+          {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
+          {activeView === 'orders' && <OrdersView workspace={activeWorkspace} />}
+          {activeView === 'khata' && <KhataView workspace={activeWorkspace} />}
+          {activeView === 'ratelist' && <RateListView workspace={activeWorkspace} />}
+          {activeView === 'riders' && <RidersView workspace={activeWorkspace} />}
+          {activeView === 'brain' && <BrainView workspace={activeWorkspace} />}
+          {activeView === 'channels' && <ChannelsView workspace={activeWorkspace} />}
+          {activeView === 'contacts' && <ContactsView workspace={activeWorkspace} />}
+          {activeView === 'commitments' && <CommitmentsView workspace={activeWorkspace} />}
+          {activeView === 'team' && <TeamView workspace={activeWorkspace} />}
+          {activeView === 'reports' && <ReportsView workspace={activeWorkspace} />}
+          {activeView === 'notifications' && <NotificationsView workspace={activeWorkspace} />}
+          {activeView === 'settings' && <SettingsView workspace={activeWorkspace} />}
+          {activeView === 'admin' && <PlatformAdminView />}
+        </main>
+      </div>
+
+      {/* Global Ask AI Chief of Staff Modal (Solid opaque surface — fixes dark-mode bleed bug!) */}
+      {askAiOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setAskAiOpen(false)}>
+          <div
+            className="w-full max-w-xl rounded-2xl p-5 shadow-2xl border space-y-4"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-base">✨ Ask TAZKO Chief of Staff</h3>
+              <button type="button" onClick={() => setAskAiOpen(false)} className="text-sm font-bold">
+                ✕
+              </button>
+            </div>
+            <form onSubmit={runAskAi} className="flex gap-2">
+              <input
+                autoFocus
+                className="flex-1 px-3 py-2 text-sm tazko-input"
+                value={askQuery}
+                onChange={(e) => setAskQuery(e.target.value)}
+                placeholder="e.g. How much payment is outstanding? Which orders are pending?"
+              />
+              <button type="submit" className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white">
+                Ask
+              </button>
+            </form>
+            {askAnswer && (
+              <div className="space-y-3">
+                <div className="p-3.5 rounded-xl text-sm whitespace-pre-wrap" style={{ background: 'var(--bg-subtle)' }}>
+                  {askAnswer.answer}
+                </div>
+                {askAnswer.sources.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase" style={{ color: 'var(--text-muted)' }}>
+                      Source Evidence
+                    </div>
+                    {askAnswer.sources.map((s, idx) => (
+                      <div key={idx} className="text-xs px-2.5 py-1.5 rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <strong>{s.label}:</strong> {s.excerpt}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 25-Language Picker Modal */}
+      {langPickerOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setLangPickerOpen(false)}>
+          <div
+            className="w-full max-w-2xl rounded-2xl p-5 shadow-2xl border space-y-3"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-base">🌐 25-Language Selector (Auto-RTL)</h3>
+              <button type="button" onClick={() => setLangPickerOpen(false)} className="text-sm font-bold">
+                ✕
+              </button>
+            </div>
+            <input
+              className="w-full px-3 py-2 text-sm tazko-input"
+              placeholder="Search language..."
+              value={langSearch}
+              onChange={(e) => setLangSearch(e.target.value)}
+            />
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-80 overflow-y-auto">
+              {TAZKO_LANGUAGES.filter(
+                (l) =>
+                  l.label.toLowerCase().includes(langSearch.toLowerCase()) ||
+                  l.native.toLowerCase().includes(langSearch.toLowerCase()),
+              ).map((l) => (
+                <button
+                  key={l.code}
+                  type="button"
+                  onClick={() => {
+                    setLanguage(l.code);
+                    setLangPickerOpen(false);
+                    showToast(`Language switched to ${l.flag} ${l.native}${l.rtl ? ' (RTL)' : ''}`);
+                  }}
+                  className={`p-2.5 rounded-xl border text-left text-xs ${
+                    language === l.code ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-bold' : ''
+                  }`}
+                  style={{ borderColor: language === l.code ? undefined : 'var(--border-subtle)' }}
+                >
+                  <div>
+                    {l.flag} {l.native}
+                  </div>
+                  <div className="text-[10px] opacity-70">
+                    {l.label} {l.rtl ? '• RTL' : ''}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toastMessage && (
+        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl">
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,351 @@
+import { BadRequestException, Body, Controller, Delete, Get, Headers, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { CONNECTOR_REGISTRY, getConnector, type ConnectorCredentials } from '@tazko/connectors';
+import { prisma } from '@tazko/database';
+import { decryptSecret, encryptSecret } from '@tazko/security';
+import type { ChannelProvider } from '@tazko/shared';
+import { z } from 'zod';
+import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
+import { RealtimeService } from '../../common/realtime.gateway.js';
+
+const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+const ConfigureChannelSchema = z.object({
+  accountLabel: z.string().max(160).optional(),
+  sandboxMode: z.boolean().default(false),
+  credentials: z
+    .object({
+      accessToken: z.string().optional(),
+      phoneNumberId: z.string().optional(),
+      businessAccountId: z.string().optional(),
+      appSecret: z.string().optional(),
+      verifyToken: z.string().optional(),
+      botToken: z.string().optional(),
+      webhookSecret: z.string().optional(),
+      accountSid: z.string().optional(),
+      authToken: z.string().optional(),
+      fromNumber: z.string().optional(),
+      widgetKey: z.string().optional(),
+      pageId: z.string().optional(),
+      emailAddress: z.string().optional(),
+    })
+    .default({}),
+});
+
+@ApiTags('Channels & Webhooks')
+@Controller('api/v1')
+export class ChannelsController {
+  constructor(@Inject(RealtimeService) private readonly realtime: RealtimeService) {}
+
+  @RequirePermission('inbox:read')
+  @Get('workspaces/:workspaceId/channels')
+  async listChannels(@Param('workspaceId') workspaceId: string) {
+    const stored = await prisma.channelConnection.findMany({ where: { workspaceId } });
+    const byProvider = new Map(stored.map((c) => [c.provider, c]));
+
+    const channels = Object.values(CONNECTOR_REGISTRY).map((connector) => {
+      const dbRow = byProvider.get(connector.provider);
+      const status =
+        dbRow?.status ??
+        (connector.capabilities.requiresProviderApproval ? 'APPROVAL_REQUIRED' : 'NOT_CONFIGURED');
+
+      return {
+        provider: connector.provider,
+        displayName: connector.displayName,
+        slashCommand: connector.slashCommand,
+        priority: connector.priority,
+        capabilities: connector.capabilities,
+        status,
+        accountLabel: dbRow?.accountLabel ?? null,
+        sandboxMode: dbRow?.sandboxMode ?? false,
+        lastHealthCheckAt: dbRow?.lastHealthCheckAt ?? null,
+        lastError: dbRow?.lastError ?? null,
+        liveVerified: status === 'CONNECTED' && !dbRow?.sandboxMode,
+      };
+    });
+
+    return { channels };
+  }
+
+  @RequirePermission('channels:manage')
+  @Post('workspaces/:workspaceId/channels/:provider/configure')
+  async configureChannel(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const provider = providerRaw.toUpperCase() as ChannelProvider;
+    const connector = CONNECTOR_REGISTRY[provider];
+    if (!connector) {
+      throw new BadRequestException(`Unsupported channel provider: ${providerRaw}`);
+    }
+
+    const parsed = ConfigureChannelSchema.parse(body);
+    const creds: ConnectorCredentials = {
+      ...parsed.credentials,
+      sandboxMode: parsed.sandboxMode,
+    };
+
+    const validation = connector.validateCredentials(creds);
+    const encryptedCredentials = encryptSecret(JSON.stringify(creds), ENC_KEY());
+
+    const saved = await prisma.channelConnection.upsert({
+      where: { workspaceId_provider: { workspaceId, provider } },
+      update: {
+        displayName: connector.displayName,
+        accountLabel: parsed.accountLabel ?? (parsed.sandboxMode ? `${connector.displayName} (Sandbox)` : undefined),
+        status: validation.status,
+        encryptedCredentials,
+        sandboxMode: parsed.sandboxMode,
+        lastHealthCheckAt: new Date(),
+        lastError: validation.errors.length > 0 ? validation.errors.join('; ') : null,
+      },
+      create: {
+        workspaceId,
+        provider,
+        displayName: connector.displayName,
+        accountLabel: parsed.accountLabel ?? (parsed.sandboxMode ? `${connector.displayName} (Sandbox)` : null),
+        status: validation.status,
+        encryptedCredentials,
+        sandboxMode: parsed.sandboxMode,
+        lastHealthCheckAt: new Date(),
+        lastError: validation.errors.length > 0 ? validation.errors.join('; ') : null,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        workspaceId,
+        userId: req.auth!.userId,
+        action: 'channel.configured',
+        resource: 'ChannelConnection',
+        resourceId: saved.id,
+        details: { provider, status: saved.status, sandboxMode: saved.sandboxMode },
+      },
+    });
+
+    return {
+      channel: {
+        provider: saved.provider,
+        status: saved.status,
+        accountLabel: saved.accountLabel,
+        sandboxMode: saved.sandboxMode,
+        validationErrors: validation.errors,
+      },
+    };
+  }
+
+  @RequirePermission('channels:manage')
+  @Delete('workspaces/:workspaceId/channels/:provider')
+  async disconnectChannel(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const provider = providerRaw.toUpperCase() as ChannelProvider;
+    await prisma.channelConnection.updateMany({
+      where: { workspaceId, provider },
+      data: { status: 'DISCONNECTED', encryptedCredentials: null, lastHealthCheckAt: new Date() },
+    });
+    await prisma.auditLog.create({
+      data: {
+        workspaceId,
+        userId: req.auth!.userId,
+        action: 'channel.disconnected',
+        resource: 'ChannelConnection',
+        details: { provider },
+      },
+    });
+    return { ok: true, provider, status: 'DISCONNECTED' };
+  }
+
+  // ============================================================================
+  // Official Inbound Webhooks (WhatsApp, Telegram, Website Live Chat)
+  // ============================================================================
+
+  @PublicRoute()
+  @Get('webhooks/whatsapp/:workspaceId')
+  async verifyWhatsAppWebhook(
+    @Param('workspaceId') workspaceId: string,
+    @Query('hub.mode') mode: string,
+    @Query('hub.verify_token') verifyToken: string,
+    @Query('hub.challenge') challenge: string,
+  ) {
+    const conn = await prisma.channelConnection.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider: 'WHATSAPP' } },
+    });
+    const creds = this.readCreds(conn?.encryptedCredentials);
+    const expectedToken = creds.verifyToken ?? process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN;
+    if (mode === 'subscribe' && expectedToken && verifyToken === expectedToken) {
+      return challenge;
+    }
+    throw new UnauthorizedException('WhatsApp webhook verification token mismatch');
+  }
+
+  @PublicRoute()
+  @Post('webhooks/:provider/:workspaceId')
+  async ingestWebhook(
+    @Param('provider') providerRaw: string,
+    @Param('workspaceId') workspaceId: string,
+    @Headers() headers: Record<string, string | undefined>,
+    @Body() payload: unknown,
+  ) {
+    const provider = providerRaw.toUpperCase() as ChannelProvider;
+    const connector = getConnector(provider);
+    if (!connector) {
+      throw new BadRequestException(`Unknown webhook provider: ${providerRaw}`);
+    }
+
+    const conn = await prisma.channelConnection.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider } },
+    });
+    if (!conn || conn.status === 'DISCONNECTED' || conn.status === 'NOT_CONFIGURED') {
+      throw new BadRequestException(`Channel ${provider} is not active for this workspace`);
+    }
+
+    const creds = this.readCreds(conn.encryptedCredentials);
+    const rawBody = JSON.stringify(payload ?? {});
+
+    // Verify official webhook signature/secret unless running in explicit sandbox test mode
+    if (!conn.sandboxMode) {
+      const verified = connector.verifyWebhook(rawBody, headers, creds);
+      if (!verified) {
+        throw new UnauthorizedException(`Invalid ${provider} webhook signature or secret`);
+      }
+    }
+
+    const events = connector.normalizeInboundWebhook(payload);
+    const ingestedMessageIds: string[] = [];
+
+    for (const evt of events) {
+      // Idempotent event check (replay protection)
+      const dup = await prisma.message.findFirst({
+        where: { workspaceId, provider, providerEventId: evt.providerEventId },
+      });
+      if (dup) continue;
+
+      // Find or create customer identity (provisional if brand new!)
+      const existingIdentity = await prisma.customerIdentity.findUnique({
+        where: {
+          workspaceId_provider_externalUserId: {
+            workspaceId,
+            provider,
+            externalUserId: evt.externalSenderId,
+          },
+        },
+        include: { customer: true },
+      });
+
+      let customerId = existingIdentity?.customerId;
+      if (!customerId) {
+        const newCustomer = await prisma.customer.create({
+          data: {
+            workspaceId,
+            name: evt.senderName ?? evt.senderPhone ?? `${provider} Visitor ${evt.externalSenderId.slice(-4)}`,
+            phone: evt.senderPhone,
+            email: evt.senderEmail,
+            isProvisional: true,
+            tags: ['New Contact'],
+            identities: {
+              create: {
+                workspaceId,
+                provider,
+                externalUserId: evt.externalSenderId,
+                verified: false,
+              },
+            },
+          },
+        });
+        customerId = newCustomer.id;
+      }
+
+      // Find or create unified person conversation
+      let conversation = await prisma.conversation.findFirst({
+        where: { workspaceId, customerId },
+        orderBy: { lastMessageAt: 'desc' },
+      });
+
+      const metaWindowExpiresAt =
+        connector.capabilities.messagingWindowHours
+          ? new Date(Date.now() + connector.capabilities.messagingWindowHours * 60 * 60 * 1000)
+          : undefined;
+
+      if (!conversation) {
+        conversation = await prisma.conversation.create({
+          data: {
+            workspaceId,
+            customerId,
+            primaryChannel: provider,
+            status: 'OPEN',
+            unreadCount: 1,
+            lastMessageAt: evt.timestamp,
+            lastMessagePreview: evt.body.slice(0, 140),
+            metaWindowExpiresAt,
+          },
+        });
+      } else {
+        conversation = await prisma.conversation.update({
+          where: { id: conversation.id },
+          data: {
+            status: 'OPEN',
+            unreadCount: { increment: 1 },
+            lastMessageAt: evt.timestamp,
+            lastMessagePreview: evt.body.slice(0, 140),
+            ...(metaWindowExpiresAt ? { metaWindowExpiresAt } : {}),
+          },
+        });
+      }
+
+      const savedMsg = await prisma.message.create({
+        data: {
+          workspaceId,
+          conversationId: conversation.id,
+          provider,
+          direction: 'INBOUND',
+          contentType: evt.contentType,
+          body: evt.body,
+          mediaUrl: evt.mediaUrl,
+          mediaMimeType: evt.mediaMimeType,
+          providerEventId: evt.providerEventId,
+          deliveryStatus: 'DELIVERED',
+          createdAt: evt.timestamp,
+        },
+      });
+
+      ingestedMessageIds.push(savedMsg.id);
+
+      // Enqueue background AI enrichment job (worker enforces AI Firewall!)
+      await prisma.backgroundJob.create({
+        data: {
+          workspaceId,
+          queue: 'ai-enrichment',
+          jobType: 'INBOUND_MESSAGE_ANALYZE',
+          idempotencyKey: `analyze_${savedMsg.id}`,
+          payload: {
+            workspaceId,
+            conversationId: conversation.id,
+            messageId: savedMsg.id,
+            customerId,
+          },
+        },
+      });
+
+      this.realtime.emitToWorkspace(workspaceId, 'message:new', {
+        conversationId: conversation.id,
+        message: savedMsg,
+      });
+    }
+
+    return { ok: true, received: events.length, ingested: ingestedMessageIds.length, messageIds: ingestedMessageIds };
+  }
+
+  private readCreds(encrypted: string | null | undefined): ConnectorCredentials {
+    if (!encrypted) return {};
+    try {
+      return JSON.parse(decryptSecret(encrypted, ENC_KEY())) as ConnectorCredentials;
+    } catch {
+      return {};
+    }
+  }
+}

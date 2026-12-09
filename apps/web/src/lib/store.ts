@@ -1,0 +1,95 @@
+'use client';
+
+import { create } from 'zustand';
+
+export type NavView =
+  | 'today'
+  | 'inbox'
+  | 'orders'
+  | 'khata'
+  | 'ratelist'
+  | 'riders'
+  | 'brain'
+  | 'channels'
+  | 'contacts'
+  | 'commitments'
+  | 'team'
+  | 'reports'
+  | 'settings'
+  | 'notifications'
+  | 'admin';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  mode: 'PRO' | 'DUKAN';
+  businessCategory: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES';
+  defaultLanguage: string;
+  currency: string;
+  aiTrustMode: 'COPILOT' | 'AFTER_HOURS' | 'SMART_AUTOPILOT';
+  aiEnabled: boolean;
+  subscriptionTier: string;
+  isDemoSeeded: boolean;
+  onboardingCompleted: boolean;
+  role: string;
+  paymentAccountDetails?: string | null;
+}
+
+export interface UserSummary {
+  id: string;
+  email: string;
+  name: string;
+  avatarInitials: string;
+  isSuperAdmin: boolean;
+  preferredLanguage: string;
+}
+
+interface UiState {
+  activeView: NavView;
+  activeWorkspaceId: string | null;
+  selectedConversationId: string | null;
+  language: string;
+  theme: 'light' | 'dark';
+  askAiOpen: boolean;
+  langPickerOpen: boolean;
+  toastMessage: string | null;
+  setActiveView: (view: NavView) => void;
+  setActiveWorkspaceId: (id: string | null) => void;
+  setSelectedConversationId: (id: string | null) => void;
+  setLanguage: (code: string) => void;
+  toggleTheme: () => void;
+  setAskAiOpen: (open: boolean) => void;
+  setLangPickerOpen: (open: boolean) => void;
+  showToast: (msg: string) => void;
+}
+
+export const useUiStore = create<UiState>((set) => ({
+  activeView: 'today',
+  activeWorkspaceId: null,
+  selectedConversationId: null,
+  language: 'ur',
+  theme: 'light',
+  askAiOpen: false,
+  langPickerOpen: false,
+  toastMessage: null,
+  setActiveView: (activeView) => set({ activeView }),
+  setActiveWorkspaceId: (activeWorkspaceId) => set({ activeWorkspaceId, selectedConversationId: null }),
+  setSelectedConversationId: (selectedConversationId) => set({ selectedConversationId }),
+  setLanguage: (language) => set({ language }),
+  toggleTheme: () =>
+    set((s) => {
+      const next = s.theme === 'light' ? 'dark' : 'light';
+      if (typeof document !== 'undefined') {
+        if (next === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        else document.documentElement.removeAttribute('data-theme');
+      }
+      return { theme: next };
+    }),
+  setAskAiOpen: (askAiOpen) => set({ askAiOpen }),
+  setLangPickerOpen: (langPickerOpen) => set({ langPickerOpen }),
+  showToast: (toastMessage) => {
+    set({ toastMessage });
+    setTimeout(() => set((s) => (s.toastMessage === toastMessage ? { toastMessage: null } : s)), 3800);
+  },
+}));
