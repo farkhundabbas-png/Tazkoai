@@ -305,6 +305,27 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
   const [credExtra, setCredExtra] = useState('');
   const [credSecret, setCredSecret] = useState('');
   const [credLabel, setCredLabel] = useState('');
+  const [diagnostic, setDiagnostic] = useState<{
+    provider: string;
+    status: string;
+    webhookUrl: string;
+    liveProbe: { ok: boolean; mode: string; detail: string };
+    lastInboundAt: string | null;
+    lastOutboundAt: string | null;
+    failedOutboundCount: number;
+  } | null>(null);
+
+  async function runDiagnostic(provider: string) {
+    try {
+      const res = await apiFetch<NonNullable<typeof diagnostic>>(
+        `/api/v1/workspaces/${workspace.id}/channels/${provider}/test`,
+        { method: 'POST', workspaceId: workspace.id },
+      );
+      setDiagnostic(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Diagnostic failed');
+    }
+  }
 
   const { data } = useQuery({
     queryKey: ['channels', workspace.id],
@@ -396,6 +417,22 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
         <code className="block p-2 rounded-lg overflow-x-auto">{`<iframe src="${widgetUrl}" style="width:380px;height:560px;border:none;border-radius:16px;" />`}</code>
       </div>
 
+      {diagnostic && (
+        <div className="tazko-card p-4 border-2 border-emerald-400 text-xs space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="font-extrabold text-sm">🩺 Channel Diagnostics — {diagnostic.provider} ({diagnostic.status})</span>
+            <button type="button" onClick={() => setDiagnostic(null)} className="font-bold">✕ Close</button>
+          </div>
+          <div><strong>Probe ({diagnostic.liveProbe.mode}):</strong> {diagnostic.liveProbe.ok ? '✅' : '⚠️'} {diagnostic.liveProbe.detail}</div>
+          <div><strong>Webhook URL:</strong> <code>{diagnostic.webhookUrl}</code></div>
+          <div>
+            <strong>Last Inbound:</strong> {diagnostic.lastInboundAt ? new Date(diagnostic.lastInboundAt).toLocaleString() : 'None yet'} •{' '}
+            <strong>Last Outbound:</strong> {diagnostic.lastOutboundAt ? new Date(diagnostic.lastOutboundAt).toLocaleString() : 'None yet'} •{' '}
+            <strong>Failed Sends:</strong> {diagnostic.failedOutboundCount}
+          </div>
+        </div>
+      )}
+
       {configuringProvider && (
         <form onSubmit={saveLiveCredentials} className="tazko-card p-4 border-2 border-indigo-400 space-y-3">
           <div className="flex items-center justify-between">
@@ -428,7 +465,10 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
               </div>
               <div className="text-xs mt-2" style={{ color: 'var(--text-muted)' }}>{ch.accountLabel ?? 'No live credentials configured'}</div>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => runDiagnostic(ch.provider)} className="px-2.5 py-1.5 rounded-xl text-xs font-bold border" style={{ borderColor: 'var(--border-strong)' }}>
+                🩺 Test
+              </button>
               <button type="button" onClick={() => setConfiguringProvider(ch.provider)} className="flex-1 py-1.5 rounded-xl text-xs font-bold border border-indigo-200 text-indigo-700 hover:bg-indigo-50">
                 Configure API
               </button>
@@ -628,13 +668,23 @@ export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
 
   const [name, setName] = useState(workspace.name);
   const [paymentAccountDetails, setPaymentAccountDetails] = useState(workspace.paymentAccountDetails ?? '');
-  const [aiProvider, setAiProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'openai_compatible' | 'local'>('gemini');
+  const [aiProvider, setAiProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'azure_openai' | 'openai_compatible' | 'local'>('gemini');
   const [aiLightModel, setAiLightModel] = useState('gemini-2.5-flash-lite');
   const [aiHeavyModel, setAiHeavyModel] = useState('gemini-2.5-flash');
   const [aiApiKey, setAiApiKey] = useState('');
   const [aiDailyBudgetUsd, setAiDailyBudgetUsd] = useState('2.00');
   const [aiEnabled, setAiEnabled] = useState(workspace.aiEnabled);
   const [connTestMsg, setConnTestMsg] = useState<string | null>(null);
+  const [capSuiteResults, setCapSuiteResults] = useState<Record<string, { status: string; detail: string }> | null>(null);
+
+  const { data: entitlementsData } = useQuery({
+    queryKey: ['entitlements', workspace.id],
+    queryFn: () =>
+      apiFetch<{
+        plan: { displayName: string; tier: string; maxUsers: number; maxChannels: number; maxAiRules: number; maxKnowledgeDocs: number; maxMonthlyOrders: number; monthlyAiBudgetUsd: number };
+        usage: { users: number; channels: number; aiRules: number; knowledgeDocs: number; monthlyOrders: number; monthlyAiSpendUsd: string };
+      }>(`/api/v1/workspaces/${workspace.id}/entitlements`, { workspaceId: workspace.id }),
+  });
 
   const { data: capsData } = useQuery({
     queryKey: ['ai-caps', workspace.id],
@@ -674,15 +724,12 @@ export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
   async function runConnectionTest() {
     setConnTestMsg('Testing live provider connection...');
     try {
-      const res = await apiFetch<{ test: { ok: boolean; latencyMs: number; error?: string; provider: string; model: string } }>(
-        `/api/v1/workspaces/${workspace.id}/ai/test-connection`,
-        { method: 'POST', workspaceId: workspace.id, body: { provider: aiProvider, lightModel: aiLightModel, ...(aiApiKey ? { apiKey: aiApiKey } : {}) } },
+      const res = await apiFetch<{ results: Record<string, { status: string; detail: string }> }>(
+        `/api/v1/workspaces/${workspace.id}/ai/test-capabilities`,
+        { method: 'POST', workspaceId: workspace.id, body: { provider: aiProvider, lightModel: aiLightModel, heavyModel: aiHeavyModel, ...(aiApiKey ? { apiKey: aiApiKey } : {}) } },
       );
-      setConnTestMsg(
-        res.test.ok
-          ? `✅ Connected to ${res.test.provider} (${res.test.model}) in ${res.test.latencyMs}ms`
-          : `⚠️ Connection failed: ${res.test.error ?? 'Unknown error'}`,
-      );
+      setCapSuiteResults(res.results);
+      setConnTestMsg(`Capability verification completed for ${aiProvider} (honest live probe — no simulated pass).`);
     } catch (err) {
       setConnTestMsg(`⚠️ ${err instanceof Error ? err.message : 'Connection test error'}`);
     }
@@ -716,6 +763,7 @@ export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
               <option value="gemini">Google Gemini</option>
               <option value="openai">OpenAI</option>
               <option value="anthropic">Anthropic</option>
+              <option value="azure_openai">Azure OpenAI</option>
               <option value="openai_compatible">OpenAI-Compatible</option>
               <option value="local">Local Model (Ollama/vLLM)</option>
             </select>
@@ -732,11 +780,42 @@ export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
           Enable Workspace AI Processing (uncheck to activate full Workspace AI Firewall)
         </label>
         {connTestMsg && <div className="p-2.5 rounded-xl bg-slate-100 text-slate-800 text-xs font-semibold">{connTestMsg}</div>}
+        {capSuiteResults && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+            {Object.entries(capSuiteResults).map(([cap, res]) => (
+              <div key={cap} className="p-2.5 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-bold uppercase text-[10px]">{cap}</div>
+                <div className="font-mono font-bold mt-0.5">{res.status}</div>
+                <div className="text-[11px] opacity-75">{res.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex gap-2">
           <button type="submit" className="px-5 py-2.5 rounded-xl text-sm font-bold bg-indigo-600 text-white">Save Settings</button>
-          <button type="button" onClick={runConnectionTest} className="px-4 py-2.5 rounded-xl text-sm font-bold border border-indigo-200 text-indigo-700">🔌 Test Live Connection</button>
+          <button type="button" onClick={runConnectionTest} className="px-4 py-2.5 rounded-xl text-sm font-bold border border-indigo-200 text-indigo-700">🔌 Run 6-Capability Live Test</button>
         </div>
       </form>
+
+      {/* SaaS Subscription Plan Entitlements & Live Usage */}
+      {entitlementsData && (
+        <div className="tazko-card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-sm">💳 Subscription Plan & Server-Enforced Limits</h2>
+            <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800">
+              {entitlementsData.plan.displayName} ({entitlementsData.plan.tier})
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Users: <strong>{entitlementsData.usage.users} / {entitlementsData.plan.maxUsers}</strong></div>
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Channels: <strong>{entitlementsData.usage.channels} / {entitlementsData.plan.maxChannels}</strong></div>
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>AI Rules: <strong>{entitlementsData.usage.aiRules} / {entitlementsData.plan.maxAiRules}</strong></div>
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>KB Docs: <strong>{entitlementsData.usage.knowledgeDocs} / {entitlementsData.plan.maxKnowledgeDocs}</strong></div>
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Monthly Orders: <strong>{entitlementsData.usage.monthlyOrders} / {entitlementsData.plan.maxMonthlyOrders}</strong></div>
+            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>AI Spend: <strong>${entitlementsData.usage.monthlyAiSpendUsd} / ${entitlementsData.plan.monthlyAiBudgetUsd}</strong></div>
+          </div>
+        </div>
+      )}
 
       {/* Provider Capability Detection Matrix */}
       {capsData && (
@@ -767,24 +846,65 @@ export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
 }
 
 export function NotificationsView({ workspace }: { workspace: WorkspaceSummary }) {
+  const { showToast } = useUiStore();
+  const qc = useQueryClient();
+  const [unreadOnly, setUnreadOnly] = useState(false);
+
   const { data } = useQuery({
-    queryKey: ['notifications', workspace.id],
+    queryKey: ['notifications', workspace.id, unreadOnly],
     queryFn: () =>
-      apiFetch<{ notifications: Array<{ id: string; title: string; body: string; severity: string; createdAt: string }> }>(
-        `/api/v1/workspaces/${workspace.id}/notifications`,
+      apiFetch<{ notifications: Array<{ id: string; title: string; body: string; severity: string; readAt: string | null; createdAt: string }>; unreadCount: number }>(
+        `/api/v1/workspaces/${workspace.id}/notifications?unreadOnly=${unreadOnly}`,
         { workspaceId: workspace.id },
       ),
   });
 
+  async function markRead(id: string) {
+    await apiFetch(`/api/v1/workspaces/${workspace.id}/notifications/${id}/read`, { method: 'PATCH', workspaceId: workspace.id });
+    void qc.invalidateQueries({ queryKey: ['notifications', workspace.id] });
+  }
+
+  async function markAllRead() {
+    await apiFetch(`/api/v1/workspaces/${workspace.id}/notifications/read-all`, { method: 'POST', workspaceId: workspace.id });
+    showToast('All notifications marked read');
+    void qc.invalidateQueries({ queryKey: ['notifications', workspace.id] });
+  }
+
   return (
     <div className="space-y-4 max-w-4xl mx-auto">
-      <h1 className="text-xl font-extrabold">🔔 Workspace Notifications</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-extrabold">🔔 Workspace Notifications ({data?.unreadCount ?? 0} unread)</h1>
+        <div className="flex gap-2">
+          <button type="button" onClick={() => setUnreadOnly((u) => !u)} className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${unreadOnly ? 'bg-indigo-600 text-white' : ''}`}>
+            {unreadOnly ? 'Showing Unread' : 'Filter Unread'}
+          </button>
+          <button type="button" onClick={markAllRead} className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white">
+            ✓ Mark All Read
+          </button>
+        </div>
+      </div>
       <div className="tazko-card p-4 space-y-2">
-        {(data?.notifications ?? []).length === 0 && <div className="text-sm text-slate-500">All caught up — zero unread notifications.</div>}
+        {(data?.notifications ?? []).length === 0 && <div className="text-sm text-slate-500">All caught up — zero matching notifications.</div>}
         {(data?.notifications ?? []).map((n) => (
-          <div key={n.id} className="p-3 rounded-xl border text-sm" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="font-bold">{n.title}</div>
-            <div className="text-xs text-slate-500">{n.body}</div>
+          <div
+            key={n.id}
+            className={`p-3 rounded-xl border text-sm flex items-start justify-between gap-3 ${!n.readAt ? 'bg-indigo-50/40 border-indigo-200' : ''}`}
+            style={{ borderColor: !n.readAt ? undefined : 'var(--border-subtle)' }}
+          >
+            <div>
+              <div className="font-bold flex items-center gap-2">
+                <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${n.severity === 'URGENT' ? 'bg-rose-100 text-rose-800' : n.severity === 'WARN' ? 'bg-amber-100 text-amber-800' : 'bg-indigo-100 text-indigo-800'}`}>
+                  {n.severity}
+                </span>
+                <span>{n.title}</span>
+              </div>
+              <div className="text-xs text-slate-500 mt-0.5">{n.body}</div>
+            </div>
+            {!n.readAt && (
+              <button type="button" onClick={() => markRead(n.id)} className="text-xs font-bold text-indigo-700 shrink-0">
+                Mark Read
+              </button>
+            )}
           </div>
         ))}
       </div>

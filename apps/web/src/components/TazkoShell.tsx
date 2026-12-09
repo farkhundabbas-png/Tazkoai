@@ -50,6 +50,18 @@ export function TazkoShell() {
   const [askAnswer, setAskAnswer] = useState<{ answer: string; sources: Array<{ label: string; excerpt: string }> } | null>(null);
   const [langSearch, setLangSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [isOffline, setIsOffline] = useState(false);
+
+  useEffect(() => {
+    const update = () => setIsOffline(!navigator.onLine);
+    update();
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['me'],
@@ -323,6 +335,13 @@ export function TazkoShell() {
             </button>
           </div>
         </header>
+
+        {/* Offline Banner (never queues financial/outbound actions silently) */}
+        {isOffline && (
+          <div className="px-4 py-2 bg-amber-100 border-b border-amber-300 text-amber-950 text-xs font-bold text-center">
+            📡 You are offline. Outbound messages and financial ledger posts are paused until connection resumes.
+          </div>
+        )}
 
         {/* Active View */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">

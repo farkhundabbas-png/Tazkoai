@@ -88,6 +88,16 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
       ),
   });
 
+  const { data: checklistData } = useQuery({
+    queryKey: ['setup-checklist', workspace.id],
+    queryFn: () =>
+      apiFetch<{
+        completedCount: number;
+        totalCount: number;
+        steps: Array<{ id: number; title: string; completed: boolean; targetView: string }>;
+      }>(`/api/v1/workspaces/${workspace.id}/setup-checklist`, { workspaceId: workspace.id }),
+  });
+
   const cards = deckData?.cards ?? [];
   const currentCard = cards[deckIndex % Math.max(1, cards.length)];
   const draftValue = editedDraft ?? currentCard?.suggestedReply ?? '';
@@ -418,6 +428,42 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
           </div>
         )}
       </div>
+
+      {/* Real DB-Computed 10-Step Pilot Setup Checklist (Zero Fake Toggles) */}
+      {checklistData && (
+        <div className="tazko-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-base">🚀 Pilot Setup Checklist (Live DB Progress)</h2>
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                Automatically reflects completed workspace actions — click any step to open its workflow.
+              </p>
+            </div>
+            <span className="text-xs font-mono font-bold px-3 py-1 rounded-full bg-emerald-100 text-emerald-800">
+              {checklistData.completedCount} / {checklistData.totalCount} completed
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+            {checklistData.steps.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => setActiveView(s.targetView as Parameters<typeof setActiveView>[0])}
+                className={`text-left p-2.5 rounded-xl border text-xs transition ${
+                  s.completed
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'hover:border-indigo-400'
+                }`}
+                style={{ borderColor: s.completed ? undefined : 'var(--border-subtle)' }}
+              >
+                <div className="font-bold">
+                  {s.completed ? '✅' : '⬜'} {s.id}. {s.title}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

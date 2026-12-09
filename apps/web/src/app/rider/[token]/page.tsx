@@ -32,11 +32,27 @@ export default function RiderPortalPage() {
   const [paymentMode, setPaymentMode] = useState<'FULL_CASH' | 'PARTIAL_CASH_UDHAAR' | 'FULL_UDHAAR' | 'DIGITAL_TRANSFER'>('FULL_CASH');
   const [cashCollected, setCashCollected] = useState('');
   const [address, setAddress] = useState('');
+  const [gpsPinUrl, setGpsPinUrl] = useState('');
   const [notes, setNotes] = useState('');
   const [proofPhotoUrl, setProofPhotoUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  function captureGpsWithPermission() {
+    if (!navigator.geolocation) {
+      setError('Geolocation is not supported on this browser.');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const link = `https://maps.google.com/?q=${pos.coords.latitude.toFixed(6)},${pos.coords.longitude.toFixed(6)}`;
+        setGpsPinUrl(link);
+        setStatusMsg('GPS location pin captured with rider permission.');
+      },
+      () => setError('Location permission denied — delivery can still be completed without GPS.'),
+    );
+  }
 
   useEffect(() => {
     apiFetch<{ order: ScopedRiderOrder }>(`/api/v1/rider/${encodeURIComponent(token)}`)
@@ -66,6 +82,7 @@ export default function RiderPortalPage() {
           deliveryAddress: address || undefined,
           deliveryNotes: notes || undefined,
           proofPhotoUrl: proofPhotoUrl || undefined,
+          gpsPinUrl: gpsPinUrl || undefined,
           failed,
           failureReason: failed ? notes || 'Customer unavailable' : undefined,
         },
@@ -122,6 +139,25 @@ export default function RiderPortalPage() {
                 {order.customerPhone && <div className="text-xs text-slate-600">{order.customerPhone}</div>}
                 <div className="text-xs font-semibold mt-1 text-indigo-700">
                   Status: {order.status} • Payment: {order.paymentStatus}
+                </div>
+                <div className="flex flex-wrap gap-2 mt-2">
+                  {order.deliveryAddress && (
+                    <a
+                      href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(order.deliveryAddress)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-indigo-100 text-indigo-800"
+                    >
+                      🗺️ Navigate in Maps
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={captureGpsWithPermission}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-100 text-emerald-800"
+                  >
+                    📍 {gpsPinUrl ? 'GPS Pin Ready' : 'Capture Delivery GPS'}
+                  </button>
                 </div>
               </div>
 
