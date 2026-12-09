@@ -4,9 +4,11 @@ import { apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode } from '@tazko/shared';
+import { useState } from 'react';
 
 interface BriefingResponse {
   language: { code: string; label: string; native: string; flag: string; rtl: boolean };
+  range: string;
   generatedAt: string;
   stats: {
     prioritizedConversations: number;
@@ -19,6 +21,7 @@ interface BriefingResponse {
     conversationId: string;
     customerName: string;
     channel: string;
+    assignedAgentName: string;
     statusBadge: string;
     summary: string;
     khataBalance: string;
@@ -36,18 +39,58 @@ interface BriefingResponse {
   }>;
 }
 
+interface FollowUpCard {
+  conversationId: string;
+  customerName: string;
+  channel: string;
+  lastInteractionAt: string;
+  lastMessagePreview: string;
+  reason: string;
+  confirmedValue: string | null;
+  currency: string;
+  suggestedReply: string;
+}
+
 export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
   const { language, setLanguage, setActiveView, setSelectedConversationId, setAskAiOpen, showToast } = useUiStore();
   const qc = useQueryClient();
   const langMeta = getLanguageByCode(language);
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['briefing', workspace.id, language],
+  const [range, setRange] = useState<'all' | 'today' | 'yesterday' | '7d' | '30d'>('all');
+  const [channel, setChannel] = useState('ALL');
+  const [agentId, setAgentId] = useState('ALL');
+  const [deckIndex, setDeckIndex] = useState(0);
+  const [editedDraft, setEditedDraft] = useState<string | null>(null);
+
+  const { data: teamData } = useQuery({
+    queryKey: ['team', workspace.id],
     queryFn: () =>
-      apiFetch<BriefingResponse>(`/api/v1/workspaces/${workspace.id}/ai/briefing?lang=${encodeURIComponent(language)}`, {
+      apiFetch<{ members: Array<{ id: string; name: string }> }>(`/api/v1/workspaces/${workspace.id}/team`, {
         workspaceId: workspace.id,
       }),
   });
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['briefing', workspace.id, language, range, channel, agentId],
+    queryFn: () =>
+      apiFetch<BriefingResponse>(
+        `/api/v1/workspaces/${workspace.id}/ai/briefing?lang=${encodeURIComponent(language)}&range=${range}&channel=${channel}&agentId=${agentId}`,
+        { workspaceId: workspace.id },
+      ),
+  });
+
+  const { data: deckData } = useQuery({
+    queryKey: ['followup-deck', workspace.id, language],
+    queryFn: () =>
+      apiFetch<{ cards: FollowUpCard[] }>(
+        `/api/v1/workspaces/${workspace.id}/ai/followup-deck?lang=${encodeURIComponent(language)}`,
+        { workspaceId: workspace.id },
+      ),
+  });
+
+  const cards = deckData?.cards ?? [];
+  const currentCard = cards[deckIndex % Math.max(1, cards.length)];
+  const draftValue = editedDraft ?? currentCard?.suggestedReply ?? '';
 
   async function completeCommitment(id: string) {
     await apiFetch(`/api/v1/workspaces/${workspace.id}/ai/commitments/${id}`, {
@@ -56,6 +99,37 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
       body: { status: 'COMPLETED' },
     });
     showToast('Commitment marked completed');
+    void qc.invalidateQueries({ queryKey: ['briefing', workspace.id] });
+  }
+
+  async function approveAndSendCard() {
+    if (!currentCard || !draftValue.trim()) return;
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/conversations/${currentCard.conversationId}/messages`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { body: draftValue.trim(), direction: 'OUTBOUND' },
+      });
+      setEditedDraft(null);
+      setDeckIndex((i) => i + 1);
+      showToast(`Follow-up approved & sent to ${currentCard.customerName}!`);
+      void qc.invalidateQueries({ queryKey: ['followup-deck', workspace.id] });
+      void qc.invalidateQueries({ queryKey: ['briefing', workspace.id] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to send follow-up');
+    }
+  }
+
+  async function cardAction(action: 'SNOOZE' | 'DISMISS') {
+    if (!currentCard) return;
+    await apiFetch(`/api/v1/workspaces/${workspace.id}/ai/followup-deck/${currentCard.conversationId}/action`, {
+      method: 'POST',
+      workspaceId: workspace.id,
+      body: { action },
+    });
+    setEditedDraft(null);
+    showToast(action === 'SNOOZE' ? 'Conversation snoozed' : 'Follow-up dismissed');
+    void qc.invalidateQueries({ queryKey: ['followup-deck', workspace.id] });
     void qc.invalidateQueries({ queryKey: ['briefing', workspace.id] });
   }
 
@@ -75,7 +149,7 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setAskAiOpen(true)}
@@ -94,6 +168,46 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
         </div>
       </div>
 
+      {/* Filters Row: Date Range, Channel & Agent */}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <div className="flex gap-1 p-1 rounded-xl tazko-card">
+          {(
+            [
+              ['all', 'All'],
+              ['today', 'Today'],
+              ['yesterday', 'Yesterday'],
+              ['7d', 'Last 7d'],
+              ['30d', 'Last 30d'],
+            ] as const
+          ).map(([val, lbl]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => setRange(val)}
+              className={`px-2.5 py-1 rounded-lg font-bold ${range === val ? 'bg-indigo-600 text-white' : ''}`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+        <select className="px-2.5 py-1.5 rounded-xl text-xs font-semibold tazko-input" value={channel} onChange={(e) => setChannel(e.target.value)}>
+          <option value="ALL">All Channels</option>
+          <option value="WHATSAPP">WhatsApp</option>
+          <option value="TELEGRAM">Telegram</option>
+          <option value="WEBCHAT">Webchat</option>
+          <option value="MESSENGER">Messenger</option>
+          <option value="INSTAGRAM">Instagram</option>
+        </select>
+        <select className="px-2.5 py-1.5 rounded-xl text-xs font-semibold tazko-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+          <option value="ALL">All Agents</option>
+          {(teamData?.members ?? []).map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
       {/* 60-Second Structured AI Briefing Table */}
       <div className="tazko-briefing p-5 shadow-md" dir={langMeta.rtl ? 'rtl' : 'ltr'}>
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -102,7 +216,7 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
               60-Second Structured AI Briefing • {langMeta.flag} {langMeta.native}
             </div>
             <div className="text-sm opacity-95 mt-0.5">
-              Grounded directly in your authorized conversations, pending orders & Khata balances (AI Firewall-locked chats excluded).
+              Grounded in authorized conversations, pending orders & Khata balances (AI Firewall-locked chats excluded).
             </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -125,11 +239,7 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
         </div>
 
         {isLoading && <div className="text-sm py-6 opacity-80">Generating briefing from database...</div>}
-        {error && (
-          <div className="p-3 rounded-xl bg-rose-500/30 text-sm">
-            {error instanceof Error ? error.message : 'Unable to load briefing'}
-          </div>
-        )}
+        {error && <div className="p-3 rounded-xl bg-rose-500/30 text-sm">{error instanceof Error ? error.message : 'Unable to load briefing'}</div>}
 
         {data && (
           <div className="overflow-x-auto rounded-xl bg-white/10 border border-white/15">
@@ -147,7 +257,7 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
                 {data.items.length === 0 && (
                   <tr>
                     <td colSpan={5} className="py-6 text-center opacity-80">
-                      No urgent open conversations right now.
+                      No matching conversations for the selected filters.
                     </td>
                   </tr>
                 )}
@@ -158,7 +268,9 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
                     </td>
                     <td className="py-2.5 px-3">
                       <div className="font-bold">{item.customerName}</div>
-                      <div className="text-xs opacity-75">{item.channel}</div>
+                      <div className="text-xs opacity-75">
+                        {item.channel} • {item.assignedAgentName}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 max-w-md">{item.summary}</td>
                     <td className="py-2.5 px-3 whitespace-nowrap font-mono text-xs">
@@ -188,101 +300,124 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
       {data && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="tazko-card p-4">
-            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-              Total Udhaar Khata Receivable
-            </div>
-            <div className="text-2xl font-extrabold mt-1 text-rose-600">
-              {workspace.currency} {data.stats.totalOutstandingKhata}
-            </div>
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Total Udhaar Khata Receivable</div>
+            <div className="text-2xl font-extrabold mt-1 text-rose-600">{workspace.currency} {data.stats.totalOutstandingKhata}</div>
           </div>
           <div className="tazko-card p-4">
-            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-              Pending / Active Orders
-            </div>
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Pending / Active Orders</div>
             <div className="text-2xl font-extrabold mt-1 text-emerald-600">{data.stats.pendingOrdersCount}</div>
           </div>
           <div className="tazko-card p-4">
-            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-              Prioritized Conversations
-            </div>
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Prioritized Conversations</div>
             <div className="text-2xl font-extrabold mt-1 text-indigo-600">{data.stats.prioritizedConversations}</div>
           </div>
           <div className="tazko-card p-4">
-            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
-              Overdue Commitments
-            </div>
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Overdue Commitments</div>
             <div className="text-2xl font-extrabold mt-1 text-amber-600">{data.stats.overdueCommitments}</div>
           </div>
         </div>
       )}
 
-      {/* Commitment & Promise Radar */}
-      {data && (
-        <div className="tazko-card p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="font-bold text-base">🤝 Commitment & Promise Radar</h2>
-            <button
-              type="button"
-              onClick={() => setActiveView('commitments')}
-              className="text-xs font-bold text-indigo-600"
-            >
-              Manage All →
-            </button>
+      {/* 2-Column Command Area: Actionable Follow-Up Deck + Commitment Radar */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Actionable Follow-Up Deck */}
+        <div className="tazko-card p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-bold text-base">⚡ 60-Second Follow-Up Deck</h2>
+            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
+              {cards.length} pending
+            </span>
           </div>
-          <div className="space-y-2">
-            {data.commitments.length === 0 && (
-              <div className="text-sm" style={{ color: 'var(--text-muted)' }}>
-                No open commitments.
-              </div>
-            )}
-            {data.commitments.map((c) => (
-              <div
-                key={c.id}
-                className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border"
-                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                        c.status === 'OVERDUE' ? 'bg-rose-100 text-rose-700' : 'bg-indigo-100 text-indigo-700'
-                      }`}
-                    >
-                      {c.owner === 'MINE' ? 'You Promised' : 'They Promised'} • {c.status}
-                    </span>
-                    <span className="text-sm font-bold">{c.customer.name}</span>
-                  </div>
-                  <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
-                    {c.summary}
-                  </div>
+          {!currentCard ? (
+            <div className="text-xs py-6 text-center" style={{ color: 'var(--text-muted)' }}>
+              All follow-ups cleared!
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="p-3 rounded-xl border text-xs" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm">{currentCard.customerName}</span>
+                  <span className="font-mono font-bold text-emerald-700">
+                    {currentCard.confirmedValue ? `${currentCard.currency} ${currentCard.confirmedValue}` : currentCard.channel}
+                  </span>
                 </div>
-                <div className="flex gap-2">
-                  {c.conversationId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedConversationId(c.conversationId);
-                        setActiveView('inbox');
-                      }}
-                      className="px-2.5 py-1 rounded-lg text-xs font-semibold border"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    >
-                      Jump to Chat
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => completeCommitment(c.id)}
-                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white"
-                  >
-                    ✓ Done
+                <div className="text-indigo-700 font-semibold mt-0.5">{currentCard.reason}</div>
+                <div className="mt-1 opacity-80">&ldquo;{currentCard.lastMessagePreview}&rdquo;</div>
+              </div>
+              <textarea
+                rows={3}
+                className="w-full p-2.5 text-xs tazko-input"
+                value={draftValue}
+                onChange={(e) => setEditedDraft(e.target.value)}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex gap-1.5">
+                  <button type="button" onClick={() => { setEditedDraft(null); setDeckIndex((i) => i + 1); }} className="px-2.5 py-1.5 rounded-lg text-xs font-bold border">
+                    Skip
+                  </button>
+                  <button type="button" onClick={() => cardAction('SNOOZE')} className="px-2.5 py-1.5 rounded-lg text-xs font-bold border">
+                    Snooze
+                  </button>
+                  <button type="button" onClick={() => cardAction('DISMISS')} className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-rose-700 border border-rose-200">
+                    Dismiss
                   </button>
                 </div>
+                <button type="button" onClick={approveAndSendCard} className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700">
+                  ✓ Approve & Send
+                </button>
               </div>
-            ))}
-          </div>
+            </div>
+          )}
         </div>
-      )}
+
+        {/* Commitment & Promise Radar */}
+        {data && (
+          <div className="tazko-card p-5">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="font-bold text-base">🤝 Commitment & Promise Radar</h2>
+              <button type="button" onClick={() => setActiveView('commitments')} className="text-xs font-bold text-indigo-600">
+                Manage All →
+              </button>
+            </div>
+            <div className="space-y-2">
+              {data.commitments.length === 0 && (
+                <div className="text-sm" style={{ color: 'var(--text-muted)' }}>No open commitments.</div>
+              )}
+              {data.commitments.map((c) => (
+                <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${c.status === 'OVERDUE' ? 'bg-rose-100 text-rose-700' : 'bg-indigo-100 text-indigo-700'}`}>
+                        {c.owner === 'MINE' ? 'You Promised' : 'They Promised'} • {c.status}
+                      </span>
+                      <span className="text-sm font-bold">{c.customer.name}</span>
+                    </div>
+                    <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>{c.summary}</div>
+                  </div>
+                  <div className="flex gap-2">
+                    {c.conversationId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedConversationId(c.conversationId);
+                          setActiveView('inbox');
+                        }}
+                        className="px-2.5 py-1 rounded-lg text-xs font-semibold border"
+                        style={{ borderColor: 'var(--border-strong)' }}
+                      >
+                        Jump
+                      </button>
+                    )}
+                    <button type="button" onClick={() => completeCommitment(c.id)} className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white">
+                      ✓ Done
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
