@@ -12,6 +12,7 @@ import { CommerceController } from './modules/commerce/commerce.controller.js';
 import { HealthController } from './modules/health/health.controller.js';
 import { InboxController } from './modules/inbox/inbox.controller.js';
 import { KhataController } from './modules/khata/khata.controller.js';
+import { StorageController } from './modules/storage/storage.controller.js';
 import { WorkspacesController } from './modules/workspaces/workspaces.controller.js';
 
 @Module({
@@ -24,6 +25,7 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     AiController,
     CommerceController,
     KhataController,
+    StorageController,
     AdminController,
   ],
   providers: [

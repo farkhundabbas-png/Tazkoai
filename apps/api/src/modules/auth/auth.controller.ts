@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { prisma } from '@tazko/database';
-import { generateSecureToken, hashPassword, hashToken, verifyPassword } from '@tazko/security';
+import { encryptSecret, generateSecureToken, hashPassword, hashToken, verifyPassword } from '@tazko/security';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
@@ -108,6 +108,18 @@ export class AuthController {
                 : ['today', 'inbox', 'orders', 'khata', 'brain', 'channels', 'contacts', 'commitments', 'team', 'reports'],
             memberships: {
               create: { userId: user.id, role: 'OWNER' },
+            },
+            channels: {
+              create: {
+                provider: 'WEBCHAT',
+                displayName: 'Website Live Chat Widget',
+                accountLabel: `widget://${data.workspaceName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 30)}`,
+                status: 'CONNECTED',
+                encryptedCredentials: encryptSecret(
+                  JSON.stringify({ widgetKey: `wk_${generateSecureToken(16)}` }),
+                  process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                ),
+              },
             },
           },
         });
@@ -285,13 +297,20 @@ export class AuthController {
       return { ok: true, message: 'If that account exists, a reset link has been issued.' };
     }
     const rawToken = generateSecureToken(24);
-    await prisma.passwordResetToken.create({
-      data: {
-        userId: user.id,
-        tokenHash: hashToken(rawToken),
-        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
-      },
-    });
+    await prisma.$transaction([
+      // Invalidate any previously issued unused reset tokens
+      prisma.passwordResetToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: new Date() },
+      }),
+      prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash: hashToken(rawToken),
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        },
+      }),
+    ]);
     return {
       ok: true,
       message: 'If that account exists, a reset link has been issued.',
@@ -305,17 +324,26 @@ export class AuthController {
     const { token, newPassword } = z
       .object({ token: z.string().min(10), newPassword: z.string().min(8).max(128) })
       .parse(body);
-    const record = await prisma.passwordResetToken.findUnique({
-      where: { tokenHash: hashToken(token) },
+    const tokenHash = hashToken(token);
+    const now = new Date();
+
+    // Atomic single-use claim prevents concurrent token replay (TOCTOU safe)
+    await prisma.$transaction(async (tx) => {
+      const record = await tx.passwordResetToken.findUnique({ where: { tokenHash } });
+      if (!record) {
+        throw new BadRequestException('Invalid or expired password reset token');
+      }
+      const claimed = await tx.passwordResetToken.updateMany({
+        where: { id: record.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException('Password reset token already used or expired');
+      }
+      await tx.user.update({ where: { id: record.userId }, data: { passwordHash: hashPassword(newPassword) } });
+      await tx.session.deleteMany({ where: { userId: record.userId } });
     });
-    if (!record || record.usedAt || record.expiresAt < new Date()) {
-      throw new BadRequestException('Invalid or expired password reset token');
-    }
-    await prisma.$transaction([
-      prisma.user.update({ where: { id: record.userId }, data: { passwordHash: hashPassword(newPassword) } }),
-      prisma.passwordResetToken.update({ where: { id: record.id }, data: { usedAt: new Date() } }),
-      prisma.session.deleteMany({ where: { userId: record.userId } }),
-    ]);
+
     return { ok: true };
   }
 
@@ -323,16 +351,20 @@ export class AuthController {
   @Post('verify-email')
   async verifyEmail(@Body() body: unknown) {
     const { token } = z.object({ token: z.string().min(10) }).parse(body);
-    const record = await prisma.emailVerificationToken.findUnique({
-      where: { tokenHash: hashToken(token) },
+    const tokenHash = hashToken(token);
+    const now = new Date();
+
+    await prisma.$transaction(async (tx) => {
+      const record = await tx.emailVerificationToken.findUnique({ where: { tokenHash } });
+      if (!record) throw new BadRequestException('Invalid or expired verification token');
+      const claimed = await tx.emailVerificationToken.updateMany({
+        where: { id: record.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now },
+      });
+      if (claimed.count !== 1) throw new BadRequestException('Verification token already used or expired');
+      await tx.user.update({ where: { id: record.userId }, data: { emailVerifiedAt: now } });
     });
-    if (!record || record.usedAt || record.expiresAt < new Date()) {
-      throw new BadRequestException('Invalid or expired verification token');
-    }
-    await prisma.$transaction([
-      prisma.user.update({ where: { id: record.userId }, data: { emailVerifiedAt: new Date() } }),
-      prisma.emailVerificationToken.update({ where: { id: record.id }, data: { usedAt: new Date() } }),
-    ]);
+
     return { ok: true };
   }
 

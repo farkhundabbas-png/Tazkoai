@@ -1,8 +1,9 @@
-import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Post, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { evaluateCreditStatus } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
 import { Decimal } from 'decimal.js';
+import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
@@ -113,6 +114,8 @@ export class KhataController {
       data.type === 'PAYMENT_COLLECTION' || data.type === 'REFUND' ? absAmount.negated() : absAmount;
 
     const result = await prisma.$transaction(async (tx) => {
+      // Row-level lock prevents lost updates under simultaneous Khata postings
+      await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${data.customerId} AND "workspaceId" = ${workspaceId} FOR UPDATE`;
       const customer = await tx.customer.findFirst({ where: { id: data.customerId, workspaceId } });
       if (!customer) throw new NotFoundException('Customer not found in workspace');
 
@@ -189,6 +192,7 @@ export class KhataController {
     const reversalDelta = new Decimal(original.amount.toString()).negated();
 
     const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${original.customerId} FOR UPDATE`;
       const customer = await tx.customer.findUniqueOrThrow({ where: { id: original.customerId } });
       const newBalance = new Decimal(customer.khataBalance.toString()).plus(reversalDelta).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
@@ -211,6 +215,37 @@ export class KhataController {
     });
 
     return result;
+  }
+
+  @RequirePermission('khata:read')
+  @Get('customers/:customerId/statement.csv')
+  async exportCustomerStatementCsv(
+    @Param('workspaceId') workspaceId: string,
+    @Param('customerId') customerId: string,
+    @Res() reply: FastifyReply,
+  ) {
+    const customer = await prisma.customer.findFirst({ where: { id: customerId, workspaceId } });
+    if (!customer) throw new NotFoundException('Customer not found');
+
+    const txs = await prisma.khataTransaction.findMany({
+      where: { workspaceId, customerId },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+    const rows = [
+      ['Date', 'Type', 'Source', 'Delta', 'Balance After', 'Note'].map(esc).join(','),
+      ...txs.map((t) =>
+        [t.createdAt.toISOString(), t.type, t.source, t.amount.toString(), t.balanceAfter.toString(), t.note ?? '']
+          .map(esc)
+          .join(','),
+      ),
+    ];
+
+    void reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="khata-${customer.id}.csv"`)
+      .send(rows.join('\n'));
   }
 
   @RequirePermission('khata:write')

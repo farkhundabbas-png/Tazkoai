@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
+import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -25,6 +26,13 @@ export async function createTazkoApp() {
     contentSecurityPolicy: false,
   });
 
+  await app.register(multipart, {
+    limits: {
+      fileSize: 15 * 1024 * 1024, // 15 MB strict upload limit
+      files: 3,
+    },
+  });
+
   await app.register(cookie, {
     secret: process.env.SESSION_SECRET ?? 'dev-only-session-secret-change-in-production',
   });
@@ -36,14 +44,14 @@ export async function createTazkoApp() {
   });
 
   await app.register(rateLimit, {
-    max: 300,
+    max: 400,
     timeWindow: '1 minute',
   });
 
   const swaggerConfig = new DocumentBuilder()
     .setTitle('TAZKO AI — Production API')
     .setDescription('Unified AI Communication Chief of Staff & Adaptive Business OS REST API')
-    .setVersion('1.0.0')
+    .setVersion('1.1.0')
     .addBearerAuth()
     .build();
   const document = SwaggerModule.createDocument(app, swaggerConfig);

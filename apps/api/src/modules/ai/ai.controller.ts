@@ -1,38 +1,90 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import { AiFirewallBlockedError, AiGateway, evaluateToneGuard, type AiProviderConfig } from '@tazko/ai';
+import {
+  AI_PROVIDER_CAPABILITIES,
+  AiFirewallBlockedError,
+  AiGateway,
+  evaluateToneGuard,
+  hybridScoreChunk,
+  type AiProviderConfig,
+  type AiProviderName,
+} from '@tazko/ai';
 import { matchOrderTextToRateList } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
-import { decryptSecret, validateSafeExternalUrl } from '@tazko/security';
+import { decryptSecret, safeFetchExternalText, validateSafeExternalUrlWithDns } from '@tazko/security';
 import { getLanguageByCode } from '@tazko/shared';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
+import { extractDocumentText } from '../../common/document-parser.js';
+import { StorageService } from '../../common/storage.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
-@ApiTags('AI Intelligence Engine & Brain')
+function resolveDateRange(range?: string, fromStr?: string, toStr?: string): { from?: Date; to?: Date } {
+  const now = new Date();
+  if (range === 'today') {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    return { from: start, to: now };
+  }
+  if (range === 'yesterday') {
+    const start = new Date(now);
+    start.setDate(start.getDate() - 1);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setHours(23, 59, 59, 999);
+    return { from: start, to: end };
+  }
+  if (range === '7d') {
+    return { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now };
+  }
+  if (range === '30d') {
+    return { from: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000), to: now };
+  }
+  if (range === 'custom' && (fromStr || toStr)) {
+    return {
+      from: fromStr ? new Date(fromStr) : undefined,
+      to: toStr ? new Date(toStr) : undefined,
+    };
+  }
+  return {};
+}
+
+@ApiTags('AI Intelligence Engine, Multimodal & RAG')
 @Controller('api/v1/workspaces/:workspaceId/ai')
 export class AiController {
   private readonly gateway = new AiGateway();
 
+  constructor(@Inject(StorageService) private readonly storage: StorageService) {}
+
   private async getProviderConfigs(workspaceId: string): Promise<{
     workspaceAiEnabled: boolean;
+    dailyBudgetExceeded: boolean;
     configs: AiProviderConfig[];
   }> {
     const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
-    const configs: AiProviderConfig[] = [];
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const todaySpend = await prisma.aiUsageLog.aggregate({
+      where: { workspaceId, createdAt: { gte: startOfDay } },
+      _sum: { estimatedCostUsd: true },
+    });
+    const spentUsd = Number(todaySpend._sum.estimatedCostUsd ?? 0);
+    const budgetUsd = Number(ws.aiDailyBudgetUsd ?? 2);
+    const dailyBudgetExceeded = budgetUsd > 0 && spentUsd >= budgetUsd;
 
+    const configs: AiProviderConfig[] = [];
     if (ws.aiEncryptedApiKey) {
       try {
         const key = decryptSecret(ws.aiEncryptedApiKey, ENC_KEY());
         configs.push({
-          provider: ws.aiProvider as AiProviderConfig['provider'],
+          provider: ws.aiProvider as AiProviderName,
           apiKey: key,
           lightModel: ws.aiLightModel,
           heavyModel: ws.aiHeavyModel,
         });
       } catch {
-        // Ignore corrupted workspace key and fall back to env providers
+        // Ignore corrupted workspace key
       }
     }
 
@@ -65,12 +117,12 @@ export class AiController {
         provider: 'openai_compatible',
         baseUrl: process.env.OPENAI_COMPAT_BASE_URL,
         apiKey: process.env.OPENAI_COMPAT_API_KEY,
-        lightModel: process.env.OPENAI_COMPAT_MODEL ?? 'llama-3.1-8b-instant',
-        heavyModel: process.env.OPENAI_COMPAT_MODEL ?? 'llama-3.1-8b-instant',
+        lightModel: process.env.OPENAI_COMPAT_MODEL ?? 'llama-3.3-70b-versatile',
+        heavyModel: process.env.OPENAI_COMPAT_MODEL ?? 'llama-3.3-70b-versatile',
       });
     }
 
-    return { workspaceAiEnabled: ws.aiEnabled, configs };
+    return { workspaceAiEnabled: ws.aiEnabled, dailyBudgetExceeded, configs };
   }
 
   private async logUsage(
@@ -93,8 +145,88 @@ export class AiController {
     });
   }
 
+  private async searchKnowledgeChunks(workspaceId: string, query: string, topK = 4) {
+    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) {
+      throw new ForbiddenException('Workspace AI processing is disabled by AI Firewall');
+    }
+    const qEmbed = await this.gateway.embedText({ text: query, workspaceAiEnabled, providerConfigs: configs });
+    const chunks = await prisma.knowledgeChunk.findMany({
+      where: { doc: { workspaceId } },
+      include: { doc: { select: { id: true, title: true, sourceType: true, sourceUrl: true } } },
+      take: 250,
+    });
+
+    const scored = chunks
+      .map((c) => {
+        const vec = Array.isArray(c.embedding) ? (c.embedding as number[]) : null;
+        const score = hybridScoreChunk(query, qEmbed.embedding, c.content, vec);
+        return {
+          chunkId: c.id,
+          docId: c.doc.id,
+          title: c.doc.title,
+          sourceType: c.doc.sourceType,
+          sourceUrl: c.doc.sourceUrl,
+          content: c.content,
+          score,
+        };
+      })
+      .filter((s) => s.score > 0.05)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK);
+
+    return { embeddingMode: qEmbed.mode, results: scored };
+  }
+
   // ============================================================================
-  // Real AI Morning Briefing (DB-grounded with source evidence, Firewall-safe)
+  // Provider Capabilities & Live Connection Test
+  // ============================================================================
+
+  @RequirePermission('ai:use')
+  @Get('capabilities')
+  async getCapabilities(@Param('workspaceId') workspaceId: string) {
+    const { configs, dailyBudgetExceeded } = await this.getProviderConfigs(workspaceId);
+    const activeProviders = configs.map((c) => c.provider);
+    return {
+      providers: Object.values(AI_PROVIDER_CAPABILITIES),
+      activeProviders,
+      hasLiveProvider: activeProviders.length > 0,
+      dailyBudgetExceeded,
+    };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('test-connection')
+  async testConnection(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
+    const parsed = z
+      .object({
+        provider: z.enum(['gemini', 'openai', 'anthropic', 'openai_compatible', 'local']),
+        apiKey: z.string().optional(),
+        baseUrl: z.string().optional(),
+        lightModel: z.string().min(2),
+      })
+      .parse(body);
+
+    let keyToUse = parsed.apiKey;
+    if (!keyToUse) {
+      const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      if (ws.aiEncryptedApiKey && ws.aiProvider === parsed.provider) {
+        keyToUse = decryptSecret(ws.aiEncryptedApiKey, ENC_KEY());
+      }
+    }
+
+    const result = await this.gateway.testConnection({
+      provider: parsed.provider,
+      apiKey: keyToUse,
+      baseUrl: parsed.baseUrl,
+      lightModel: parsed.lightModel,
+      heavyModel: parsed.lightModel,
+    });
+    return { test: result, capabilities: AI_PROVIDER_CAPABILITIES[parsed.provider] };
+  }
+
+  // ============================================================================
+  // Today Dashboard Briefing (Date Range, Channel & Agent Filtering + Firewall Safe)
   // ============================================================================
 
   @RequirePermission('ai:use')
@@ -102,7 +234,11 @@ export class AiController {
   async getMorningBriefing(
     @Param('workspaceId') workspaceId: string,
     @Query('lang') langCode = 'ur',
+    @Query('range') range = 'all',
+    @Query('from') fromStr?: string,
+    @Query('to') toStr?: string,
     @Query('channel') channel?: string,
+    @Query('agentId') agentId?: string,
   ) {
     const lang = getLanguageByCode(langCode);
     const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
@@ -111,7 +247,22 @@ export class AiController {
       throw new ForbiddenException('Workspace AI processing is disabled by AI Firewall');
     }
 
-    // Strictly exclude conversations where AI Firewall is locked!
+    const dateBounds = resolveDateRange(range, fromStr, toStr);
+    const dateFilter =
+      dateBounds.from || dateBounds.to
+        ? {
+            ...(dateBounds.from ? { gte: dateBounds.from } : {}),
+            ...(dateBounds.to ? { lte: dateBounds.to } : {}),
+          }
+        : undefined;
+
+    // Locked conversation IDs excluded from commitments & orders too!
+    const lockedConvs = await prisma.conversation.findMany({
+      where: { workspaceId, aiFirewallLocked: true },
+      select: { id: true },
+    });
+    const lockedIds = lockedConvs.map((c) => c.id);
+
     const [conversations, commitments, pendingOrders, khataCustomers] = await Promise.all([
       prisma.conversation.findMany({
         where: {
@@ -119,30 +270,41 @@ export class AiController {
           aiFirewallLocked: false,
           status: { in: ['OPEN', 'PENDING'] },
           ...(channel && channel !== 'ALL' ? { primaryChannel: channel as 'WHATSAPP' } : {}),
+          ...(agentId && agentId !== 'ALL' ? { assignedAgentId: agentId } : {}),
+          ...(dateFilter ? { lastMessageAt: dateFilter } : {}),
         },
         include: {
           customer: true,
+          assignedAgent: { select: { id: true, name: true } },
           messages: { orderBy: { createdAt: 'desc' }, take: 3 },
         },
         orderBy: [{ unreadCount: 'desc' }, { lastMessageAt: 'desc' }],
-        take: 15,
+        take: 25,
       }),
       prisma.commitment.findMany({
-        where: { workspaceId, status: { in: ['UPCOMING', 'OVERDUE', 'PENDING_CONFIRMATION'] } },
+        where: {
+          workspaceId,
+          status: { in: ['UPCOMING', 'OVERDUE', 'PENDING_CONFIRMATION'] },
+          ...(lockedIds.length > 0 ? { OR: [{ conversationId: null }, { conversationId: { notIn: lockedIds } }] } : {}),
+        },
         include: { customer: true },
         orderBy: { dueAt: 'asc' },
-        take: 10,
+        take: 15,
       }),
       prisma.order.findMany({
-        where: { workspaceId, status: { in: ['DRAFT', 'PENDING_CONFIRMATION', 'CONFIRMED', 'ASSIGNED_TO_RIDER'] } },
+        where: {
+          workspaceId,
+          status: { in: ['DRAFT', 'PENDING_CONFIRMATION', 'CONFIRMED', 'ASSIGNED_TO_RIDER', 'OUT_FOR_DELIVERY'] },
+          ...(lockedIds.length > 0 ? { OR: [{ sourceConversationId: null }, { sourceConversationId: { notIn: lockedIds } }] } : {}),
+        },
         include: { customer: true },
         orderBy: { createdAt: 'desc' },
-        take: 10,
+        take: 15,
       }),
       prisma.customer.findMany({
         where: { workspaceId, khataBalance: { gt: 0 } },
         orderBy: { khataBalance: 'desc' },
-        take: 10,
+        take: 15,
       }),
     ]);
 
@@ -166,6 +328,7 @@ export class AiController {
         customerId: c.customerId,
         customerName: c.customer.name,
         channel: c.primaryChannel,
+        assignedAgentName: c.assignedAgent?.name ?? 'Unassigned',
         statusBadge,
         summary: c.aiSummary ?? latestMsg?.transcript ?? latestMsg?.body ?? c.lastMessagePreview ?? 'Open conversation',
         khataBalance: c.customer.khataBalance.toString(),
@@ -179,6 +342,7 @@ export class AiController {
 
     return {
       language: lang,
+      range,
       generatedAt: new Date().toISOString(),
       stats: {
         prioritizedConversations: items.length,
@@ -194,19 +358,105 @@ export class AiController {
   }
 
   // ============================================================================
-  // Global AI Chief of Staff Query (Ctrl + K) — Tenant-scoped with source refs
+  // Actionable Follow-Up Deck (Real DB records — Approve & Send, Snooze, Dismiss)
+  // ============================================================================
+
+  @RequirePermission('ai:use')
+  @Get('followup-deck')
+  async getFollowUpDeck(@Param('workspaceId') workspaceId: string, @Query('lang') langCode = 'ur') {
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    if (!ws.aiEnabled) throw new ForbiddenException('Workspace AI processing is disabled by AI Firewall');
+
+    const convs = await prisma.conversation.findMany({
+      where: {
+        workspaceId,
+        aiFirewallLocked: false,
+        status: { in: ['OPEN', 'PENDING'] },
+      },
+      include: {
+        customer: { include: { orders: { where: { status: { notIn: ['CANCELLED'] } }, take: 1, orderBy: { createdAt: 'desc' } } } },
+        messages: { orderBy: { createdAt: 'desc' }, take: 2 },
+      },
+      orderBy: [{ priority: 'desc' }, { lastMessageAt: 'asc' }],
+      take: 10,
+    });
+
+    const cards = convs.map((c) => {
+      const lastMsg = c.messages[0];
+      const latestOrder = c.customer.orders[0];
+      const confirmedValue = latestOrder ? latestOrder.grandTotal.toString() : Number(c.customer.khataBalance) > 0 ? c.customer.khataBalance.toString() : null;
+      const reason =
+        c.priority === 'URGENT'
+          ? 'Urgent customer waiting for response'
+          : c.unreadCount > 0
+            ? `${c.unreadCount} unanswered message(s)`
+            : Number(c.customer.khataBalance) > 0
+              ? `Confirmed Khata balance pending (${ws.currency} ${c.customer.khataBalance})`
+              : 'Open follow-up thread';
+
+      const suggestedReply =
+        langCode === 'en'
+          ? `Hi ${c.customer.name}, following up on your recent message — please let us know how we can assist!`
+          : `Salam ${c.customer.name}! Aapke pichle message par follow-up kar rahe hain — batayein kya update ya order confirm karna hai?`;
+
+      return {
+        conversationId: c.id,
+        customerId: c.customerId,
+        customerName: c.customer.name,
+        channel: c.primaryChannel,
+        lastInteractionAt: c.lastMessageAt,
+        lastMessagePreview: lastMsg?.body ?? c.lastMessagePreview ?? '',
+        reason,
+        confirmedValue,
+        currency: ws.currency,
+        suggestedReply,
+      };
+    });
+
+    return { cards };
+  }
+
+  @RequirePermission('inbox:reply')
+  @Post('followup-deck/:conversationId/action')
+  async actOnFollowUpCard(
+    @Param('workspaceId') workspaceId: string,
+    @Param('conversationId') conversationId: string,
+    @Body() body: unknown,
+  ) {
+    const data = z
+      .object({
+        action: z.enum(['SNOOZE', 'DISMISS']),
+      })
+      .parse(body);
+
+    const conv = await prisma.conversation.findFirst({ where: { id: conversationId, workspaceId } });
+    if (!conv) throw new NotFoundException('Conversation not found');
+
+    const nextStatus = data.action === 'SNOOZE' ? 'SNOOZED' : 'RESOLVED';
+    const updated = await prisma.conversation.update({
+      where: { id: conversationId },
+      data: { status: nextStatus, unreadCount: 0 },
+    });
+    return { ok: true, conversation: updated };
+  }
+
+  // ============================================================================
+  // Global Ask TAZKO (Tenant-scoped DB + Hybrid RAG with source citations)
   // ============================================================================
 
   @RequirePermission('ai:use')
   @Post('ask')
   async askChiefOfStaff(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
     const { question, lang = 'ur' } = z.object({ question: z.string().min(2).max(1000), lang: z.string().default('ur') }).parse(body);
-    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    const { workspaceAiEnabled, dailyBudgetExceeded, configs } = await this.getProviderConfigs(workspaceId);
     if (!workspaceAiEnabled) {
       throw new ForbiddenException('Workspace AI processing is disabled by AI Firewall');
     }
 
-    const [conversations, commitments, orders, khataCustomers] = await Promise.all([
+    const lockedConvs = await prisma.conversation.findMany({ where: { workspaceId, aiFirewallLocked: true }, select: { id: true } });
+    const lockedIds = lockedConvs.map((c) => c.id);
+
+    const [conversations, commitments, orders, khataCustomers, rag] = await Promise.all([
       prisma.conversation.findMany({
         where: { workspaceId, aiFirewallLocked: false },
         include: { customer: true, messages: { orderBy: { createdAt: 'desc' }, take: 2 } },
@@ -214,12 +464,20 @@ export class AiController {
         take: 10,
       }),
       prisma.commitment.findMany({
-        where: { workspaceId, status: { in: ['UPCOMING', 'OVERDUE'] } },
+        where: {
+          workspaceId,
+          status: { in: ['UPCOMING', 'OVERDUE'] },
+          ...(lockedIds.length > 0 ? { OR: [{ conversationId: null }, { conversationId: { notIn: lockedIds } }] } : {}),
+        },
         include: { customer: true },
         take: 10,
       }),
       prisma.order.findMany({
-        where: { workspaceId, status: { notIn: ['DELIVERED', 'CANCELLED'] } },
+        where: {
+          workspaceId,
+          status: { notIn: ['DELIVERED', 'CANCELLED'] },
+          ...(lockedIds.length > 0 ? { OR: [{ sourceConversationId: null }, { sourceConversationId: { notIn: lockedIds } }] } : {}),
+        },
         include: { customer: true },
         take: 10,
       }),
@@ -228,17 +486,23 @@ export class AiController {
         orderBy: { khataBalance: 'desc' },
         take: 10,
       }),
+      this.searchKnowledgeChunks(workspaceId, question, 3),
     ]);
 
-    const sources: Array<{ type: string; id: string; label: string; excerpt: string }> = [];
-    for (const c of conversations.slice(0, 5)) {
-      sources.push({
+    const sources: Array<{ type: string; id: string; label: string; excerpt: string }> = [
+      ...conversations.slice(0, 4).map((c) => ({
         type: 'conversation',
         id: c.id,
         label: `${c.customer.name} (${c.primaryChannel})`,
         excerpt: c.messages[0]?.body ?? c.lastMessagePreview ?? '',
-      });
-    }
+      })),
+      ...rag.results.map((r) => ({
+        type: 'knowledge',
+        id: r.docId,
+        label: `KB: ${r.title}`,
+        excerpt: r.content.slice(0, 160),
+      })),
+    ];
 
     const contextLines = [
       `Open Conversations (${conversations.length}):`,
@@ -249,6 +513,7 @@ export class AiController {
       ...khataCustomers.map((k) => `- ${k.name}: Rs. ${k.khataBalance}`),
       `Open Commitments (${commitments.length}):`,
       ...commitments.map((cm) => `- [${cm.owner}/${cm.status}] ${cm.customer.name}: ${cm.summary}`),
+      ...(rag.results.length > 0 ? [`Relevant Knowledge Base Chunks:`, ...rag.results.map((r) => `- [${r.title}]: ${r.content}`)] : []),
     ].join('\n');
 
     const res = await this.gateway.completeText({
@@ -256,19 +521,20 @@ export class AiController {
       feature: 'chief_of_staff_ask',
       complexity: 'heavy',
       workspaceAiEnabled,
-      providerConfigs: configs,
-      systemPrompt: `You are TAZKO AI Chief of Staff. Answer the user's question ONLY using the provided authorized workspace records. Never invent customer names, amounts, or deadlines. Respond in ${getLanguageByCode(lang).label}.`,
-      userPrompt: `Question: ${question}\n\nAuthorized Workspace Records:\n${contextLines}`,
+      providerConfigs: dailyBudgetExceeded ? [] : configs,
+      systemPrompt: `You are TAZKO AI Chief of Staff. Answer ONLY using authorized workspace records and knowledge chunks. Never invent customer names, amounts, or deadlines. Separate recommendations from actions. Respond in ${getLanguageByCode(lang).label}.`,
+      userPrompt: `Question: ${question}\n\nAuthorized Workspace Context:\n${contextLines}`,
     });
 
     await this.logUsage(workspaceId, 'chief_of_staff_ask', res);
 
+    const kbLine = rag.results[0] ? `\n• Knowledge Match (${rag.results[0].title}): ${rag.results[0].content.slice(0, 180)}` : '';
     const deterministicSummary = [
       `Workspace Summary (grounded in live PostgreSQL records):`,
-      `• Unread/Open Conversations (AI-accessible): ${conversations.length} (${conversations.filter((c) => c.unreadCount > 0).length} awaiting reply)`,
+      `• AI-Accessible Conversations: ${conversations.length} (${conversations.filter((c) => c.unreadCount > 0).length} awaiting reply)`,
       `• Pending Orders: ${orders.length}`,
       `• Open/Overdue Commitments: ${commitments.length} (${commitments.filter((c) => c.status === 'OVERDUE').length} overdue)`,
-      `• Total Outstanding Khata: Rs. ${khataCustomers.reduce((s, k) => s + Number(k.khataBalance), 0).toFixed(2)} across ${khataCustomers.length} customers`,
+      `• Total Outstanding Khata: Rs. ${khataCustomers.reduce((s, k) => s + Number(k.khataBalance), 0).toFixed(2)} across ${khataCustomers.length} customers${kbLine}`,
     ].join('\n');
 
     return {
@@ -276,13 +542,136 @@ export class AiController {
       mode: res.mode,
       provider: res.provider,
       model: res.model,
-      warning: res.warning,
+      warning: dailyBudgetExceeded ? 'Daily AI budget reached; returned deterministic summary.' : res.warning,
       sources,
     };
   }
 
   // ============================================================================
-  // Draft Reply, Tone Guard & Inline Message Translation (AI Firewall enforced!)
+  // Multimodal Audio Transcription & Image OCR (Multipart Endpoints)
+  // ============================================================================
+
+  @RequirePermission('ai:use')
+  @Post('transcribe')
+  async transcribeUploadedAudio(
+    @Param('workspaceId') workspaceId: string,
+    @Query('conversationId') conversationId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const { workspaceAiEnabled, dailyBudgetExceeded, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks audio transcription');
+
+    if (conversationId) {
+      const conv = await prisma.conversation.findFirst({ where: { id: conversationId, workspaceId } });
+      if (conv?.aiFirewallLocked) throw new ForbiddenException('Conversation AI Firewall blocks audio transcription');
+    }
+
+    const file = await (req as unknown as { file: () => Promise<{ filename: string; mimetype: string; toBuffer: () => Promise<Buffer> } | undefined> }).file();
+    if (!file) throw new BadRequestException('Multipart audio file is required');
+    if (!file.mimetype.startsWith('audio/')) {
+      throw new BadRequestException(`Expected audio/* file, received ${file.mimetype}`);
+    }
+
+    const buffer = await file.toBuffer();
+    const saved = await this.storage.saveUpload({
+      workspaceId,
+      category: 'media',
+      mimeType: file.mimetype,
+      fileName: file.filename,
+      buffer,
+    });
+
+    const res = await this.gateway.transcribeAudio({
+      workspaceId,
+      audioBuffer: buffer,
+      mimeType: file.mimetype,
+      fileName: file.filename,
+      workspaceAiEnabled,
+      providerConfigs: dailyBudgetExceeded ? [] : configs,
+    });
+    await this.logUsage(workspaceId, 'audio_transcribe', res);
+
+    // If live transcript returned, also run deterministic rate-list matching!
+    let orderSuggestion = null;
+    if (res.data?.transcript) {
+      const rateList = await prisma.rateListItem.findMany({ where: { workspaceId, active: true } });
+      orderSuggestion = matchOrderTextToRateList(
+        res.data.transcript,
+        rateList.map((r) => ({ id: r.id, name: r.name, unit: r.unit, unitPrice: r.unitPrice.toString(), aliases: r.aliases, active: r.active })),
+      );
+    }
+
+    return {
+      upload: saved,
+      transcription: res.data,
+      orderSuggestion,
+      mode: res.mode,
+      provider: res.provider,
+      warning: res.warning,
+    };
+  }
+
+  @RequirePermission('ai:use')
+  @Post('analyze-image')
+  async analyzeUploadedImage(
+    @Param('workspaceId') workspaceId: string,
+    @Query('purpose') purposeRaw = 'receipt',
+    @Query('conversationId') conversationId: string | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const purpose = (['receipt', 'rate_list', 'paper_khata', 'general'].includes(purposeRaw) ? purposeRaw : 'receipt') as
+      | 'receipt'
+      | 'rate_list'
+      | 'paper_khata'
+      | 'general';
+    const { workspaceAiEnabled, dailyBudgetExceeded, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks image OCR');
+
+    if (conversationId) {
+      const conv = await prisma.conversation.findFirst({ where: { id: conversationId, workspaceId } });
+      if (conv?.aiFirewallLocked) throw new ForbiddenException('Conversation AI Firewall blocks image OCR');
+    }
+
+    const file = await (req as unknown as { file: () => Promise<{ filename: string; mimetype: string; toBuffer: () => Promise<Buffer> } | undefined> }).file();
+    if (!file) throw new BadRequestException('Multipart image file is required');
+    if (!file.mimetype.startsWith('image/')) {
+      throw new BadRequestException(`Expected image/* file, received ${file.mimetype}`);
+    }
+
+    const buffer = await file.toBuffer();
+    const saved = await this.storage.saveUpload({
+      workspaceId,
+      category: purpose === 'receipt' ? 'receipts' : 'media',
+      mimeType: file.mimetype,
+      fileName: file.filename,
+      buffer,
+    });
+
+    const res = await this.gateway.analyzeImage({
+      workspaceId,
+      imageBuffer: buffer,
+      mimeType: file.mimetype,
+      purpose,
+      workspaceAiEnabled,
+      providerConfigs: dailyBudgetExceeded ? [] : configs,
+    });
+    await this.logUsage(workspaceId, `image_ocr_${purpose}`, res);
+
+    return {
+      upload: saved,
+      analysis: res.data,
+      paymentVerificationNote:
+        purpose === 'receipt'
+          ? 'EXTRACTED_UNVERIFIED: A screenshot is NEVER independent proof of settled payment; confirm against bank/Easypaisa statement.'
+          : undefined,
+      mode: res.mode,
+      provider: res.provider,
+      warning: res.warning,
+    };
+  }
+
+  // ============================================================================
+  // Draft Reply (RAG-augmented!), Tone Guard & Inline Translation
   // ============================================================================
 
   @RequirePermission('ai:use')
@@ -305,10 +694,15 @@ export class AiController {
     });
     if (!conversation) throw new NotFoundException('Conversation not found');
 
-    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    const { workspaceAiEnabled, dailyBudgetExceeded, configs } = await this.getProviderConfigs(workspaceId);
     if (!workspaceAiEnabled || conversation.aiFirewallLocked) {
       throw new ForbiddenException('AI processing is blocked by AI Firewall for this conversation');
     }
+
+    const latestInbound = conversation.messages.find((m) => m.direction === 'INBOUND');
+    const rag = latestInbound
+      ? await this.searchKnowledgeChunks(workspaceId, latestInbound.transcript ?? latestInbound.body, 2)
+      : { results: [] };
 
     try {
       const res = await this.gateway.draftReply({
@@ -318,10 +712,11 @@ export class AiController {
           .filter((m) => m.direction !== 'NOTE')
           .reverse()
           .map((m) => ({ direction: m.direction, body: m.transcript ?? m.body })),
+        knowledgeContext: rag.results.map((r) => `[${r.title}] ${r.content}`),
         targetLang: lang,
         tone,
         aiFirewallLocked: conversation.aiFirewallLocked,
-        providerConfigs: configs,
+        providerConfigs: dailyBudgetExceeded ? [] : configs,
       });
 
       await this.logUsage(workspaceId, 'draft_reply', res);
@@ -331,6 +726,7 @@ export class AiController {
         rtl: res.data?.rtl ?? false,
         mode: res.mode,
         provider: res.provider,
+        ragCitations: rag.results.map((r) => ({ docId: r.docId, title: r.title, score: r.score })),
         warning: res.warning,
       };
     } catch (err) {
@@ -359,7 +755,7 @@ export class AiController {
       include: { conversation: true },
     });
     if (!message) throw new NotFoundException('Message not found');
-    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    const { workspaceAiEnabled, dailyBudgetExceeded, configs } = await this.getProviderConfigs(workspaceId);
     if (!workspaceAiEnabled || message.conversation.aiFirewallLocked) {
       throw new ForbiddenException('AI Firewall blocks translation on this conversation');
     }
@@ -370,20 +766,11 @@ export class AiController {
       text: message.transcript ?? message.body,
       targetLang,
       aiFirewallLocked: message.conversation.aiFirewallLocked,
-      providerConfigs: configs,
+      providerConfigs: dailyBudgetExceeded ? [] : configs,
     });
     await this.logUsage(workspaceId, 'translate', res);
-    return {
-      ...res.data,
-      mode: res.mode,
-      provider: res.provider,
-      warning: res.warning,
-    };
+    return { ...res.data, mode: res.mode, provider: res.provider, warning: res.warning };
   }
-
-  // ============================================================================
-  // Voice Note / Text Order Extraction (Matched deterministically to Rate List)
-  // ============================================================================
 
   @RequirePermission('orders:write')
   @Post('extract-order')
@@ -391,6 +778,9 @@ export class AiController {
     const { text, conversationId } = z
       .object({ text: z.string().min(2).max(2000), conversationId: z.string().optional() })
       .parse(body);
+
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    if (!ws.aiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks extraction');
 
     if (conversationId) {
       const conv = await prisma.conversation.findFirst({ where: { id: conversationId, workspaceId } });
@@ -485,7 +875,7 @@ export class AiController {
   }
 
   // ============================================================================
-  // AI Brain: Plain-Language Automation Rules & Dry-Run Tester
+  // AI Brain: Rules, Versioning, Dry-Run Tester, Emergency Pause
   // ============================================================================
 
   @RequirePermission('ai:use')
@@ -529,18 +919,24 @@ export class AiController {
     await prisma.auditLog.create({
       data: { workspaceId, userId: req.auth!.userId, action: 'ai_rule.created', resource: 'AiRule', resourceId: rule.id },
     });
-
     return { rule };
   }
 
   @RequirePermission('ai:configure')
   @Patch('rules/:ruleId')
-  async toggleRule(
+  async updateRule(
     @Param('workspaceId') workspaceId: string,
     @Param('ruleId') ruleId: string,
     @Body() body: unknown,
   ) {
-    const data = z.object({ enabled: z.boolean().optional(), requiresApproval: z.boolean().optional() }).parse(body);
+    const data = z
+      .object({
+        name: z.string().min(2).max(120).optional(),
+        plainTextRule: z.string().min(5).max(1000).optional(),
+        enabled: z.boolean().optional(),
+        requiresApproval: z.boolean().optional(),
+      })
+      .parse(body);
     const existing = await prisma.aiRule.findFirst({ where: { id: ruleId, workspaceId } });
     if (!existing) throw new NotFoundException('AI rule not found');
     const rule = await prisma.aiRule.update({
@@ -548,6 +944,26 @@ export class AiController {
       data: { ...data, version: { increment: 1 } },
     });
     return { rule };
+  }
+
+  @RequirePermission('ai:configure')
+  @Delete('rules/:ruleId')
+  async deleteRule(@Param('workspaceId') workspaceId: string, @Param('ruleId') ruleId: string) {
+    await prisma.aiRule.deleteMany({ where: { id: ruleId, workspaceId } });
+    return { ok: true };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('rules/emergency-pause')
+  async emergencyPauseAutomation(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
+    await prisma.$transaction([
+      prisma.workspace.update({ where: { id: workspaceId }, data: { aiTrustMode: 'COPILOT' } }),
+      prisma.aiRule.updateMany({ where: { workspaceId }, data: { enabled: false } }),
+      prisma.auditLog.create({
+        data: { workspaceId, userId: req.auth!.userId, action: 'ai_automation.emergency_paused', resource: 'Workspace', resourceId: workspaceId },
+      }),
+    ]);
+    return { ok: true, aiTrustMode: 'COPILOT', allRulesDisabled: true };
   }
 
   @RequirePermission('ai:use')
@@ -558,29 +974,29 @@ export class AiController {
     @Body() body: unknown,
   ) {
     const { sampleMessage } = z.object({ sampleMessage: z.string().min(1).max(1000) }).parse(body);
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    if (!ws.aiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks rule testing');
+
     const rule = await prisma.aiRule.findFirst({ where: { id: ruleId, workspaceId } });
     if (!rule) throw new NotFoundException('AI rule not found');
 
+    const rag = await this.searchKnowledgeChunks(workspaceId, sampleMessage, 2);
     const lower = sampleMessage.toLowerCase();
     const urgent = /urgent|complaint|angry|refund|overdue|cancel|fraud/i.test(lower);
+    const kbHint = rag.results[0] ? ` | Cited KB [${rag.results[0].title}]: ${rag.results[0].content.slice(0, 120)}` : '';
     const outputText = urgent
       ? `[ESCALATED TO HUMAN] Urgent/sensitive phrase detected. Rule "${rule.name}" paused auto-reply and flagged for owner approval.`
-      : `[DRY-RUN MATCH: "${rule.name}"] Prepared policy-compliant draft (${rule.requiresApproval ? 'awaiting human approval' : 'eligible in allowed trust mode'}): Following "${rule.plainTextRule}".`;
+      : `[DRY-RUN MATCH: "${rule.name}" v${rule.version}] Prepared policy-compliant draft (${rule.requiresApproval ? 'awaiting human approval' : 'eligible in allowed trust mode'}): Following "${rule.plainTextRule}"${kbHint}`;
 
     const execution = await prisma.aiRuleExecution.create({
-      data: {
-        ruleId: rule.id,
-        status: 'DRY_RUN',
-        inputText: sampleMessage,
-        outputText,
-      },
+      data: { ruleId: rule.id, status: 'DRY_RUN', inputText: sampleMessage, outputText },
     });
 
-    return { execution };
+    return { execution, ragCitations: rag.results };
   }
 
   // ============================================================================
-  // Business Knowledge Base (SSRF-protected URL ingestion & workspace-isolated)
+  // Full Knowledge Base & Hybrid RAG (Text, Multipart PDF/DOCX/XLSX/CSV, SSRF-Safe URL)
   // ============================================================================
 
   @RequirePermission('ai:use')
@@ -594,31 +1010,36 @@ export class AiController {
     return { docs };
   }
 
+  @RequirePermission('ai:use')
+  @Post('knowledge/search')
+  async searchKnowledge(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
+    const { query, topK = 5 } = z.object({ query: z.string().min(1).max(500), topK: z.number().min(1).max(20).default(5) }).parse(body);
+    return this.searchKnowledgeChunks(workspaceId, query, topK);
+  }
+
   @RequirePermission('ai:configure')
   @Post('knowledge')
   async createKnowledge(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
     const data = z
       .object({
         title: z.string().min(2).max(160),
-        sourceType: z.enum(['TEXT', 'URL', 'PDF', 'CSV', 'FAQ', 'POLICY']).default('TEXT'),
+        sourceType: z.enum(['TEXT', 'URL', 'PDF', 'DOCX', 'CSV', 'FAQ', 'POLICY']).default('TEXT'),
         sourceUrl: z.string().url().optional(),
-        content: z.string().min(5).max(50000),
+        content: z.string().min(5).max(80000),
       })
       .parse(body);
 
+    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks Knowledge Base indexing');
+
     if (data.sourceUrl) {
-      const ssrf = validateSafeExternalUrl(data.sourceUrl);
+      const ssrf = await validateSafeExternalUrlWithDns(data.sourceUrl);
       if (!ssrf.safe) {
-        throw new BadRequestException(`URL rejected by SSRF guard: ${ssrf.reason}`);
+        throw new BadRequestException(`URL rejected by DNS-SSRF guard: ${ssrf.reason}`);
       }
     }
 
-    // Chunk content into ~500-char blocks for retrieval
-    const chunks: Array<{ chunkIndex: number; content: string }> = [];
-    for (let i = 0; i < data.content.length; i += 500) {
-      chunks.push({ chunkIndex: chunks.length, content: data.content.slice(i, i + 500) });
-    }
-
+    const chunks = await this.buildEmbeddedChunks(data.content, workspaceAiEnabled, configs);
     const doc = await prisma.knowledgeDoc.create({
       data: {
         workspaceId,
@@ -631,8 +1052,95 @@ export class AiController {
       },
       include: { _count: { select: { chunks: true } } },
     });
-
     return { doc };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('knowledge/upload')
+  async uploadKnowledgeDocument(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
+    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks Knowledge Base upload');
+
+    const file = await (req as unknown as { file: () => Promise<{ filename: string; mimetype: string; toBuffer: () => Promise<Buffer> } | undefined> }).file();
+    if (!file) throw new BadRequestException('Multipart document file is required');
+
+    const buffer = await file.toBuffer();
+    const saved = await this.storage.saveUpload({
+      workspaceId,
+      category: 'knowledge',
+      mimeType: file.mimetype,
+      fileName: file.filename,
+      buffer,
+    });
+
+    const parsed = await extractDocumentText({ buffer, mimeType: file.mimetype, fileName: file.filename });
+    if (!parsed.text || parsed.text.length < 3) {
+      throw new BadRequestException('Could not extract readable text from uploaded document');
+    }
+
+    const chunks = await this.buildEmbeddedChunks(parsed.text, workspaceAiEnabled, configs);
+    const doc = await prisma.knowledgeDoc.create({
+      data: {
+        workspaceId,
+        title: file.filename,
+        sourceType: parsed.sourceType,
+        content: parsed.text.slice(0, 80000),
+        indexedAt: new Date(),
+        chunks: { create: chunks },
+      },
+      include: { _count: { select: { chunks: true } } },
+    });
+
+    return { doc, upload: saved };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('knowledge/ingest-url')
+  async ingestWebsiteUrl(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
+    const { url, title } = z.object({ url: z.string().url(), title: z.string().min(2).max(160).optional() }).parse(body);
+    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks URL ingestion');
+
+    const fetched = await safeFetchExternalText(url);
+    if (!fetched.ok || !fetched.text) {
+      throw new BadRequestException(`Website ingestion blocked/failed: ${fetched.error ?? 'empty content'}`);
+    }
+
+    const chunks = await this.buildEmbeddedChunks(fetched.text.slice(0, 40000), workspaceAiEnabled, configs);
+    const doc = await prisma.knowledgeDoc.create({
+      data: {
+        workspaceId,
+        title: title ?? new URL(url).hostname,
+        sourceType: 'URL',
+        sourceUrl: fetched.finalUrl ?? url,
+        content: fetched.text.slice(0, 40000),
+        indexedAt: new Date(),
+        chunks: { create: chunks },
+      },
+      include: { _count: { select: { chunks: true } } },
+    });
+    return { doc };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('knowledge/:docId/reindex')
+  async reindexKnowledge(@Param('workspaceId') workspaceId: string, @Param('docId') docId: string) {
+    const { workspaceAiEnabled, configs } = await this.getProviderConfigs(workspaceId);
+    if (!workspaceAiEnabled) throw new ForbiddenException('Workspace AI Firewall blocks reindexing');
+
+    const doc = await prisma.knowledgeDoc.findFirst({ where: { id: docId, workspaceId } });
+    if (!doc) throw new NotFoundException('Knowledge document not found');
+
+    const chunks = await this.buildEmbeddedChunks(doc.content, workspaceAiEnabled, configs);
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.knowledgeChunk.deleteMany({ where: { docId: doc.id } });
+      return tx.knowledgeDoc.update({
+        where: { id: doc.id },
+        data: { version: { increment: 1 }, indexedAt: new Date(), chunks: { create: chunks } },
+        include: { _count: { select: { chunks: true } } },
+      });
+    });
+    return { doc: updated };
   }
 
   @RequirePermission('ai:configure')
@@ -662,5 +1170,17 @@ export class AiController {
       },
       logs,
     };
+  }
+
+  private async buildEmbeddedChunks(content: string, workspaceAiEnabled: boolean, configs: AiProviderConfig[]) {
+    const chunks: Array<{ chunkIndex: number; content: string; embedding: number[] }> = [];
+    for (let i = 0; i < content.length; i += 600) {
+      const slice = content.slice(i, i + 600).trim();
+      if (!slice) continue;
+      const emb = await this.gateway.embedText({ text: slice, workspaceAiEnabled, providerConfigs: configs });
+      chunks.push({ chunkIndex: chunks.length, content: slice, embedding: emb.embedding });
+      if (chunks.length >= 60) break;
+    }
+    return chunks;
   }
 }

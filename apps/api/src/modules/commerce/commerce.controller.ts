@@ -12,6 +12,7 @@ import { generateSecureToken, hashToken } from '@tazko/security';
 import { Decimal } from 'decimal.js';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { extractDocumentText } from '../../common/document-parser.js';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
 
@@ -165,6 +166,35 @@ export class CommerceController {
       })),
     );
     return { parsed };
+  }
+
+  @RequirePermission('ratelist:write')
+  @Post('workspaces/:workspaceId/rate-list/import')
+  async importRateListFile(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
+    const file = await (req as unknown as { file: () => Promise<{ filename: string; mimetype: string; toBuffer: () => Promise<Buffer> } | undefined> }).file();
+    if (!file) throw new BadRequestException('Multipart CSV or Excel file is required');
+    const buffer = await file.toBuffer();
+    const parsed = await extractDocumentText({ buffer, mimeType: file.mimetype, fileName: file.filename });
+    const rows = parsed.rows ?? [];
+    if (rows.length === 0) throw new BadRequestException('No product rows found in spreadsheet (expected columns: name, unit, unitPrice, aliases)');
+
+    let imported = 0;
+    for (const row of rows.slice(0, 500)) {
+      const name = String(row.name ?? row.Name ?? row.product ?? row.Product ?? '').trim();
+      const priceRaw = row.unitPrice ?? row.price ?? row.Price ?? row.rate ?? row.Rate;
+      if (!name || priceRaw === undefined || Number.isNaN(Number(priceRaw))) continue;
+      const unit = String(row.unit ?? row.Unit ?? 'kg').trim() || 'kg';
+      const category = String(row.category ?? row.Category ?? 'General').trim() || 'General';
+      const aliases = String(row.aliases ?? row.Aliases ?? '')
+        .split(/[;,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await prisma.rateListItem.create({
+        data: { workspaceId, name, category, unit, unitPrice: new Decimal(String(priceRaw)).toFixed(2), aliases },
+      });
+      imported++;
+    }
+    return { ok: true, imported };
   }
 
   // ============================================================================
@@ -327,6 +357,150 @@ export class CommerceController {
 
     this.realtime.emitToWorkspace(workspaceId, 'order:updated', { orderId: updated.id, status: updated.status });
     return { order: updated };
+  }
+
+  @RequirePermission('orders:write')
+  @Patch('workspaces/:workspaceId/orders/:orderId')
+  async editDraftOrder(
+    @Param('workspaceId') workspaceId: string,
+    @Param('orderId') orderId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const data = z
+      .object({
+        items: z
+          .array(
+            z.object({
+              rateListItemId: z.string().optional(),
+              name: z.string().min(1).max(160),
+              unit: z.string().max(30).default('pcs'),
+              quantity: z.union([z.number().positive(), z.string()]),
+              unitPrice: z.union([z.number().min(0), z.string()]),
+            }),
+          )
+          .min(1)
+          .optional(),
+        discount: z.union([z.number().min(0), z.string()]).optional(),
+        tax: z.union([z.number().min(0), z.string()]).optional(),
+        deliveryFee: z.union([z.number().min(0), z.string()]).optional(),
+        deliveryAddress: z.string().max(400).optional(),
+        deliveryNotes: z.string().max(500).optional(),
+      })
+      .parse(body);
+
+    const existing = await prisma.order.findFirst({ where: { id: orderId, workspaceId }, include: { items: true } });
+    if (!existing) throw new NotFoundException('Order not found');
+    if (existing.status === 'DELIVERED' || existing.status === 'CANCELLED') {
+      throw new BadRequestException(`Cannot edit an order in status ${existing.status}`);
+    }
+
+    const lineItems = data.items ?? existing.items.map((i) => ({
+      rateListItemId: i.rateListItemId ?? undefined,
+      name: i.name,
+      unit: i.unit,
+      quantity: i.quantity.toString(),
+      unitPrice: i.unitPrice.toString(),
+    }));
+    const totals = calculateOrderTotals({
+      items: lineItems,
+      discount: data.discount ?? existing.discount.toString(),
+      tax: data.tax ?? existing.tax.toString(),
+      deliveryFee: data.deliveryFee ?? existing.deliveryFee.toString(),
+    });
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (data.items) {
+        await tx.orderItem.deleteMany({ where: { orderId } });
+      }
+      return tx.order.update({
+        where: { id: orderId },
+        data: {
+          subtotal: totals.subtotal,
+          discount: totals.discount,
+          tax: totals.tax,
+          deliveryFee: totals.deliveryFee,
+          grandTotal: totals.grandTotal,
+          ...(data.deliveryAddress !== undefined ? { deliveryAddress: data.deliveryAddress } : {}),
+          ...(data.deliveryNotes !== undefined ? { deliveryNotes: data.deliveryNotes } : {}),
+          ...(data.items
+            ? {
+                items: {
+                  create: data.items.map((i) => {
+                    const qty = new Decimal(i.quantity);
+                    const price = new Decimal(i.unitPrice);
+                    return {
+                      rateListItemId: i.rateListItemId,
+                      name: i.name,
+                      unit: i.unit,
+                      quantity: qty.toString(),
+                      unitPrice: price.toFixed(2),
+                      lineTotal: qty.times(price).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+                    };
+                  }),
+                },
+              }
+            : {}),
+          events: { create: { eventType: 'ORDER_EDITED', actor: req.auth!.name, note: `Updated grandTotal=${totals.grandTotal}` } },
+        },
+        include: { items: true, customer: true, rider: true },
+      });
+    });
+
+    return { order: updated };
+  }
+
+  @RequirePermission('orders:read')
+  @Get('workspaces/:workspaceId/orders/:orderId/parchi')
+  async getOrderParchi(@Param('workspaceId') workspaceId: string, @Param('orderId') orderId: string) {
+    const order = await prisma.order.findFirst({
+      where: { id: orderId, workspaceId },
+      include: { workspace: true, customer: true, items: true, rider: true },
+    });
+    if (!order) throw new NotFoundException('Order not found');
+
+    const whatsappText = formatWhatsAppReceiptText({
+      shopName: order.workspace.name,
+      orderNumber: order.orderNumber,
+      customerName: order.customer.name,
+      items: order.items.map((i) => ({
+        name: i.name,
+        quantity: i.quantity.toString(),
+        unit: i.unit,
+        lineTotal: i.lineTotal.toString(),
+      })),
+      grandTotal: order.grandTotal.toString(),
+      cashCollected: order.cashCollected.toString(),
+      udhaarAdded: order.udhaarAdded.toString(),
+      newKhataBalance: order.customer.khataBalance.toString(),
+      currency: order.currency,
+      includeWatermark: order.workspace.subscriptionTier === 'FREE_DUKAN',
+    });
+
+    return {
+      parchi: {
+        orderNumber: order.orderNumber,
+        shopName: order.workspace.name,
+        paymentAccountDetails: order.workspace.paymentAccountDetails,
+        customerName: order.customer.name,
+        customerPhone: order.customer.phone,
+        deliveryAddress: order.deliveryAddress ?? order.customer.savedAddress,
+        riderName: order.rider?.name ?? null,
+        items: order.items,
+        subtotal: order.subtotal.toString(),
+        discount: order.discount.toString(),
+        tax: order.tax.toString(),
+        deliveryFee: order.deliveryFee.toString(),
+        grandTotal: order.grandTotal.toString(),
+        cashCollected: order.cashCollected.toString(),
+        udhaarAdded: order.udhaarAdded.toString(),
+        customerKhataBalance: order.customer.khataBalance.toString(),
+        currency: order.currency,
+        status: order.status,
+        paymentStatus: order.paymentStatus,
+        whatsappText,
+      },
+    };
   }
 
   // ============================================================================
@@ -519,7 +693,14 @@ export class CommerceController {
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      // Re-read customer inside transaction for atomic balance update
+      // Lock Order & Customer rows FOR UPDATE to prevent concurrent double-delivery or Khata drift!
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id} FOR UPDATE`;
+      const lockedOrder = await tx.order.findUniqueOrThrow({ where: { id: order.id }, include: { items: true } });
+      if (lockedOrder.deliveryIdempotencyKey === idempotencyKey || lockedOrder.status === 'DELIVERED') {
+        return { idempotentReplay: true as const, updatedOrder: lockedOrder };
+      }
+
+      await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
       const freshCustomer = await tx.customer.findUniqueOrThrow({ where: { id: order.customerId } });
       const currentBal = new Decimal(freshCustomer.khataBalance.toString());
       const udhaarDec = new Decimal(split.udhaarAdded);
@@ -599,8 +780,17 @@ export class CommerceController {
         includeWatermark: order.workspace.subscriptionTier === 'FREE_DUKAN',
       });
 
-      return { updatedOrder, updatedCustomer, khataTx, receiptText };
+      return { idempotentReplay: false as const, updatedOrder, updatedCustomer, khataTx, receiptText };
     });
+
+    if (result.idempotentReplay) {
+      return {
+        ok: true,
+        idempotentReplay: true,
+        order: result.updatedOrder,
+        message: 'Delivery already recorded (concurrent idempotent lock prevented duplicate ledger update)',
+      };
+    }
 
     this.realtime.emitToWorkspace(order.workspaceId, 'order:delivered', {
       orderId: order.id,

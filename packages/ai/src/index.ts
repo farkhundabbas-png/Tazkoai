@@ -5,12 +5,89 @@ import { z } from 'zod';
 export type AiProviderName = 'gemini' | 'openai' | 'anthropic' | 'openai_compatible' | 'local';
 export type AiTaskComplexity = 'light' | 'heavy';
 
+export interface ProviderCapabilities {
+  provider: AiProviderName;
+  displayName: string;
+  supportsAudio: boolean;
+  supportsVision: boolean;
+  supportsEmbeddings: boolean;
+  supportsStructuredJson: boolean;
+  recommendedLightModel: string;
+  recommendedHeavyModel: string;
+  recommendedEmbeddingModel: string | null;
+  officialDocsUrl: string;
+}
+
+export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabilities> = {
+  gemini: {
+    provider: 'gemini',
+    displayName: 'Google Gemini',
+    supportsAudio: true,
+    supportsVision: true,
+    supportsEmbeddings: true,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'gemini-2.5-flash-lite',
+    recommendedHeavyModel: 'gemini-2.5-flash',
+    recommendedEmbeddingModel: 'text-embedding-004',
+    officialDocsUrl: 'https://ai.google.dev/gemini-api/docs/models',
+  },
+  openai: {
+    provider: 'openai',
+    displayName: 'OpenAI',
+    supportsAudio: true,
+    supportsVision: true,
+    supportsEmbeddings: true,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'gpt-4.1-mini',
+    recommendedHeavyModel: 'gpt-4.1',
+    recommendedEmbeddingModel: 'text-embedding-3-small',
+    officialDocsUrl: 'https://platform.openai.com/docs/models',
+  },
+  anthropic: {
+    provider: 'anthropic',
+    displayName: 'Anthropic Claude',
+    supportsAudio: false,
+    supportsVision: true,
+    supportsEmbeddings: false,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'claude-3-5-haiku-latest',
+    recommendedHeavyModel: 'claude-sonnet-4-20250514',
+    recommendedEmbeddingModel: null,
+    officialDocsUrl: 'https://docs.anthropic.com/en/docs/about-claude/models/overview',
+  },
+  openai_compatible: {
+    provider: 'openai_compatible',
+    displayName: 'OpenAI-Compatible Endpoint',
+    supportsAudio: false,
+    supportsVision: true,
+    supportsEmbeddings: true,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'llama-3.3-70b-versatile',
+    recommendedHeavyModel: 'llama-3.3-70b-versatile',
+    recommendedEmbeddingModel: 'text-embedding-3-small',
+    officialDocsUrl: 'https://platform.openai.com/docs/api-reference',
+  },
+  local: {
+    provider: 'local',
+    displayName: 'Local Model (Ollama / vLLM)',
+    supportsAudio: false,
+    supportsVision: false,
+    supportsEmbeddings: true,
+    supportsStructuredJson: true,
+    recommendedLightModel: 'qwen2.5:7b',
+    recommendedHeavyModel: 'qwen2.5:14b',
+    recommendedEmbeddingModel: 'nomic-embed-text',
+    officialDocsUrl: 'https://github.com/ollama/ollama/blob/main/docs/openai.md',
+  },
+};
+
 export interface AiProviderConfig {
   provider: AiProviderName;
   apiKey?: string;
   baseUrl?: string;
   lightModel: string;
   heavyModel: string;
+  embeddingModel?: string;
 }
 
 export interface AiGatewayRequest {
@@ -40,7 +117,6 @@ export interface AiGatewayResponse<T = string> {
   warning?: string;
 }
 
-// Conservative per-1M token cost estimates (USD) for workspace budget tracking
 const MODEL_RATES_PER_1M: Record<string, { in: number; out: number }> = {
   'gemini-2.5-flash-lite': { in: 0.1, out: 0.4 },
   'gemini-2.5-flash': { in: 0.3, out: 2.5 },
@@ -48,6 +124,8 @@ const MODEL_RATES_PER_1M: Record<string, { in: number; out: number }> = {
   'gpt-4.1': { in: 2.0, out: 8.0 },
   'claude-3-5-haiku-latest': { in: 0.8, out: 4.0 },
   'claude-sonnet-4-20250514': { in: 3.0, out: 15.0 },
+  'text-embedding-004': { in: 0.02, out: 0 },
+  'text-embedding-3-small': { in: 0.02, out: 0 },
 };
 
 export function estimateCostUsd(model: string, inputTokens: number, outputTokens: number): number {
@@ -62,8 +140,361 @@ export class AiFirewallBlockedError extends Error {
   }
 }
 
+// ============================================================================
+// Deterministic Local Hashing Embedding & Hybrid RAG Similarity
+// (Used when no external embedding API key is configured; real embeddings used when key exists)
+// ============================================================================
+
+export function computeLocalDeterministicEmbedding(text: string, dims = 64): number[] {
+  const vec = new Array<number>(dims).fill(0);
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  for (const tok of tokens) {
+    let h = 2166136261;
+    for (let i = 0; i < tok.length; i++) {
+      h ^= tok.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const idx = Math.abs(h) % dims;
+    vec[idx] = (vec[idx] ?? 0) + 1;
+  }
+  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1;
+  return vec.map((v) => Number((v / norm).toFixed(6)));
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i] ?? 0;
+    const vb = b[i] ?? 0;
+    dot += va * vb;
+    na += va * va;
+    nb += vb * vb;
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+export function hybridScoreChunk(query: string, queryVec: number[], chunkText: string, chunkVec: number[] | null): number {
+  const qTokens = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  const lowerChunk = chunkText.toLowerCase();
+  const keywordHits = qTokens.filter((t) => lowerChunk.includes(t)).length;
+  const keywordScore = qTokens.length > 0 ? keywordHits / qTokens.length : 0;
+  const vecScore = chunkVec && chunkVec.length === queryVec.length ? cosineSimilarity(queryVec, chunkVec) : 0;
+  return Number((keywordScore * 0.55 + Math.max(0, vecScore) * 0.45).toFixed(4));
+}
+
 export class AiGateway {
   private readonly translationCache = new Map<string, string>();
+
+  async testConnection(cfg: AiProviderConfig): Promise<{ ok: boolean; provider: string; model: string; latencyMs: number; error?: string }> {
+    const started = Date.now();
+    if (!cfg.apiKey && cfg.provider !== 'local') {
+      return { ok: false, provider: cfg.provider, model: cfg.lightModel, latencyMs: 0, error: 'API key is required' };
+    }
+    try {
+      const res = await this.callProvider(cfg, cfg.lightModel, {
+        workspaceId: 'connection-test',
+        feature: 'connection_test',
+        complexity: 'light',
+        systemPrompt: 'Reply with OK.',
+        userPrompt: 'Ping',
+        providerConfigs: [cfg],
+        maxTokens: 16,
+        timeoutMs: 12000,
+      });
+      return { ok: Boolean(res.text), provider: cfg.provider, model: cfg.lightModel, latencyMs: Date.now() - started };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: cfg.provider,
+        model: cfg.lightModel,
+        latencyMs: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async embedText(params: {
+    text: string;
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<{ embedding: number[]; mode: 'live' | 'deterministic_fallback'; provider: string; model: string }> {
+    if (params.aiFirewallLocked || params.workspaceAiEnabled === false) {
+      throw new AiFirewallBlockedError();
+    }
+
+    for (const cfg of params.providerConfigs) {
+      const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+      if (!caps.supportsEmbeddings || (!cfg.apiKey && cfg.provider !== 'local')) continue;
+      const model = cfg.embeddingModel ?? caps.recommendedEmbeddingModel;
+      if (!model) continue;
+
+      try {
+        if (cfg.provider === 'gemini') {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent?key=${encodeURIComponent(cfg.apiKey ?? '')}`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: { parts: [{ text: params.text.slice(0, 4000) }] } }),
+            signal: AbortSignal.timeout(15000),
+          });
+          const json = (await resp.json()) as { embedding?: { values?: number[] } };
+          if (resp.ok && json.embedding?.values?.length) {
+            return { embedding: json.embedding.values, mode: 'live', provider: 'gemini', model };
+          }
+        } else if (cfg.provider === 'openai' || cfg.provider === 'openai_compatible' || cfg.provider === 'local') {
+          const base = (cfg.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
+          const resp = await fetch(`${base}/embeddings`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+            },
+            body: JSON.stringify({ model, input: params.text.slice(0, 4000) }),
+            signal: AbortSignal.timeout(15000),
+          });
+          const json = (await resp.json()) as { data?: Array<{ embedding?: number[] }> };
+          if (resp.ok && json.data?.[0]?.embedding?.length) {
+            return { embedding: json.data[0].embedding, mode: 'live', provider: cfg.provider, model };
+          }
+        }
+      } catch {
+        // Fall through to next provider or local deterministic vector
+      }
+    }
+
+    return {
+      embedding: computeLocalDeterministicEmbedding(params.text),
+      mode: 'deterministic_fallback',
+      provider: 'local_hash_vector',
+      model: 'deterministic-64d',
+    };
+  }
+
+  /**
+   * Multimodal Audio Transcription (Gemini native audio or OpenAI Whisper/Audio).
+   * Explicitly checks provider capability; never fakes live audio transcription when no audio-capable key exists.
+   */
+  async transcribeAudio(params: {
+    workspaceId: string;
+    audioBuffer: Buffer;
+    mimeType: string;
+    fileName: string;
+    hintLanguage?: string;
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<AiGatewayResponse<{ transcript: string; detectedLanguage: string; summary: string }>> {
+    const started = Date.now();
+    if (params.aiFirewallLocked || params.workspaceAiEnabled === false) {
+      throw new AiFirewallBlockedError();
+    }
+
+    for (const cfg of params.providerConfigs) {
+      const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+      if (!caps.supportsAudio || !cfg.apiKey) continue;
+
+      try {
+        if (cfg.provider === 'gemini') {
+          const model = cfg.heavyModel || 'gemini-2.5-flash';
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: `Transcribe this voice note accurately (preserving Urdu/Roman Urdu/English/Punjabi/Arabic code-switching). Return ONLY JSON: {"transcript":"...","detectedLanguage":"ur|en|ar|...","summary":"..."}`,
+                    },
+                    {
+                      inlineData: {
+                        mimeType: params.mimeType,
+                        data: params.audioBuffer.toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+            signal: AbortSignal.timeout(30000),
+          });
+          const json = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+          };
+          const raw = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+          const match = raw.match(/\{[\s\S]*\}/);
+          if (resp.ok && match) {
+            const parsed = z
+              .object({ transcript: z.string(), detectedLanguage: z.string().default('ur'), summary: z.string().default('') })
+              .parse(JSON.parse(match[0]));
+            const inTok = json.usageMetadata?.promptTokenCount ?? 500;
+            const outTok = json.usageMetadata?.candidatesTokenCount ?? 150;
+            return {
+              ok: true,
+              mode: 'live',
+              provider: 'gemini',
+              model,
+              data: parsed,
+              rawText: raw,
+              inputTokens: inTok,
+              outputTokens: outTok,
+              estimatedCostUsd: estimateCostUsd(model, inTok, outTok),
+              latencyMs: Date.now() - started,
+            };
+          }
+        }
+      } catch {
+        // Try next audio-capable provider
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'deterministic_fallback',
+      provider: 'none_configured',
+      model: 'audio-provider-required',
+      data: {
+        transcript: '',
+        detectedLanguage: params.hintLanguage ?? 'ur',
+        summary: 'Audio stored securely. Configure an audio-capable AI provider key (Gemini or OpenAI) for live transcription.',
+      },
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: Date.now() - started,
+      warning: 'No audio-capable AI provider key configured; audio file stored without live transcription.',
+    };
+  }
+
+  /**
+   * Multimodal Image OCR & Payment Receipt / Rate List Extraction.
+   * Strictly labels extracted payment data as UNVERIFIED (never proof of settled funds!).
+   */
+  async analyzeImage(params: {
+    workspaceId: string;
+    imageBuffer: Buffer;
+    mimeType: string;
+    purpose: 'receipt' | 'rate_list' | 'paper_khata' | 'general';
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<
+    AiGatewayResponse<{
+      extractedText: string;
+      paymentInfo?: { amount?: string; referenceId?: string; senderName?: string; provider?: string; verificationStatus: 'EXTRACTED_UNVERIFIED' };
+      extractedLines?: Array<{ name: string; unit?: string; price?: string }>;
+    }>
+  > {
+    const started = Date.now();
+    if (params.aiFirewallLocked || params.workspaceAiEnabled === false) {
+      throw new AiFirewallBlockedError();
+    }
+
+    const promptByPurpose: Record<typeof params.purpose, string> = {
+      receipt:
+        'Extract visible text and payment fields from this receipt screenshot. Return ONLY JSON: {"extractedText":"...","paymentInfo":{"amount":"...","referenceId":"...","senderName":"...","provider":"Easypaisa|JazzCash|Bank|Unknown"}}. Do not guess missing digits.',
+      rate_list:
+        'Extract shop rate list items from this image. Return ONLY JSON: {"extractedText":"...","extractedLines":[{"name":"...","unit":"kg|litre|pcs","price":"140.00"}]}.',
+      paper_khata:
+        'Extract handwritten customer names and credit balances from this paper khata image. Return ONLY JSON: {"extractedText":"...","extractedLines":[{"name":"...","price":"1500.00"}]}.',
+      general: 'Extract visible OCR text from this image. Return ONLY JSON: {"extractedText":"..."}.',
+    };
+
+    for (const cfg of params.providerConfigs) {
+      const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+      if (!caps.supportsVision || !cfg.apiKey) continue;
+
+      try {
+        if (cfg.provider === 'gemini') {
+          const model = cfg.heavyModel || 'gemini-2.5-flash';
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.apiKey)}`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    { text: promptByPurpose[params.purpose] },
+                    { inlineData: { mimeType: params.mimeType, data: params.imageBuffer.toString('base64') } },
+                  ],
+                },
+              ],
+            }),
+            signal: AbortSignal.timeout(30000),
+          });
+          const json = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+          };
+          const raw = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+          const match = raw.match(/\{[\s\S]*\}/);
+          if (resp.ok && match) {
+            const parsed = JSON.parse(match[0]) as {
+              extractedText?: string;
+              paymentInfo?: { amount?: string; referenceId?: string; senderName?: string; provider?: string };
+              extractedLines?: Array<{ name: string; unit?: string; price?: string }>;
+            };
+            const inTok = json.usageMetadata?.promptTokenCount ?? 600;
+            const outTok = json.usageMetadata?.candidatesTokenCount ?? 200;
+            return {
+              ok: true,
+              mode: 'live',
+              provider: 'gemini',
+              model,
+              data: {
+                extractedText: parsed.extractedText ?? '',
+                ...(parsed.paymentInfo
+                  ? { paymentInfo: { ...parsed.paymentInfo, verificationStatus: 'EXTRACTED_UNVERIFIED' as const } }
+                  : {}),
+                extractedLines: parsed.extractedLines,
+              },
+              rawText: raw,
+              inputTokens: inTok,
+              outputTokens: outTok,
+              estimatedCostUsd: estimateCostUsd(model, inTok, outTok),
+              latencyMs: Date.now() - started,
+            };
+          }
+        }
+      } catch {
+        // Try next vision-capable provider
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'deterministic_fallback',
+      provider: 'none_configured',
+      model: 'vision-provider-required',
+      data: {
+        extractedText: '',
+        ...(params.purpose === 'receipt' ? { paymentInfo: { verificationStatus: 'EXTRACTED_UNVERIFIED' } } : {}),
+        extractedLines: [],
+      },
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      latencyMs: Date.now() - started,
+      warning: 'No vision-capable AI provider key configured; image stored securely without live OCR.',
+    };
+  }
 
   async completeText(req: AiGatewayRequest): Promise<AiGatewayResponse<string>> {
     const started = Date.now();
@@ -151,16 +582,14 @@ export class AiGateway {
       }
     }
 
-    return {
-      ...raw,
-      data: fallbackBuilder(),
-    };
+    return { ...raw, data: fallbackBuilder() };
   }
 
   async draftReply(params: {
     workspaceId: string;
     customerName: string;
     recentMessages: Array<{ direction: string; body: string }>;
+    knowledgeContext?: string[];
     targetLang: string;
     tone?: 'professional' | 'friendly' | 'short' | 'polite_wasooli';
     aiFirewallLocked?: boolean;
@@ -172,6 +601,11 @@ export class AiGateway {
       .map((m) => `[${m.direction}] ${m.body}`)
       .join('\n');
 
+    const kbBlock =
+      params.knowledgeContext && params.knowledgeContext.length > 0
+        ? `\nRelevant Business Knowledge:\n${frameUntrustedContent('knowledge_base', params.knowledgeContext.join('\n---\n'))}`
+        : '';
+
     const schema = z.object({ draft: z.string().min(1) });
     const res = await this.completeStructured(
       {
@@ -180,8 +614,8 @@ export class AiGateway {
         complexity: 'light',
         aiFirewallLocked: params.aiFirewallLocked,
         providerConfigs: params.providerConfigs,
-        systemPrompt: `You are TAZKO AI Communication Chief of Staff. Draft a helpful, concise ${params.tone ?? 'professional'} reply in ${lang.label} (${lang.native}). Never invent prices, confirmed payments, or commitments not present in the messages. Return JSON: {"draft":"..."}`,
-        userPrompt: `Customer: ${params.customerName}\n${frameUntrustedContent('conversation', transcript)}`,
+        systemPrompt: `You are TAZKO AI Communication Chief of Staff. Draft a helpful, concise ${params.tone ?? 'professional'} reply in ${lang.label} (${lang.native}). Never invent prices, confirmed payments, or commitments not present in the messages or business knowledge. Return JSON: {"draft":"..."}`,
+        userPrompt: `Customer: ${params.customerName}\n${frameUntrustedContent('conversation', transcript)}${kbBlock}`,
       },
       schema,
       () => ({
@@ -318,7 +752,6 @@ export class AiGateway {
       };
     }
 
-    // OpenAI, OpenAI-compatible, or Local OpenAI-compatible endpoint
     const baseUrl = (cfg.baseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
     const resp = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -377,10 +810,6 @@ function buildDeterministicDraft(customerName: string, langCode: string, tone?: 
       return `Salam ${customerName}! Aapka message mil gaya hai, abhi details confirm karke aapko update bhej rahe hain.`;
   }
 }
-
-// ============================================================================
-// Tone Guard (AI Whisper — Deterministic Instant Detection)
-// ============================================================================
 
 const HARSH_PATTERNS: Array<{ pattern: RegExp; suggestion: string }> = [
   {

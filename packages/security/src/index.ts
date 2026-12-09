@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import net from 'node:net';
 
 // ============================================================================
@@ -119,7 +120,7 @@ export function isTimestampWithinWindow(
 }
 
 // ============================================================================
-// SSRF Protection for Website Knowledge Base Ingestion
+// SSRF Protection (Static + DNS Resolution + Redirect-Safe Fetch)
 // ============================================================================
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -131,7 +132,7 @@ const BLOCKED_HOSTNAMES = new Set([
   '::1',
 ]);
 
-function isPrivateIPv4(ip: string): boolean {
+export function isPrivateIPv4(ip: string): boolean {
   const parts = ip.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
   const [a, b] = parts as [number, number, number, number];
@@ -145,15 +146,22 @@ function isPrivateIPv4(ip: string): boolean {
   return false;
 }
 
-function isPrivateIPv6(ip: string): boolean {
+export function isPrivateIPv6(ip: string): boolean {
   const lower = ip.toLowerCase();
   if (lower === '::1' || lower === '::') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // unique local
-  if (lower.startsWith('fe80:')) return true; // link-local
+  if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+  if (lower.startsWith('fe80:')) return true;
   if (lower.startsWith('::ffff:')) {
     return isPrivateIPv4(lower.slice(7));
   }
   return false;
+}
+
+export function isPrivateIp(ip: string): boolean {
+  const version = net.isIP(ip);
+  if (version === 4) return isPrivateIPv4(ip);
+  if (version === 6) return isPrivateIPv6(ip);
+  return true;
 }
 
 export function validateSafeExternalUrl(rawUrl: string): { safe: boolean; reason?: string; url?: URL } {
@@ -186,6 +194,93 @@ export function validateSafeExternalUrl(rawUrl: string): { safe: boolean; reason
   }
 
   return { safe: true, url: parsed };
+}
+
+/**
+ * Resolves DNS records before connecting to prevent DNS-rebinding / private-IP SSRF.
+ */
+export async function validateSafeExternalUrlWithDns(
+  rawUrl: string,
+  resolver: (hostname: string) => Promise<Array<{ address: string }>> = (h) => dns.lookup(h, { all: true }),
+): Promise<{ safe: boolean; reason?: string; url?: URL; resolvedIps?: string[] }> {
+  const staticCheck = validateSafeExternalUrl(rawUrl);
+  if (!staticCheck.safe || !staticCheck.url) return staticCheck;
+
+  const host = staticCheck.url.hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(host)) {
+    return { safe: true, url: staticCheck.url, resolvedIps: [host] };
+  }
+
+  try {
+    const records = await resolver(host);
+    if (records.length === 0) {
+      return { safe: false, reason: 'Hostname resolved to zero addresses' };
+    }
+    const ips = records.map((r) => r.address);
+    for (const ip of ips) {
+      if (isPrivateIp(ip)) {
+        return { safe: false, reason: `DNS resolved to blocked private/internal IP (${ip})` };
+      }
+    }
+    return { safe: true, url: staticCheck.url, resolvedIps: ips };
+  } catch {
+    return { safe: false, reason: 'DNS resolution failed for external URL' };
+  }
+}
+
+/**
+ * Fetches an external URL while validating EVERY redirect hop against DNS-SSRF checks.
+ */
+export async function safeFetchExternalText(
+  rawUrl: string,
+  options: { maxRedirects?: number; maxBytes?: number; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; finalUrl?: string; text?: string; error?: string }> {
+  const maxRedirects = options.maxRedirects ?? 3;
+  const maxBytes = options.maxBytes ?? 512 * 1024;
+  const timeoutMs = options.timeoutMs ?? 12_000;
+
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const check = await validateSafeExternalUrlWithDns(currentUrl);
+    if (!check.safe || !check.url) {
+      return { ok: false, error: check.reason ?? 'Blocked by SSRF guard' };
+    }
+
+    const res = await fetch(check.url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': 'TAZKO-Knowledge-Ingestor/1.0' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) return { ok: false, error: 'Redirect missing Location header' };
+      currentUrl = new URL(location, check.url).toString();
+      continue;
+    }
+
+    if (!res.ok) {
+      return { ok: false, error: `Upstream HTTP ${res.status}` };
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, error: `Page exceeds ${maxBytes} byte ingestion limit` };
+    }
+    const rawHtml = buf.toString('utf8');
+    // Strip scripts/styles and tags cleanly to plain text
+    const text = rawHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    return { ok: true, finalUrl: check.url.toString(), text };
+  }
+
+  return { ok: false, error: 'Too many redirects' };
 }
 
 // ============================================================================

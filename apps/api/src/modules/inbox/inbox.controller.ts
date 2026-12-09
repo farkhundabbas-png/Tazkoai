@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { getConnector, type ConnectorCredentials } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
@@ -13,6 +13,9 @@ const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789a
 const SendMessageSchema = z.object({
   body: z.string().min(1).max(4000),
   direction: z.enum(['OUTBOUND', 'NOTE']).default('OUTBOUND'),
+  contentType: z.enum(['TEXT', 'VOICE', 'IMAGE', 'DOCUMENT', 'RECEIPT']).default('TEXT'),
+  mediaUrl: z.string().max(500).optional(),
+  mediaMimeType: z.string().max(120).optional(),
   provider: z
     .enum(['WHATSAPP', 'TELEGRAM', 'WEBCHAT', 'MESSENGER', 'INSTAGRAM', 'GMAIL', 'OUTLOOK', 'SMS', 'LINKEDIN', 'X_DM'])
     .optional(),
@@ -23,6 +26,20 @@ const SlashExecuteSchema = z.object({
   input: z.string().min(1).max(4000),
   currentConversationId: z.string().optional(),
   dryRun: z.boolean().default(false),
+});
+
+const MultiSendSchema = z.object({
+  approved: z.boolean(),
+  items: z
+    .array(
+      z.object({
+        conversationId: z.string(),
+        provider: z.enum(['WHATSAPP', 'TELEGRAM', 'WEBCHAT', 'MESSENGER', 'INSTAGRAM', 'GMAIL', 'OUTLOOK', 'SMS', 'LINKEDIN', 'X_DM']),
+        body: z.string().min(1).max(4000),
+      }),
+    )
+    .min(1)
+    .max(10),
 });
 
 @ApiTags('Unified Inbox & Contacts')
@@ -38,6 +55,8 @@ export class InboxController {
     @Query('status') status?: string,
     @Query('priority') priority?: string,
     @Query('channel') channel?: string,
+    @Query('unreadOnly') unreadOnly?: string,
+    @Query('agentId') agentId?: string,
   ) {
     const conversations = await prisma.conversation.findMany({
       where: {
@@ -45,6 +64,8 @@ export class InboxController {
         ...(status && status !== 'ALL' ? { status: status as 'OPEN' | 'PENDING' | 'RESOLVED' | 'SNOOZED' } : {}),
         ...(priority && priority !== 'ALL' ? { priority } : {}),
         ...(channel && channel !== 'ALL' ? { primaryChannel: channel as ChannelProvider } : {}),
+        ...(unreadOnly === 'true' ? { unreadCount: { gt: 0 } } : {}),
+        ...(agentId && agentId !== 'ALL' ? { assignedAgentId: agentId === 'UNASSIGNED' ? null : agentId } : {}),
         ...(search
           ? {
               OR: [
@@ -56,11 +77,7 @@ export class InboxController {
           : {}),
       },
       include: {
-        customer: {
-          include: {
-            identities: true,
-          },
-        },
+        customer: { include: { identities: true } },
         assignedAgent: { select: { id: true, name: true, avatarInitials: true } },
       },
       orderBy: { lastMessageAt: 'desc' },
@@ -95,7 +112,6 @@ export class InboxController {
 
     if (!conversation) throw new NotFoundException('Conversation not found in this workspace');
 
-    // Clear unread count on view
     if (conversation.unreadCount > 0) {
       await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } });
     }
@@ -119,7 +135,7 @@ export class InboxController {
     });
     if (!conversation) throw new NotFoundException('Conversation not found');
 
-    // STRICT SECURITY INVARIANT: Internal notes NEVER leave the workspace or call any external connector!
+    // STRICT SECURITY INVARIANT: Internal notes NEVER leave the workspace!
     if (data.direction === 'NOTE') {
       const note = await prisma.message.create({
         data: {
@@ -127,8 +143,10 @@ export class InboxController {
           conversationId,
           provider: conversation.primaryChannel,
           direction: 'NOTE',
-          contentType: 'TEXT',
+          contentType: data.contentType,
           body: data.body,
+          mediaUrl: data.mediaUrl,
+          mediaMimeType: data.mediaMimeType,
           deliveryStatus: 'DELIVERED',
           senderUserId: req.auth!.userId,
         },
@@ -140,7 +158,6 @@ export class InboxController {
     const provider = (data.provider ?? conversation.primaryChannel) as ChannelProvider;
     const connector = getConnector(provider);
 
-    // Check Meta 24-hour customer service window when applicable
     if (
       connector.capabilities.requiresTemplateAfterWindow &&
       conversation.metaWindowExpiresAt &&
@@ -168,6 +185,7 @@ export class InboxController {
       {
         recipientExternalId,
         body: data.body,
+        mediaUrl: data.mediaUrl,
         templateName: data.templateName,
       },
       creds,
@@ -179,8 +197,10 @@ export class InboxController {
         conversationId,
         provider,
         direction: 'OUTBOUND',
-        contentType: 'TEXT',
+        contentType: data.contentType,
         body: data.body,
+        mediaUrl: data.mediaUrl,
+        mediaMimeType: data.mediaMimeType,
         providerMessageId: sendRes.providerMessageId,
         deliveryStatus: sendRes.success ? 'SENT' : 'FAILED',
         senderUserId: req.auth!.userId,
@@ -201,6 +221,71 @@ export class InboxController {
       dispatchMode: sendRes.mode,
       providerError: sendRes.error,
     };
+  }
+
+  @RequirePermission('inbox:reply')
+  @Post('conversations/:conversationId/messages/:messageId/retry')
+  async retryFailedMessage(
+    @Param('workspaceId') workspaceId: string,
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+  ) {
+    const msg = await prisma.message.findFirst({
+      where: { id: messageId, conversationId, workspaceId, direction: 'OUTBOUND' },
+      include: { conversation: { include: { customer: { include: { identities: true } } } } },
+    });
+    if (!msg) throw new NotFoundException('Outbound message not found');
+    if (msg.deliveryStatus !== 'FAILED') {
+      throw new BadRequestException('Only FAILED outbound messages can be retried');
+    }
+
+    const provider = msg.provider as ChannelProvider;
+    const connection = await prisma.channelConnection.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider } },
+    });
+    if (!connection) throw new BadRequestException(`Channel ${provider} is not configured`);
+
+    const connector = getConnector(provider);
+    const creds = this.readCreds(connection.encryptedCredentials);
+    const identity = msg.conversation.customer.identities.find((i) => i.provider === provider);
+    const sendRes = await connector.sendMessage(
+      { recipientExternalId: identity?.externalUserId ?? msg.conversation.customer.phone ?? msg.conversation.customer.id, body: msg.body },
+      creds,
+    );
+
+    const updated = await prisma.message.update({
+      where: { id: msg.id },
+      data: {
+        deliveryStatus: sendRes.success ? 'SENT' : 'FAILED',
+        providerMessageId: sendRes.providerMessageId ?? msg.providerMessageId,
+        metadata: { dispatchMode: sendRes.mode, error: sendRes.error, retriedAt: new Date().toISOString() },
+      },
+    });
+    return { message: updated, success: sendRes.success, error: sendRes.error };
+  }
+
+  @RequirePermission('inbox:reply')
+  @Post('multi-send')
+  async multiSend(
+    @Param('workspaceId') workspaceId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const data = MultiSendSchema.parse(body);
+    if (!data.approved) {
+      throw new BadRequestException('Human approval (approved: true) is required before multi-channel send');
+    }
+
+    const results = [];
+    for (const item of data.items) {
+      const res = await this.sendMessage(workspaceId, item.conversationId, req, {
+        body: item.body,
+        direction: 'OUTBOUND',
+        provider: item.provider,
+      });
+      results.push({ conversationId: item.conversationId, provider: item.provider, ...res });
+    }
+    return { ok: true, sentCount: results.length, results };
   }
 
   @RequirePermission('inbox:reply')
@@ -230,6 +315,26 @@ export class InboxController {
         return { parsed, preview: { target: 'Internal Team Note (never sent externally)', body: parsed.body } };
       }
       return this.sendMessage(workspaceId, currentConversationId, req, { body: parsed.body, direction: 'NOTE' });
+    }
+
+    if (parsed.kind === 'multi') {
+      return {
+        parsed,
+        requiresHumanApproval: true,
+        preview: {
+          mode: 'multi_channel_draft',
+          instruction: parsed.body,
+          suggestedTargets: customers
+            .filter((c) => c.conversations[0])
+            .slice(0, 2)
+            .map((c) => ({
+              conversationId: c.conversations[0]!.id,
+              customerName: c.name,
+              provider: c.conversations[0]!.primaryChannel,
+              body: parsed.body,
+            })),
+        },
+      };
     }
 
     if (parsed.kind === 'channel' && parsed.channel) {
@@ -276,7 +381,8 @@ export class InboxController {
     return { parsed, preview: null };
   }
 
-  @RequirePermission('inbox:read')
+  // Hardened RBAC: requires inbox:reply (VIEWERs cannot mutate conversations!)
+  @RequirePermission('inbox:reply')
   @Patch('conversations/:conversationId')
   async updateConversation(
     @Param('workspaceId') workspaceId: string,
@@ -297,10 +403,7 @@ export class InboxController {
     const existing = await prisma.conversation.findFirst({ where: { id: conversationId, workspaceId } });
     if (!existing) throw new NotFoundException('Conversation not found');
 
-    const updated = await prisma.conversation.update({
-      where: { id: conversationId },
-      data,
-    });
+    const updated = await prisma.conversation.update({ where: { id: conversationId }, data });
 
     if (data.aiFirewallLocked !== undefined) {
       await prisma.auditLog.create({
@@ -316,10 +419,6 @@ export class InboxController {
 
     return { conversation: updated };
   }
-
-  // ============================================================================
-  // Customers & Provisional Auto-Save / Verified Identity Merge
-  // ============================================================================
 
   @RequirePermission('inbox:read')
   @Get('customers')
@@ -396,10 +495,7 @@ export class InboxController {
     const existing = await prisma.customer.findFirst({ where: { id: customerId, workspaceId } });
     if (!existing) throw new NotFoundException('Customer not found');
 
-    const updated = await prisma.customer.update({
-      where: { id: customerId },
-      data,
-    });
+    const updated = await prisma.customer.update({ where: { id: customerId }, data });
     return { customer: updated };
   }
 
@@ -423,15 +519,15 @@ export class InboxController {
     ]);
     if (!source || !target) throw new NotFoundException('Source or target customer not found in workspace');
 
-    await prisma.$transaction(async (tx) => {
-      await tx.mergeAudit.create({
+    const audit = await prisma.$transaction(async (tx) => {
+      const rec = await tx.mergeAudit.create({
         data: {
           workspaceId,
           sourceCustomerId,
           targetCustomerId,
           actorUserId: req.auth!.userId,
           action: 'MERGE',
-          snapshotJson: { sourceName: source.name, identities: source.identities },
+          snapshotJson: { sourceName: source.name, sourcePhone: source.phone, identities: source.identities },
         },
       });
       await tx.customerIdentity.updateMany({ where: { customerId: sourceCustomerId }, data: { customerId: targetCustomerId } });
@@ -440,9 +536,10 @@ export class InboxController {
       await tx.khataTransaction.updateMany({ where: { customerId: sourceCustomerId }, data: { customerId: targetCustomerId } });
       await tx.commitment.updateMany({ where: { customerId: sourceCustomerId }, data: { customerId: targetCustomerId } });
       await tx.customer.delete({ where: { id: sourceCustomerId } });
+      return rec;
     });
 
-    return { ok: true, mergedInto: targetCustomerId };
+    return { ok: true, mergedInto: targetCustomerId, mergeAuditId: audit.id };
   }
 
   @RequirePermission('inbox:read')
@@ -460,6 +557,13 @@ export class InboxController {
       .parse(body);
     const savedReply = await prisma.savedReply.create({ data: { workspaceId, ...data } });
     return { savedReply };
+  }
+
+  @RequirePermission('inbox:reply')
+  @Delete('saved-replies/:replyId')
+  async deleteSavedReply(@Param('workspaceId') workspaceId: string, @Param('replyId') replyId: string) {
+    await prisma.savedReply.deleteMany({ where: { id: replyId, workspaceId } });
+    return { ok: true };
   }
 
   private readCreds(encrypted: string | null | undefined): ConnectorCredentials {

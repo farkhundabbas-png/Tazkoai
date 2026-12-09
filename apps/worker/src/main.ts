@@ -8,24 +8,43 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 /**
- * Processes queued BackgroundJobs from PostgreSQL (or BullMQ when REDIS_URL is configured).
- * ALWAYS re-checks AI Firewall authorization before executing any AI enrichment job!
+ * Unified Reliable PostgreSQL Transactional Job Queue Worker:
+ * - Atomic job claim via `FOR UPDATE SKIP LOCKED` (safe for multi-worker concurrency!)
+ * - Exponential backoff (`5s * 2^(attempts-1)`) + Dead-letter status (`FAILED`) after maxAttempts
+ * - Automatic stale-lock recovery (PROCESSING jobs older than 5m are requeued)
+ * - Strict server-side AI Firewall re-check before executing any AI job
  */
-export async function processNextJob(): Promise<boolean> {
-  const job = await prisma.backgroundJob.findFirst({
-    where: { status: 'QUEUED', runAfter: { lte: new Date() } },
-    orderBy: { createdAt: 'asc' },
+export async function recoverStaleJobs(): Promise<number> {
+  const staleThreshold = new Date(Date.now() - 5 * 60 * 1000);
+  const res = await prisma.backgroundJob.updateMany({
+    where: { status: 'PROCESSING', updatedAt: { lt: staleThreshold } },
+    data: { status: 'QUEUED', lastError: 'Recovered stale worker lock' },
   });
-  if (!job) return false;
+  return res.count;
+}
 
-  await prisma.backgroundJob.update({
-    where: { id: job.id },
-    data: { status: 'PROCESSING', attempts: { increment: 1 } },
+export async function processNextJob(): Promise<boolean> {
+  const claimed = await prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "BackgroundJob"
+      WHERE status = 'QUEUED' AND "runAfter" <= NOW()
+      ORDER BY "createdAt" ASC
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    `;
+    const first = rows[0];
+    if (!first) return null;
+    return tx.backgroundJob.update({
+      where: { id: first.id },
+      data: { status: 'PROCESSING', attempts: { increment: 1 } },
+    });
   });
+
+  if (!claimed) return false;
 
   try {
-    if (job.jobType === 'INBOUND_MESSAGE_ANALYZE') {
-      const payload = job.payload as { workspaceId: string; conversationId: string; messageId: string };
+    if (claimed.jobType === 'INBOUND_MESSAGE_ANALYZE') {
+      const payload = claimed.payload as { workspaceId: string; conversationId: string; messageId: string };
       const [ws, conv, msg] = await Promise.all([
         prisma.workspace.findUnique({ where: { id: payload.workspaceId } }),
         prisma.conversation.findUnique({ where: { id: payload.conversationId } }),
@@ -35,7 +54,7 @@ export async function processNextJob(): Promise<boolean> {
       // SERVER-SIDE AI FIREWALL RE-CHECK BEFORE EXECUTION
       if (!ws?.aiEnabled || conv?.aiFirewallLocked) {
         await prisma.backgroundJob.update({
-          where: { id: job.id },
+          where: { id: claimed.id },
           data: { status: 'COMPLETED', completedAt: new Date(), lastError: 'Skipped: AI Firewall active' },
         });
         return true;
@@ -43,7 +62,6 @@ export async function processNextJob(): Promise<boolean> {
 
       if (msg && conv) {
         const text = msg.transcript ?? msg.body;
-        // Detect potential order items deterministically against workspace Rate List
         const rateList = await prisma.rateListItem.findMany({ where: { workspaceId: ws.id, active: true } });
         const matched = matchOrderTextToRateList(
           text,
@@ -70,19 +88,21 @@ export async function processNextJob(): Promise<boolean> {
     }
 
     await prisma.backgroundJob.update({
-      where: { id: job.id },
-      data: { status: 'COMPLETED', completedAt: new Date() },
+      where: { id: claimed.id },
+      data: { status: 'COMPLETED', completedAt: new Date(), lastError: null },
     });
     return true;
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    const failed = job.attempts + 1 >= job.maxAttempts;
+    const deadLetter = claimed.attempts >= claimed.maxAttempts;
+    const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.max(0, claimed.attempts - 1)));
     await prisma.backgroundJob.update({
-      where: { id: job.id },
+      where: { id: claimed.id },
       data: {
-        status: failed ? 'FAILED' : 'QUEUED',
+        status: deadLetter ? 'FAILED' : 'QUEUED',
         lastError: errMsg,
-        runAfter: new Date(Date.now() + 10_000),
+        runAfter: new Date(Date.now() + backoffMs),
+        ...(deadLetter ? { completedAt: new Date() } : {}),
       },
     });
     return true;
@@ -90,14 +110,15 @@ export async function processNextJob(): Promise<boolean> {
 }
 
 async function runLoop() {
-  console.log(
-    `TAZKO Worker started (mode: ${process.env.REDIS_URL ? 'Redis/BullMQ + PG' : 'PostgreSQL persistent job queue'})`,
-  );
+  console.log('TAZKO Worker started (unified PostgreSQL FOR UPDATE SKIP LOCKED queue with exponential backoff)');
+  let tick = 0;
   while (true) {
     try {
+      if (tick % 30 === 0) await recoverStaleJobs();
+      tick++;
       const processed = await processNextJob();
       if (!processed) {
-        await new Promise((r) => setTimeout(r, 2000));
+        await new Promise((r) => setTimeout(r, 1500));
       }
     } catch (err) {
       console.error('Worker loop error:', err);

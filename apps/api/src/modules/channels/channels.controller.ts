@@ -340,6 +340,87 @@ export class ChannelsController {
     return { ok: true, received: events.length, ingested: ingestedMessageIds.length, messageIds: ingestedMessageIds };
   }
 
+  // ============================================================================
+  // Embeddable Website Live Chat Widget Public API (Live End-to-End!)
+  // ============================================================================
+
+  @PublicRoute()
+  @Get('widget/:workspaceId/config')
+  async getWidgetConfig(@Param('workspaceId') workspaceId: string) {
+    const [ws, conn] = await Promise.all([
+      prisma.workspace.findUnique({ where: { id: workspaceId }, select: { id: true, name: true, mode: true, defaultLanguage: true } }),
+      prisma.channelConnection.findUnique({ where: { workspaceId_provider: { workspaceId, provider: 'WEBCHAT' } } }),
+    ]);
+    if (!ws || !conn || conn.status !== 'CONNECTED') {
+      throw new BadRequestException('Website Live Chat widget is not enabled for this workspace');
+    }
+    return {
+      workspaceId: ws.id,
+      workspaceName: ws.name,
+      accentColor: ws.mode === 'DUKAN' ? '#059669' : '#4F46E5',
+      defaultLanguage: ws.defaultLanguage,
+    };
+  }
+
+  @PublicRoute()
+  @Post('widget/:workspaceId/messages')
+  async postWidgetMessage(
+    @Param('workspaceId') workspaceId: string,
+    @Headers('x-tazko-widget-key') widgetKey: string | undefined,
+    @Body() body: unknown,
+  ) {
+    const data = z
+      .object({
+        visitorId: z.string().min(3).max(120),
+        name: z.string().min(1).max(100).optional(),
+        phone: z.string().max(32).optional(),
+        email: z.string().email().optional(),
+        body: z.string().min(1).max(2000),
+      })
+      .parse(body);
+
+    const conn = await prisma.channelConnection.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider: 'WEBCHAT' } },
+    });
+    if (!conn || conn.status !== 'CONNECTED') {
+      throw new BadRequestException('Website Live Chat widget is not enabled');
+    }
+    const creds = this.readCreds(conn.encryptedCredentials);
+    if (creds.widgetKey && widgetKey && widgetKey !== creds.widgetKey) {
+      throw new UnauthorizedException('Invalid widget key');
+    }
+
+    return this.ingestWebhook('WEBCHAT', workspaceId, { 'x-tazko-widget-key': creds.widgetKey }, {
+      eventId: `wc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      visitorId: data.visitorId,
+      name: data.name,
+      phone: data.phone,
+      email: data.email,
+      body: data.body,
+    });
+  }
+
+  @PublicRoute()
+  @Get('widget/:workspaceId/thread/:visitorId')
+  async getWidgetThread(@Param('workspaceId') workspaceId: string, @Param('visitorId') visitorId: string) {
+    const identity = await prisma.customerIdentity.findUnique({
+      where: { workspaceId_provider_externalUserId: { workspaceId, provider: 'WEBCHAT', externalUserId: visitorId } },
+    });
+    if (!identity) return { messages: [] };
+    const conv = await prisma.conversation.findFirst({
+      where: { workspaceId, customerId: identity.customerId },
+      include: {
+        messages: {
+          // NEVER expose internal team NOTE messages to public website visitor!
+          where: { direction: { in: ['INBOUND', 'OUTBOUND'] } },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, direction: true, body: true, createdAt: true },
+        },
+      },
+    });
+    return { messages: conv?.messages ?? [] };
+  }
+
   private readCreds(encrypted: string | null | undefined): ConnectorCredentials {
     if (!encrypted) return {};
     try {
