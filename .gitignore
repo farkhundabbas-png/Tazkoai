@@ -4,5 +4,13 @@ Thumbs.db
 node_modules/
 .env
 .env.local
+.env.*.local
 dist/
 .next/
+.turbo/
+coverage/
+playwright-report/
+test-results/
+.tazko-pgdata/
+.tazko-storage/
+*.tsbuildinfo

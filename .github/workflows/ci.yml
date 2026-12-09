@@ -1,0 +1,25 @@
+name: TAZKO CI
+
+on:
+  push:
+    branches: [main, develop/tazko-production]
+  pull_request:
+    branches: [main, develop/tazko-production]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm --filter @tazko/database prisma:generate
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
