@@ -43,9 +43,10 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByRole('button', { name: /\+ Test Inbound/i }).click();
     await page.getByRole('button', { name: /Bilal Demo Customer/i }).first().click();
     await page.getByRole('button', { name: /🔒 Note/i }).click();
-    await page.locator('textarea').fill('Playwright internal note never sent externally');
+    const uniqueNote = `Playwright internal note ${Date.now()}`;
+    await page.locator('textarea').fill(uniqueNote);
     await page.getByRole('button', { name: /^Send$/ }).click();
-    await expect(page.getByText('Playwright internal note never sent externally')).toBeVisible();
+    await expect(page.locator('div.whitespace-pre-wrap', { hasText: uniqueNote })).toBeVisible();
 
     // AI Brain: Knowledge Base & Hybrid RAG Search
     await page.getByRole('button', { name: /🏢 Pro/i }).click();
@@ -96,5 +97,36 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByText(/60-Second Structured AI Briefing/i)).toBeVisible();
     const hasHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     expect(hasHorizontalOverflow).toBe(false);
+  });
+
+  test('4. Pilot Setup Checklist, Channel Diagnostics, AI 6-Capability Test, Entitlements, Notifications & PWA', async ({ page }) => {
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await page.waitForURL('/');
+
+    // 10-step DB-computed Pilot Setup Checklist
+    await expect(page.getByText(/Pilot Setup Checklist/i)).toBeVisible();
+
+    // Channels Diagnostics
+    await page.getByRole('button', { name: /Apps|Channels/i }).first().click();
+    await page.getByRole('button', { name: /🩺 Test/i }).first().click();
+    await expect(page.getByText(/Channel Diagnostics/i)).toBeVisible();
+
+    // Settings: 6-Capability Live AI Test & SaaS Plan Limits
+    await page.getByRole('button', { name: /Settings & AI/i }).click();
+    await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
+    await page.getByRole('button', { name: /Run 6-Capability Live Test/i }).click();
+    await expect(page.getByText(/NOT_CONFIGURED/i).first()).toBeVisible();
+
+    // Notification Center
+    await page.getByRole('button', { name: /Notifications/i }).click();
+    await expect(page.getByText(/Workspace Notifications/i)).toBeVisible();
+    await page.getByRole('button', { name: /Mark All Read/i }).click();
+
+    // PWA Manifest & Service Worker endpoints serve HTTP 200
+    const manifestResp = await page.request.get('/manifest.json');
+    expect(manifestResp.status()).toBe(200);
+    const swResp = await page.request.get('/sw.js');
+    expect(swResp.status()).toBe(200);
   });
 });

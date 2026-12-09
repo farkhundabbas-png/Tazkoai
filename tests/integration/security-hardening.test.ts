@@ -362,4 +362,84 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     expect(texts).toContain('Welcome! How can we help?');
     expect(texts.join(' ')).not.toContain('SECRET INTERNAL NOTE');
   });
+
+  it('enforces SaaS entitlements, blocks ambiguous slash-command recipients, and verifies notifications, setup checklist & capability suite', async () => {
+    // 1. Ambiguous slash recipient protection
+    await app.inject({ method: 'POST', url: `/api/v1/workspaces/${wsA}/customers`, headers: { authorization: `Bearer ${tokenA}` }, payload: { name: 'Ali Khan' } });
+    await app.inject({ method: 'POST', url: `/api/v1/workspaces/${wsA}/customers`, headers: { authorization: `Bearer ${tokenA}` }, payload: { name: 'Ali Raza' } });
+
+    const ambigRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/slash-command`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { input: '/whatsapp Ali Your parcel is ready', dryRun: true },
+    });
+    expect(ambigRes.statusCode).toBe(400);
+    expect(ambigRes.json().message).toContain('Ambiguous recipient');
+
+    // 2. SaaS FREE_DUKAN entitlement cap on AI rules (max 3 rules -> 4th must return 403)
+    for (let i = 1; i <= 3; i++) {
+      const r = await app.inject({
+        method: 'POST',
+        url: `/api/v1/workspaces/${wsA}/ai/rules`,
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: { name: `Rule ${i}`, plainTextRule: `Policy number ${i} for store` },
+      });
+      expect(r.statusCode).toBe(201);
+    }
+    const fourthRule = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/rules`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { name: 'Rule 4 Over Limit', plainTextRule: 'Should be blocked by FREE_DUKAN entitlement' },
+    });
+    expect(fourthRule.statusCode).toBe(403);
+
+    // 3. Real DB Notification Center & Mark All Read
+    const notifRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/notifications`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(notifRes.statusCode).toBe(200);
+    expect(notifRes.json().notifications.length).toBeGreaterThan(0);
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/notifications/read-all`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    const afterRead = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/notifications?unreadOnly=true`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(afterRead.json().unreadCount).toBe(0);
+
+    // 4. Real DB-computed 10-step Setup Checklist & Channel Diagnostics & AI Capability Suite
+    const checklist = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/setup-checklist`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(checklist.statusCode).toBe(200);
+    expect(checklist.json().totalCount).toBe(10);
+    expect(checklist.json().completedCount).toBeGreaterThanOrEqual(5);
+
+    const diag = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/channels/WEBCHAT/test`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(diag.statusCode).toBe(201);
+    expect(diag.json().liveProbe.ok).toBe(true);
+
+    const caps = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/test-capabilities`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { provider: 'gemini', lightModel: 'gemini-2.5-flash-lite' },
+    });
+    expect(caps.statusCode).toBe(201);
+    expect(caps.json().results.text.status).toBe('NOT_CONFIGURED');
+  });
 });
