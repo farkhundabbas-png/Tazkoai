@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RelayAI — Unified AI Communication Chief of Staff</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== LEFT SIDEBAR ==================== -->
+    <aside class="sidebar">
+      <div class="brand-lockup">
+        <div class="brand-logo">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">RelayAI <span class="brand-tag">Pro</span></div>
+          <div class="brand-sub">AI Chief of Staff</div>
+        </div>
+      </div>
+
+      <!-- 1-Click Workspace Mode Switcher -->
+      <div class="workspace-mode-switch" title="Switch UI between Business Pro and Simple Dukan / Store Mode">
+        <button class="ws-mode-btn active" id="wsBtnPro" onclick="setWorkspaceMode('pro')" title="Business Pro Mode">🏢 <span class="ws-label">Pro</span></button>
+        <button class="ws-mode-btn" id="wsBtnDukan" onclick="setWorkspaceMode('dukan')" title="Simple Dukan / Store Mode">🏪 <span class="ws-label">Dukan</span></button>
+      </div>
+
+      <div class="nav-section-label">Workspace</div>
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="today">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span id="navLabelToday">Today</span>
+          <span class="nav-badge" id="navDeckCount">4</span>
+        </button>
+
+        <button class="nav-item" data-view="inbox">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span id="navLabelInbox">Unified Inbox</span>
+          <span class="nav-badge" id="navUnreadCount">7</span>
+        </button>
+
+        <button class="nav-item" data-view="orders">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span id="navLabelOrders">Orders</span>
+          <span class="nav-badge amber" id="navOrdersCount">1</span>
+        </button>
+
+        <button class="nav-item" data-view="khata">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h6"/><path d="M8 11h8"/></svg>
+          <span>Udhaar Khata</span>
+          <span class="nav-badge" style="background:var(--rose);" id="navKhataCount">2</span>
+        </button>
+
+        <button class="nav-item pro-only" data-view="brain">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-6 6c0 2.2 1.2 4.1 3 5.2V17a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-2.8c1.8-1.1 3-3 3-5.2a6 6 0 0 0-6-6Z"/><path d="M9 21h6"/></svg>
+          <span>AI Brain</span>
+        </button>
+
+        <button class="nav-item" data-view="channels">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="8" height="8" rx="2"/><rect x="14" y="2" width="8" height="8" rx="2"/><rect x="2" y="14" width="8" height="8" rx="2"/><path d="M18 14v8m-4-4h8"/></svg>
+          <span id="navLabelChannels">Channels</span>
+          <span class="nav-badge emerald" id="navChannelCount">5/8</span>
+        </button>
+      </nav>
+
+      <!-- Live Connected Apps Strip -->
+      <div class="sidebar-channels">
+        <div class="sidebar-channels-header">
+          <span>Connected Apps</span>
+          <button style="color:var(--accent);font-weight:700;font-size:11px;" onclick="switchView('channels')">+ Add</button>
+        </div>
+        <div class="sidebar-channel-dots" id="sidebarChannelDots"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="setup-trigger-btn" onclick="openSetupWizard()" title="Preview the 60-second Fresh-User Setup Wizard">
+          ✨ <span>60s Setup Wizard</span>
+        </button>
+        <div class="workspace-pill">
+          <div class="avatar-circle" id="wsAvatar" style="background:linear-gradient(135deg,#0F172A,#334155);">UT</div>
+          <div class="workspace-info">
+            <div class="workspace-name" id="wsName">UrbanThread Studio</div>
+            <div class="workspace-plan" id="wsPlan">● Business Pro Mode</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ==================== MAIN AREA ==================== -->
+    <div class="main-area">
+      <!-- Topbar -->
+      <header class="topbar">
+        <button class="command-trigger" onclick="openAskAiModal()">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Ask AI across all apps or run <strong>/whatsapp Usman ...</strong></span>
+          <span class="kbd-hint">Ctrl K</span>
+        </button>
+
+        <div class="topbar-actions">
+          <button class="lang-picker-btn" id="globalLangBtn" onclick="openLangPicker()" title="Switch AI & Briefing Language (25 Languages)">
+            <span id="globalLangBtnText">🇵🇰 Roman Urdu</span> ▾
+          </button>
+
+          <div class="ai-mode-pill" title="Choose how much control AI has">
+            <button class="ai-mode-btn active" data-mode="copilot" onclick="setAiMode('copilot')"><span class="dot"></span>Copilot</button>
+            <button class="ai-mode-btn" data-mode="afterhours" onclick="setAiMode('afterhours')">After-Hours</button>
+            <button class="ai-mode-btn" data-mode="autopilot" onclick="setAiMode('autopilot')">Autopilot</button>
+          </div>
+
+          <button class="btn btn-soft" onclick="simulateIncoming()" title="Test a live incoming message">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14m-7-7h14"/></svg>
+            Simulate Live Msg
+          </button>
+
+          <button class="btn-icon" id="themeToggleBtn" onclick="toggleTheme()" title="Switch Light / Dark Mode">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- ==================== VIEWS CONTAINER ==================== -->
+      <main class="view-container">
+
+        <!-- VIEW 1: TODAY -->
+        <section class="view active" id="view-today">
+          <div class="view-scroll">
+            <div class="page-max">
+              <div class="today-hero">
+                <div>
+                  <h1 id="todayGreeting">Good Afternoon 👋</h1>
+                  <p id="todayHeroSub">Your <strong>5 messaging apps</strong> distilled into 4 priorities — zero inbox overwhelm.</p>
+                </div>
+                <div style="display:flex;gap:10px;">
+                  <button class="btn btn-ghost" onclick="openMultiSendModal()">⚡ Multi-App Command</button>
+                  <button class="btn btn-primary" onclick="switchView('inbox')">Open Unified Inbox →</button>
+                </div>
+              </div>
+
+              <!-- Compact Collapsible Structured Table Briefing -->
+              <div class="briefing-card">
+                <div class="briefing-top">
+                  <div class="briefing-badge">
+                    <span>✨ 60-Second AI Briefing</span>
+                    <span style="opacity:0.82;font-weight:500;font-size:12px;" id="briefingSubCount">• 25+ Languages AI</span>
+                  </div>
+                  <div class="briefing-controls">
+                    <div class="lang-toggle">
+                      <button class="active" data-lang="ur" onclick="setBriefingLang('ur')">Roman Urdu</button>
+                      <button data-lang="en" onclick="setBriefingLang('en')">English</button>
+                      <button data-lang="urdu_script" onclick="setBriefingLang('urdu_script')">اردو</button>
+                      <button data-lang="ar" onclick="setBriefingLang('ar')">العربية</button>
+                    </div>
+                    <button class="briefing-lang-select" id="briefingLangBtn" onclick="openLangPicker()" title="Pick from 25 global languages">🌐 +21 More ▾</button>
+                    <button class="play-briefing-btn" id="playBriefingBtn" onclick="togglePlayBriefing()">
+                      <span class="waveform" id="briefingWave"><span></span><span></span><span></span><span></span><span></span></span>
+                      <span id="playBriefingLabel">Listen (42s)</span>
+                    </button>
+                    <button class="briefing-expand-btn" id="briefingExpandBtn" onclick="toggleBriefingExpand()">Hide</button>
+                  </div>
+                </div>
+                <div class="briefing-body" id="briefingBody">
+                  <div class="briefing-meta-line" id="briefingMetaLine"></div>
+                  <div class="briefing-table-wrap">
+                    <table class="briefing-table">
+                      <thead id="briefingTableHead"></thead>
+                      <tbody id="briefingTableBody"></tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 3 High-Impact KPI Cards -->
+              <div class="kpi-grid">
+                <div class="kpi-card" onclick="switchView('inbox');setInboxFilter('urgent')">
+                  <div>
+                    <div class="kpi-label">Money at Risk</div>
+                    <div class="kpi-value" style="color:var(--rose);" id="kpiMoneyAtRisk">Rs. 3,20,500</div>
+                    <div class="kpi-sub" id="kpiMoneySub">4 hot leads waiting for reply</div>
+                  </div>
+                  <div class="kpi-icon rose">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+                  </div>
+                </div>
+
+                <div class="kpi-card" onclick="switchView('orders')">
+                  <div>
+                    <div class="kpi-label">Voice & Receipt Orders</div>
+                    <div class="kpi-value" style="color:var(--emerald);" id="kpiOrderReady">1 New Order</div>
+                    <div class="kpi-sub">Rs. 8,500 verified • Open Orders →</div>
+                  </div>
+                  <div class="kpi-icon emerald">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                  </div>
+                </div>
+
+                <div class="kpi-card" onclick="jumpToChat('sarah', 'm_sarah_2')">
+                  <div>
+                    <div class="kpi-label">Open Promises</div>
+                    <div class="kpi-value" style="color:var(--amber);">3 Due Today</div>
+                    <div class="kpi-sub">1 overdue • Tracked across all apps</div>
+                  </div>
+                  <div class="kpi-icon amber">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Main 2-Column Command Area -->
+              <div class="today-grid">
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <div class="card-title">⚡ 60-Second Follow-Up Deck</div>
+                      <div class="card-subtitle">Approve AI-drafted replies for silent leads — 1 click sends directly to their app.</div>
+                    </div>
+                    <div class="deck-progress" id="deckCounter">4 left</div>
+                  </div>
+                  <div id="followUpDeckContainer"></div>
+                </div>
+
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <div class="card-title">🤝 Commitment & Promise Radar</div>
+                      <div class="card-subtitle">Never forget who promised what on any app.</div>
+                    </div>
+                    <div class="tab-pills">
+                      <button class="tab-pill active" id="tabMine" onclick="switchPromiseTab('mine')">You Promised</button>
+                      <button class="tab-pill" id="tabTheirs" onclick="switchPromiseTab('theirs')">They Promised</button>
+                    </div>
+                  </div>
+                  <div class="promise-list" id="promiseListContainer"></div>
+
+                  <div class="boss-card">
+                    <div>
+                      <div style="font-weight:700;font-size:13px;">👀 Team SLA Alert • Avg Reply: 4m 12s</div>
+                      <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">Usman Builders (Rs. 1.45L) waited 14h without reply. Assigned to Ahmed.</div>
+                    </div>
+                    <button class="btn btn-primary" style="padding:6px 12px;font-size:12px;" onclick="jumpToChat('usman', 'm_usman_2')">Fix Now</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: UNIFIED INBOX -->
+        <section class="view" id="view-inbox">
+          <div class="inbox-layout" id="inboxLayout">
+            <!-- Left: Conversations -->
+            <div class="inbox-list-col">
+              <div class="inbox-list-header">
+                <div class="search-box">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input type="text" id="chatSearchInput" placeholder="Search people, voice notes, orders..." oninput="renderChatList()" />
+                </div>
+
+                <div class="filter-pills">
+                  <button class="filter-pill active" data-filter="all" onclick="setInboxFilter('all')">All</button>
+                  <button class="filter-pill" data-filter="urgent" onclick="setInboxFilter('urgent')">🔴 Urgent</button>
+                  <button class="filter-pill" data-filter="needs_reply" onclick="setInboxFilter('needs_reply')">Needs Reply</button>
+                  <button class="filter-pill" data-filter="hot_lead" onclick="setInboxFilter('hot_lead')">🔥 Hot Leads</button>
+                </div>
+
+                <div class="channel-filter-strip" id="channelFilterStrip"></div>
+              </div>
+
+              <div class="chat-list" id="chatListContainer"></div>
+            </div>
+
+            <!-- Center: Unified Person Timeline & Minimal Command Composer -->
+            <div class="inbox-chat-col">
+              <div class="chat-header" id="chatHeader"></div>
+              <div class="messages-stream" id="messagesStream"></div>
+
+              <div class="composer-wrap">
+                <!-- Smart Cross-Contact Route Preview -->
+                <div class="route-preview-banner" id="routePreviewBanner">
+                  <span id="routePreviewText"></span>
+                  <span style="font-size:11px;opacity:0.8;">Press Enter to deliver directly →</span>
+                </div>
+
+                <!-- AI Whisper Alert -->
+                <div class="whisper-banner" id="whisperBanner">
+                  <span>💡 <strong>AI Whisper:</strong> Tone sounds a bit abrupt — want a calmer rewrite?</span>
+                  <button class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="applyWhisperRewrite()">Soften Reply</button>
+                </div>
+
+                <!-- Slash Command Autocomplete Menu -->
+                <div class="slash-menu" id="slashMenu">
+                  <div class="slash-menu-title">
+                    <span>Smart Commands</span>
+                    <span style="font-weight:500;">Tip: /whatsapp Usman Hi</span>
+                  </div>
+                  <div id="slashMenuItems"></div>
+                </div>
+
+                <div class="composer-box" id="composerBox">
+                  <div class="composer-minimal-top">
+                    <div class="composer-mode-tabs">
+                      <button class="mode-chip active" id="modeReplyBtn" onclick="setComposerMode('reply')">Reply</button>
+                      <button class="mode-chip" id="modeNoteBtn" onclick="setComposerMode('note')">🔒 Team Note</button>
+                      <select class="channel-select-pill" id="composerChannelSelect" onchange="onComposerChannelChange()"></select>
+                    </div>
+                    <select class="tone-select" id="toneSelect" title="AI Reply Language & Tone">
+                      <option value="match">🌐 Auto-Match Language</option>
+                      <option value="roman_urdu">Roman Urdu Friendly</option>
+                      <option value="urdu_script">اردو (Urdu Script)</option>
+                      <option value="arabic">العربية (Arabic)</option>
+                      <option value="professional">English Professional</option>
+                      <option value="short">Short & Direct</option>
+                    </select>
+                  </div>
+
+                  <textarea
+                    id="composerInput"
+                    class="composer-textarea"
+                    rows="2"
+                    placeholder="Type a message, /whatsapp Usman Hi (routes to any contact), or /note for team..."
+                    oninput="handleComposerInput()"
+                    onkeydown="handleComposerKeydown(event)"
+                  ></textarea>
+
+                  <div class="composer-bottom-bar">
+                    <div class="composer-tools">
+                      <button class="composer-tool-btn" id="micDictateBtn" onclick="toggleVoiceDictation()" title="Speak in Urdu/English to type">🎙️ Dictate</button>
+                      <button class="composer-tool-btn magic" onclick="generateMagicDraft()">✨ AI Draft</button>
+                      <button class="composer-tool-btn" onclick="openMultiSendModal()">⚡ Multi-Send</button>
+                      <button class="composer-tool-btn" onclick="toggleCopilotPanel()" id="toggleCopilotBtn">AI Panel</button>
+                    </div>
+                    <button class="btn btn-primary" id="composerSendBtn" onclick="sendCurrentMessage()">
+                      Send
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Collapsible AI Co-Pilot Panel -->
+            <aside class="inbox-copilot-col" id="copilotPanel"></aside>
+          </div>
+        </section>
+
+        <!-- VIEW 3: ORDERS PIPELINE (New!) -->
+        <section class="view" id="view-orders">
+          <div class="view-scroll">
+            <div class="page-max">
+              <div class="today-hero">
+                <div>
+                  <h1>AI-Extracted Orders & Rider Delivery</h1>
+                  <p>Customer WhatsApp message → <strong>Auto-Bill from Shop Rate List</strong> → <strong>Rider Delivery + Payment Proof</strong> (zero dispute!).</p>
+                </div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                  <button class="btn btn-ghost" onclick="openScanRegisterModal()">📸 Upload Rate List Photo</button>
+                  <button class="btn btn-ghost" onclick="exportOrdersCsv()">⬇️ Export CSV</button>
+                </div>
+              </div>
+
+              <!-- Live Rate List -> Auto-Bill Calculator (Try It!) -->
+              <div class="autobill-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+                  <div>
+                    <strong style="font-family:var(--font-display);font-size:15px;">🧮 Live Rate List → Auto-Bill Calculator</strong>
+                    <div style="font-size:12px;color:var(--text-muted);">Type any customer WhatsApp order (e.g. <em>"2 kilo aata, 1 kilo chawal, 1 litre oil"</em>) — AI calculates exact bill from your shop rate list!</div>
+                  </div>
+                  <button class="btn btn-soft" style="padding:5px 10px;font-size:11.5px;" onclick="updateRateVoiceSim()">🎙️ Update Rate by Voice</button>
+                </div>
+                <div class="rule-input-row" style="margin-bottom:0;">
+                  <input type="text" id="autoBillInput" value="2 kilo aata, 1 kilo chawal, 1 litre oil, 1 kilo chini" placeholder="e.g. 1 kilo aata, 1 kilo chawal, 1 tea pack..." onkeydown="if(event.key==='Enter') runAutoBillCalc()" />
+                  <button class="btn btn-primary" onclick="runAutoBillCalc()">✨ Calculate Bill</button>
+                </div>
+                <div id="autoBillResult"></div>
+              </div>
+
+              <div class="orders-table-wrap">
+                <table class="orders-table">
+                  <thead>
+                    <tr>
+                      <th>Order ID</th>
+                      <th>Customer & Channel</th>
+                      <th>Items & Delivery</th>
+                      <th>Amount & Payment</th>
+                      <th>Status</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ordersTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3B: UDHAAR KHATA (Credit Ledger for Shops & Wholesalers) -->
+        <section class="view" id="view-khata">
+          <div class="view-scroll">
+            <div class="page-max">
+              <div class="today-hero">
+                <div>
+                  <h1>📒 Udhaar Khata & AI Wasooli</h1>
+                  <p>Parchun store ho ya wholesale — <strong>bol kar udhaar likhein</strong>, credit limit lagayein aur <strong>izzat se WhatsApp wasooli</strong> karein.</p>
+                </div>
+                <div style="display:flex;gap:10px;">
+                  <button class="btn btn-ghost" onclick="openScanRegisterModal()">📸 Scan Paper Register</button>
+                  <button class="btn btn-emerald" onclick="triggerVoiceKhata()">🎙️ Bol Kar Likhein</button>
+                </div>
+              </div>
+
+              <!-- 3 Traffic-Light Khata KPIs -->
+              <div class="kpi-grid">
+                <div class="kpi-card">
+                  <div>
+                    <div class="kpi-label">Total Lena Hai (Udhaar Baqi)</div>
+                    <div class="kpi-value" style="color:var(--rose);" id="khataTotalDue">Rs. 48,750</div>
+                    <div class="kpi-sub" id="khataCustomerCount">5 active khata accounts</div>
+                  </div>
+                  <div class="kpi-icon rose">🔴</div>
+                </div>
+
+                <div class="kpi-card">
+                  <div>
+                    <div class="kpi-label">Aaj Wasool Hua (Received)</div>
+                    <div class="kpi-value" style="color:var(--emerald);" id="khataReceivedToday">Rs. 14,500</div>
+                    <div class="kpi-sub">Cash + Easypaisa/JazzCash</div>
+                  </div>
+                  <div class="kpi-icon emerald">🟢</div>
+                </div>
+
+                <div class="kpi-card">
+                  <div>
+                    <div class="kpi-label">Credit Limit / Overdue Alert</div>
+                    <div class="kpi-value" style="color:var(--amber);" id="khataOverdueCount">2 Customers</div>
+                    <div class="kpi-sub">15+ days overdue or over limit</div>
+                  </div>
+                  <div class="kpi-icon amber">⚠️</div>
+                </div>
+              </div>
+
+              <!-- Big Zero-Typing Action Bar -->
+              <div class="khata-action-bar">
+                <button class="khata-big-btn voice-hero" onclick="triggerVoiceKhata()">
+                  <div class="khata-big-icon">🎙️</div>
+                  <div>
+                    <div class="khata-btn-title">Bol Kar Khata Update Karo</div>
+                    <div class="khata-btn-sub">e.g. "Tariq sahab ne 2,000 cash de diya"</div>
+                  </div>
+                </button>
+
+                <button class="khata-big-btn" onclick="openScanRegisterModal()">
+                  <div class="khata-big-icon">📸</div>
+                  <div>
+                    <div class="khata-btn-title">Paper Register / Rate List Scan</div>
+                    <div class="khata-btn-sub">Photo kheench kar purana udhaar import karein</div>
+                  </div>
+                </button>
+
+                <button class="khata-big-btn" onclick="openManualKhataModal()">
+                  <div class="khata-big-icon">➕</div>
+                  <div>
+                    <div class="khata-btn-title">Naya Udhaar / Wasooli Entry</div>
+                    <div class="khata-btn-sub">Add customer credit + WhatsApp auto-receipt</div>
+                  </div>
+                </button>
+              </div>
+
+              <!-- Customer Khata Table -->
+              <div class="orders-table-wrap">
+                <table class="orders-table">
+                  <thead>
+                    <tr>
+                      <th>Customer & Address</th>
+                      <th>Last Items / Note</th>
+                      <th>Udhaar Balance & Limit</th>
+                      <th>Status</th>
+                      <th>Quick Actions (1-Tap)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="khataTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: AI BRAIN -->
+        <section class="view" id="view-brain">
+          <div class="view-scroll">
+            <div class="page-max">
+              <div class="today-hero">
+                <div>
+                  <h1>AI Brain — Zero Flowcharts, Plain Language</h1>
+                  <p>Tell RelayAI how your business works in simple English or Roman Urdu. No confusing node builders.</p>
+                </div>
+              </div>
+
+              <div class="mode-cards-grid">
+                <button class="mode-card active" data-mode-card="copilot" onclick="setAiMode('copilot')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <strong style="font-size:15px;">🛡️ Copilot Mode</strong>
+                    <span class="badge badge-indigo">Recommended</span>
+                  </div>
+                  <p style="font-size:12.5px;color:var(--text-secondary);">AI drafts replies & extracts orders, but <strong>never sends without your click</strong>. 100% safe for fresh users.</p>
+                </button>
+
+                <button class="mode-card" data-mode-card="afterhours" onclick="setAiMode('afterhours')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <strong style="font-size:15px;">🌙 After-Hours Mode</strong>
+                    <span class="badge badge-amber">10 PM – 9 AM</span>
+                  </div>
+                  <p style="font-size:12.5px;color:var(--text-secondary);">Auto-replies politely when your team is offline. Urgent/payment messages still ping you immediately.</p>
+                </button>
+
+                <button class="mode-card" data-mode-card="autopilot" onclick="setAiMode('autopilot')">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                    <strong style="font-size:15px;">🚀 Smart Autopilot</strong>
+                    <span class="badge badge-emerald">FAQ Only</span>
+                  </div>
+                  <p style="font-size:12.5px;color:var(--text-secondary);">Handles pricing, location & stock questions automatically; hands VIP leads to your team.</p>
+                </button>
+              </div>
+
+              <div class="brain-grid">
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <div class="card-title">✍️ Plain-Language AI Rules</div>
+                      <div class="card-subtitle">Just type a normal sentence — AI turns it into a live automation.</div>
+                    </div>
+                  </div>
+                  <div class="rule-input-row">
+                    <input type="text" id="newRuleInput" placeholder='e.g. "Agar koi Lahore COD pooche to Rs. 250 delivery charges bata do"' onkeydown="if(event.key==='Enter') addNewRule()" />
+                    <button class="btn btn-primary" onclick="addNewRule()">+ Add Rule</button>
+                  </div>
+                  <div class="rule-list" id="ruleListContainer"></div>
+                </div>
+
+                <div class="card">
+                  <div class="card-header">
+                    <div>
+                      <div class="card-title">🧪 Instant Rule Tester</div>
+                      <div class="card-subtitle">Type a sample customer message to see how your AI responds.</div>
+                    </div>
+                  </div>
+                  <div class="tester-messages" id="testerMessages">
+                    <div class="msg-row in" style="max-width:92%;">
+                      <div class="msg-bubble" style="font-size:12.5px;">Try typing: <em>"Bhai 15 hoodies ka wholesale rate kya hai?"</em> or <em>"Urgent payment issue!"</em></div>
+                    </div>
+                  </div>
+                  <div class="rule-input-row" style="margin-bottom:0;">
+                    <input type="text" id="testerInput" placeholder="Simulate a customer message..." onkeydown="if(event.key==='Enter') runRuleTest()" />
+                    <button class="btn btn-soft" onclick="runRuleTest()">Test</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <div>
+                    <div class="card-title">📚 5-Minute Business Knowledge Base</div>
+                    <div class="card-subtitle">Drop your website link or price PDF so AI always quotes accurate prices.</div>
+                  </div>
+                  <div style="display:flex;gap:8px;">
+                    <button class="btn btn-ghost" onclick="addKnowledgeDoc('url')">+ Paste Website URL</button>
+                    <button class="btn btn-primary" onclick="addKnowledgeDoc('pdf')">+ Upload Price PDF</button>
+                  </div>
+                </div>
+                <div class="kb-grid" id="kbGrid"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: CHANNELS -->
+        <section class="view" id="view-channels">
+          <div class="view-scroll">
+            <div class="page-max">
+              <div class="today-hero">
+                <div>
+                  <h1>All Messaging Integrations</h1>
+                  <p>Connect every customer channel in 1 click — <strong>zero webhooks, zero API keys, zero coding</strong>.</p>
+                </div>
+                <span class="badge badge-emerald" style="padding:8px 14px;font-size:12.5px;">✓ Official Business APIs • Account-Safe</span>
+              </div>
+              <div class="channels-grid" id="channelsGrid"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 1: ASK AI / COMMAND BAR (Ctrl+K) ==================== -->
+  <div class="modal-backdrop" id="askAiModal" onclick="if(event.target===this) closeModal('askAiModal')">
+    <div class="modal-panel" style="max-width:640px;">
+      <div class="cmd-input-wrap">
+        <span style="font-size:18px;">✨</span>
+        <input type="text" id="askAiInput" placeholder="Ask across all apps OR send directly: /whatsapp Usman Quote ready hai" onkeydown="if(event.key==='Enter') runAskAi()" />
+        <button class="btn btn-primary" style="padding:6px 12px;" onclick="runAskAi()">Run</button>
+      </div>
+      <div class="modal-body">
+        <div class="cmd-suggestions">
+          <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="quickAsk('Aaj sab apps ki summary do')">Aaj sab apps ki summary do</button>
+          <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="quickAsk('Pending payments aur orders batao')">Pending payments & orders</button>
+          <button class="btn btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="quickAsk('/whatsapp Usman Aapka 50 jackets quote ready hai!')">Try: /whatsapp Usman ...</button>
+          <button class="btn btn-soft" style="padding:5px 10px;font-size:12px;" onclick="closeModal('askAiModal');openMultiSendModal()">⚡ Multi-App Quick Send</button>
+        </div>
+        <div id="askAiResult"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 2: MULTI-APP AI COMMAND SEND ==================== -->
+  <div class="modal-backdrop" id="multiSendModal" onclick="if(event.target===this) closeModal('multiSendModal')">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">⚡ Multi-App Action Command</strong>
+          <div style="font-size:12px;color:var(--text-muted);">Write one natural instruction — AI prepares messages for multiple apps with preview.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('multiSendModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="multiCommandInput" class="deck-draft-box" rows="2">Bilal ko WhatsApp pe bolo order confirm ho gaya aur Dev Team ko Telegram pe bol do aaj dispatch mein add kar dein</textarea>
+        <button class="btn btn-soft" style="margin-bottom:14px;" onclick="generateMultiPreview()">✨ Generate Preview Cards</button>
+        <div id="multiPreviewList"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="closeModal('multiSendModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="executeMultiSend()">Approve & Send All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 3: 60-SECOND FRESH-USER SETUP WIZARD ==================== -->
+  <div class="modal-backdrop" id="setupWizardModal" onclick="if(event.target===this) closeModal('setupWizardModal')">
+    <div class="modal-panel" style="max-width:540px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">✨ 60-Second Fresh-User Setup</strong>
+          <div style="font-size:12px;color:var(--text-muted);" id="wizardSubtitle">Step 1 of 3 — Pick your messaging apps</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('setupWizardModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="wizard-steps">
+          <div class="wizard-step-pill active" id="wStep1"></div>
+          <div class="wizard-step-pill" id="wStep2"></div>
+          <div class="wizard-step-pill" id="wStep3"></div>
+        </div>
+        <div id="wizardContent"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="wizardBackBtn" onclick="wizardPrev()">Back</button>
+        <button class="btn btn-primary" id="wizardNextBtn" onclick="wizardNext()">Continue →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 4: 1-CLICK CHANNEL CONNECT ==================== -->
+  <div class="modal-backdrop" id="connectChannelModal" onclick="if(event.target===this) closeModal('connectChannelModal')">
+    <div class="modal-panel" style="max-width:460px;">
+      <div class="modal-header">
+        <strong id="connectModalTitle" style="font-size:16px;">Connect Channel</strong>
+        <button class="btn-icon" onclick="closeModal('connectChannelModal')">✕</button>
+      </div>
+      <div class="modal-body" id="connectModalBody"></div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 5: META 24-HOUR SAFE TEMPLATE ==================== -->
+  <div class="modal-backdrop" id="templateModal" onclick="if(event.target===this) closeModal('templateModal')">
+    <div class="modal-panel" style="max-width:500px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">🛡️ Meta 24-Hour Free Window Lifesaver</strong>
+          <div style="font-size:12px;color:var(--text-muted);">WhatsApp requires a pre-approved message after 24h silence. Pick one below.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('templateModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="multi-preview-card">
+          <div class="badge badge-emerald" style="margin-bottom:8px;">✓ Meta Pre-Approved • Utility</div>
+          <p style="font-size:13px;margin-bottom:10px;">"Hello Usman Builders, your requested quote for 50 Custom Logo Jackets is ready. Reply YES to view pricing & sample video."</p>
+          <button class="btn btn-primary" onclick="sendApprovedTemplate()">Send Approved Template on WhatsApp</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 6: VISUAL WHATSAPP BILL / PARCHI ==================== -->
+  <div class="modal-backdrop" id="billParchiModal" onclick="if(event.target===this) closeModal('billParchiModal')">
+    <div class="modal-panel" style="max-width:460px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">🧾 Visual WhatsApp Bill / Parchi</strong>
+          <div style="font-size:12px;color:var(--text-muted);">No printer needed — send branded receipt directly to customer's WhatsApp.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('billParchiModal')">✕</button>
+      </div>
+      <div class="modal-body" id="billParchiBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="window.print()">🖨️ Print Rider Slip</button>
+        <button class="btn btn-emerald" onclick="sendParchiOnWhatsApp()">📤 Send Bill on WhatsApp</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 7: POLITE AI WASOOLI REMINDER ==================== -->
+  <div class="modal-backdrop" id="wasooliModal" onclick="if(event.target===this) closeModal('wasooliModal')">
+    <div class="modal-panel" style="max-width:520px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">🙏 Polite AI Wasooli Reminder</strong>
+          <div style="font-size:12px;color:var(--text-muted);">Izzat se payment yaad dilayein — bina kisi jhijhak ke.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('wasooliModal')">✕</button>
+      </div>
+      <div class="modal-body" id="wasooliModalBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="closeModal('wasooliModal')">Cancel</button>
+        <button class="btn btn-emerald" onclick="sendPoliteWasooli()">📤 Send Polite WhatsApp Reminder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 8: SCAN PAPER REGISTER / RATE LIST ==================== -->
+  <div class="modal-backdrop" id="scanRegisterModal" onclick="if(event.target===this) closeModal('scanRegisterModal')">
+    <div class="modal-panel" style="max-width:480px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">📸 Paper Register / Rate List Scanner</strong>
+          <div style="font-size:12px;color:var(--text-muted);">Zero typing — AI reads handwritten Urdu/English khata & price lists.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('scanRegisterModal')">✕</button>
+      </div>
+      <div class="modal-body" id="scanRegisterBody">
+        <div style="border:2px dashed var(--accent-border);border-radius:14px;padding:26px;text-align:center;background:var(--bg-subtle);margin-bottom:14px;">
+          <div style="font-size:38px;margin-bottom:8px;">📒📷</div>
+          <strong style="font-size:14.5px;">Snap Photo of Your Paper Register or Price List</strong>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin-top:5px;">AI extracts customer names, old udhaar amounts & item prices in 10 seconds.</p>
+        </div>
+        <button class="btn btn-primary" style="width:100%;padding:11px;" id="runScanBtn" onclick="simulatePaperScan()">✨ Simulate Scanning Sample Parchun Register</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 9: QUICK MANUAL KHATA ENTRY ==================== -->
+  <div class="modal-backdrop" id="manualKhataModal" onclick="if(event.target===this) closeModal('manualKhataModal')">
+    <div class="modal-panel" style="max-width:440px;">
+      <div class="modal-header">
+        <strong style="font-size:16px;">➕ Naya Udhaar / Wasooli Entry</strong>
+        <button class="btn-icon" onclick="closeModal('manualKhataModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <input type="text" id="mkName" class="deck-draft-box" style="min-height:40px;margin:0;" placeholder="Customer Name (e.g. Imran Bhai)" />
+          <input type="number" id="mkAmount" class="deck-draft-box" style="min-height:40px;margin:0;" placeholder="Amount in Rs. (e.g. 2500)" />
+          <input type="text" id="mkItems" class="deck-draft-box" style="min-height:40px;margin:0;" placeholder="Items / Note (e.g. 5kg Aata, 2L Oil)" />
+          <select id="mkType" class="deck-draft-box" style="min-height:40px;margin:0;">
+            <option value="udhaar">🔴 Udhaar Diya (Add to Balance)</option>
+            <option value="wasooli">🟢 Cash / Wasooli Mili (Deduct from Balance)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="closeModal('manualKhataModal')">Cancel</button>
+        <button class="btn btn-emerald" onclick="saveManualKhata()">Save & Send WhatsApp Receipt</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 10: CUSTOM 25-LANGUAGE PICKER ==================== -->
+  <div class="modal-backdrop" id="langPickerModal" onclick="if(event.target===this) closeModal('langPickerModal')">
+    <div class="modal-panel" style="max-width:600px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">🌐 Choose AI & Briefing Language (25 Languages)</strong>
+          <div style="font-size:12px;color:var(--text-muted);">Briefing table, AI replies, inline translations & RTL layout update instantly.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('langPickerModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="search-box" style="margin-bottom:0;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input type="text" id="langSearchInput" placeholder="Search language (e.g. Urdu, Arabic, Hindi, Turkish, Spanish, Chinese)..." oninput="renderLangPickerGrid()" />
+        </div>
+        <div class="lang-grid-modal" id="langPickerGrid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 11: RIDER DELIVERY + PAYMENT PROOF ==================== -->
+  <div class="modal-backdrop" id="riderModal" onclick="if(event.target===this) closeModal('riderModal')">
+    <div class="modal-panel" style="max-width:440px;">
+      <div class="modal-header">
+        <div>
+          <strong style="font-size:16px;">🛵 Rider Delivery & Payment Proof</strong>
+          <div style="font-size:12px;color:var(--text-muted);">Simple mobile view for your delivery boy — resolves cash/udhaar disputes automatically!</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('riderModal')">✕</button>
+      </div>
+      <div class="modal-body" id="riderModalBody"></div>
+    </div>
+  </div>
+
+  <!-- Floating Hands-Free Voice Assistant Button (Dukan Mode) -->
+  <button class="floating-mic-fab" onclick="triggerVoiceKhata()" title="Bol kar udhaar, bill ya summary chalayein">
+    🎙️ Bol Kar Chalao
+  </button>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="data.js"></script>
+  <script src="languages.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
