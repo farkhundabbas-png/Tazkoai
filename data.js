@@ -1,5 +1,5 @@
 // ============================================================================
-// RelayAI v2 — Interactive Prototype Seed Data (Bilingual EN + Roman Urdu)
+// Tazko v2 — Interactive Prototype Seed Data (Bilingual EN + Roman Urdu)
 // ============================================================================
 
 const TEAM_AGENTS = [

@@ -1,9 +1,9 @@
-# ⚡ RelayAI — AI Communication Chief of Staff & Adaptive Business OS
+# ⚡ Tazko — AI Communication Chief of Staff & Adaptive Business OS
 
 > **One unified platform for all your messaging apps — powered by 25-language AI, Voice-to-Bill automation, Rider Delivery Proof, and Udhaar Khata.**
 
 ## 📖 Start Here
-Read the complete product, design, and engineering specification in **[RELAYAI_BIBLE.md](./RELAYAI_BIBLE.md)**.
+Read the complete product, design, and engineering specification in **[TAZKO_BIBLE.md](./TAZKO_BIBLE.md)**.
 
 ## ✨ What's Inside Right Now (Interactive Clickable Prototype)
 - **Adaptive Workspace Modes:** 1-click switch between **`🏢 Business Pro Mode`** (full 8-app team inbox + AI Brain) and **`🏪 Simple Dukan Mode`** (zero-jargon UI for local shops & wholesalers).

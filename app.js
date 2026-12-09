@@ -1,5 +1,5 @@
 // ============================================================================
-// RelayAI v2 — Upgraded Interactive Prototype Controller
+// Tazko v2 — Upgraded Interactive Prototype Controller
 // ============================================================================
 
 const state = {
@@ -1205,10 +1205,10 @@ function exportOrdersCsv() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'RelayAI_Orders_Export.csv';
+  a.download = 'Tazko_Orders_Export.csv';
   a.click();
   URL.revokeObjectURL(url);
-  showToast('⬇️ Downloaded RelayAI_Orders_Export.csv!');
+  showToast('⬇️ Downloaded Tazko_Orders_Export.csv!');
 }
 
 // ============================================================================
@@ -1321,7 +1321,7 @@ function openConnectModal(chId) {
     <div style="text-align:center;padding:8px 0 14px;">
       <div style="width:60px;height:60px;border-radius:16px;background:${ch.bg};display:grid;place-items:center;margin:0 auto 14px;">${getChannelSvg(chId, 34)}</div>
       <strong style="font-size:16px;">Zero API Keys. Zero Webhooks.</strong>
-      <p style="font-size:13px;color:var(--text-secondary);margin:8px 0 18px;">Sign in with your official ${ch.name} account. RelayAI automatically syncs incoming chats and enables <code>${ch.cmd}</code>.</p>
+      <p style="font-size:13px;color:var(--text-secondary);margin:8px 0 18px;">Sign in with your official ${ch.name} account. Tazko automatically syncs incoming chats and enables <code>${ch.cmd}</code>.</p>
       <button class="btn btn-primary" style="width:100%;padding:11px;" id="confirmConnectBtn" onclick="completeChannelConnect('${chId}')">Continue with ${ch.name} →</button>
     </div>`;
   openModal('connectChannelModal');
@@ -1389,7 +1389,7 @@ function renderWizardStep() {
       { id: 'agency', icon: '💼', title: 'Agency / Real Estate', sub: 'All 8 Apps + Team Assignment + AI Brain', mode: 'pro' }
     ];
     body.innerHTML = `
-      <p style="font-size:13px;color:var(--text-secondary);">Aapka kaam select karein — RelayAI khud aapke hisab se simple UI set kar dega:</p>
+      <p style="font-size:13px;color:var(--text-secondary);">Aapka kaam select karein — Tazko khud aapke hisab se simple UI set kar dega:</p>
       <div class="biz-type-grid">
         ${bizTypes.map(b => `
           <button class="biz-type-card ${state.selectedBizType === b.id ? 'selected' : ''}" onclick="pickWizardBizType('${b.id}', '${b.mode}')">
@@ -1401,7 +1401,7 @@ function renderWizardStep() {
       </div>`;
   } else if (state.wizardStep === 2) {
     body.innerHTML = `
-      <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">Paste your website or Instagram link so RelayAI knows your exact prices, delivery times & FAQs:</p>
+      <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px;">Paste your website or Instagram link so Tazko knows your exact prices, delivery times & FAQs:</p>
       <input type="text" class="deck-draft-box" style="min-height:42px;margin-bottom:10px;" value="https://urbanthread.pk" />
       <div class="copilot-section">
         <div style="font-size:12.5px;color:var(--emerald);font-weight:600;">✓ 24 products & Urdu/English return policies auto-detected!</div>
@@ -1440,7 +1440,7 @@ function wizardNext() {
     renderWizardStep();
   } else {
     closeModal('setupWizardModal');
-    showToast('🎉 Workspace ready! Welcome to RelayAI.');
+    showToast('🎉 Workspace ready! Welcome to Tazko.');
   }
 }
 
@@ -1717,7 +1717,7 @@ function openBillParchiModal(khataId, orderId = null) {
       </div>
 
       <div class="parchi-footer">
-        Shukriya! • <strong>Powered by RelayAI</strong> (Free for Local Shops)
+        Shukriya! • <strong>Powered by Tazko</strong> (Free for Local Shops)
       </div>
     </div>`;
   openModal('billParchiModal');

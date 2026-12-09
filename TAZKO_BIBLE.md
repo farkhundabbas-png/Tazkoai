@@ -1,6 +1,6 @@
-# RelayAI — Complete Product, UI/UX & Engineering Bible
+# Tazko — Complete Product, UI/UX & Engineering Bible
 
-> **Purpose of this Document:** This is the single source of truth ("Bible") for **RelayAI** — an AI-native Unified Communication Chief of Staff & Smart Commerce OS. It captures our full market research, product differentiation, adaptive UI philosophy, clickable prototype inventory, technical architecture, database blueprint, monetization strategy, and phased V1/V2 build roadmap so development can resume seamlessly on any machine with zero lost context.
+> **Purpose of this Document:** This is the single source of truth ("Bible") for **Tazko** — an AI-native Unified Communication Chief of Staff & Smart Commerce OS. It captures our full market research, product differentiation, adaptive UI philosophy, clickable prototype inventory, technical architecture, database blueprint, monetization strategy, and phased V1/V2 build roadmap so development can resume seamlessly on any machine with zero lost context.
 
 ---
 
@@ -19,14 +19,14 @@ Simply building a *"Unified Inbox + AI Summary"* is **no longer a differentiator
 5. **No Built-In Local Commerce Loop:** None of the omnichannel inboxes integrate **Shop Rate List → Auto-Bill Calculator → Rider Delivery + Payment/Photo Proof → Auto-Saved Customer Profile & Udhaar Khata (Credit Ledger)**.
 
 ### Our Positioning
-**RelayAI is NOT just a chat inbox — it is an AI Communication Chief of Staff & Adaptive Business OS** that shapes itself to the user's business type:
+**Tazko is NOT just a chat inbox — it is an AI Communication Chief of Staff & Adaptive Business OS** that shapes itself to the user's business type:
 - **Track Chosen:** **Track B (Business, Shops, Wholesalers, Online Brands & Agencies)** — highest growth, clear revenue ROI, and official account-safe APIs (zero ban risk from fragile unofficial personal-account scrapers).
 
 ---
 
 ## 2. Adaptive Workspace Architecture (1 Platform, 2 Tailored Modes)
 
-At onboarding (60-Second Setup Wizard), the user picks their work via **4 Picture-Based Cards** — and RelayAI adapts its entire UI automatically so users **never see buttons they don't need**:
+At onboarding (60-Second Setup Wizard), the user picks their work via **4 Picture-Based Cards** — and Tazko adapts its entire UI automatically so users **never see buttons they don't need**:
 
 | Business Type Card | Auto-Activated Mode | Core Focus |
 | :--- | :--- | :--- |
@@ -39,7 +39,7 @@ Users can also switch live anytime via the **1-Click `🏢 Pro` ↔ `🏪 Dukan`
 
 ---
 
-## 3. Complete Feature Blueprint (What Makes RelayAI Stand Out)
+## 3. Complete Feature Blueprint (What Makes Tazko Stand Out)
 
 ### A. Unified Omnichannel Communication
 - **All 8 Messaging Integrations** (with 1-Click OAuth / Meta Embedded Signup — zero API keys or webhook setup exposed to users):
@@ -89,7 +89,7 @@ Users can also switch live anytime via the **1-Click `🏢 Pro` ↔ `🏪 Dukan`
   - **🎙️ Voice-to-Khata (`Bol Kar Likhein`):** Speak *"Tariq sahab ne 2,000 cash de diya"* → deducts balance + sends WhatsApp receipt.
   - **📸 Paper Register Scanner:** Snap photo of handwritten paper khata register → imports old balances automatically.
   - **🙏 Polite AI Wasooli:** Respectful Roman Urdu & Urdu script payment reminders with Easypaisa/JazzCash details (removes awkwardness of asking regulars for money).
-  - **🧾 1-Tap Visual WhatsApp Bill / Rider Parchi:** Clean branded digital receipt card (no printer needed) with subtle viral *"Powered by RelayAI"* footer on free shop tier.
+  - **🧾 1-Tap Visual WhatsApp Bill / Rider Parchi:** Clean branded digital receipt card (no printer needed) with subtle viral *"Powered by Tazko"* footer on free shop tier.
 
 ### D. Team Collaboration (Pro Mode)
 - **Agent Assignment** per chat (`Unassigned / Ahmed / Sara / Rawish`).
@@ -127,7 +127,7 @@ This repository currently contains the complete, zero-dependency, interactive we
 
 ### Running the Prototype Locally
 ```bash
-# Inside the RelayAI folder:
+# Inside the Tazko folder:
 python -m http.server 4173
 # Open http://localhost:4173 in your browser
 ```
@@ -171,10 +171,21 @@ When transitioning from this clickable prototype to the **real production SaaS**
 
 ---
 
-## 7. Monetization & Go-To-Market Strategy (Freemium Viral Flywheel)
+## 7. Brand Identity, Dual-Funnel GTM & Monetization Strategy
 
+### Official Brand Name: **Tazko**
+- **Why Tazko:** 5 letters, globally crisp (*Task + Go*), effortless to pronounce in English, Urdu, Hindi, and Arabic, and verified free of competing unified inbox / CRM / khata apps.
+
+### Critical GTM Rule: One Engine, Separate Landing Pages (Avoid Marketing Confusion!)
+- **Product:** One single adaptive platform (**Tazko**) where onboarding shapes the UI (`Dukan Mode` vs `Pro Mode`).
+- **Marketing & Landing Pages (Never mix both personas on one homepage!):**
+  - **`tazko.ai`** → Global Agencies, Online Brands & Teams (*"AI Unified Inbox & Chief of Staff — All 8 Channels, 25 Languages, Zero Missed Deals"*)
+  - **`tazko.ai/shops`** → Local Stores, Pharmacies, Marts & Wholesalers (*"WhatsApp Voice Orders, Auto-Bill from Rate List, Rider Proof & Udhaar Khata"*)
+- **Validation Launch Rule:** Demo to 10 local shops/wholesalers + 5 online brands/agencies in Week 1 — double down 80% of marketing on whichever segment pulls the product fastest and pays first, while keeping both modes alive on the shared core engine.
+
+### Pricing Tiers (Freemium Viral Flywheel)
 1. **Free / Starter Dukan Tier (Rs. 0 – Rs. 499/mo):**
-   - WhatsApp orders, basic Udhaar Khata, Visual Bill Parchi (with *"Powered by RelayAI"* subtle viral footer).
+   - WhatsApp orders, basic Udhaar Khata, Visual Bill Parchi (with *"Powered by Tazko"* subtle viral footer).
    - **Goal:** Massive word-of-mouth adoption across Pakistan, India, and MENA local stores.
 2. **Dukan Plus / Wholesale Tier (Rs. 1,500 – Rs. 4,999/mo or \$15–\$29/mo):**
    - Unlimited Voice-to-Bill & Voice-to-Khata, Rider Delivery Proof links, Paper Register Scanner, Polite AI Wasooli automation, Custom Branded Bill Parchi (no watermark).
@@ -206,7 +217,7 @@ When transitioning from this clickable prototype to the **real production SaaS**
 ## 9. Handover Instructions for Next PC / New Agent Session
 
 When resuming on another PC:
-1. Clone/pull this repository: `git clone <YOUR_REPO_URL> RelayAI`
-2. Open `RELAYAI_BIBLE.md` first so the AI assistant has 100% product & architectural context.
+1. Clone/pull this repository: `git clone <YOUR_REPO_URL> Tazko`
+2. Open `TAZKO_BIBLE.md` first so the AI assistant has 100% product & architectural context.
 3. Preview the existing clickable prototype anytime via `python -m http.server 4173` inside the repo root.
 4. Keep the prototype in `/prototype` (or current root) while initializing the Next.js + PostgreSQL production MVP in `/app` or a new branch (`feat/mvp-backend`).

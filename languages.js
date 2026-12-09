@@ -1,5 +1,5 @@
 // ============================================================================
-// RelayAI — 25-Language Multilingual AI Pack (Briefing + Drafts + Auto-Translate)
+// Tazko — 25-Language Multilingual AI Pack (Briefing + Drafts + Auto-Translate)
 // ============================================================================
 
 const LANGUAGES = [
