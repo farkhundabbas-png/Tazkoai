@@ -32,9 +32,9 @@ services:
       timeout: 3s
       retries: 10
 
-  minio:
-    image: minio/minio:latest
-    container_name: tazko-minio
+  s3:
+    image: pgsty/minio:latest
+    container_name: tazko-s3
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -44,9 +44,9 @@ services:
       - "${MINIO_API_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
-      - tazko_minio:/data
+      - tazko_s3:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -54,4 +54,4 @@ services:
 volumes:
   tazko_pgdata:
   tazko_redis:
-  tazko_minio:
+  tazko_s3:
