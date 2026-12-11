@@ -2,6 +2,7 @@
 
 - **Remote Repository:** https://github.com/farkhundabbas-png/Tazkoai
 - **Active Branch:** `develop/tazko-production`
+- **Verified Green CI Run:** https://github.com/farkhundabbas-png/Tazkoai/actions/runs/48747185314 (`completed` / **`success`** on code commit `500bb0e0482b31188e2dfaf5bf23592b4060d45f`)
 - **Protected Baseline (`main`):** Untouched at `c852c4ffd34f56bcb5ba386e21618a66a27336e0`
 - **Preserved Prototype:** `prototype/`
 - **Release Stage:** **Live Gemini AI Verified (6/6 Capabilities) & Pilot Release Candidate** (`OWNER ACCEPTANCE PENDING`; external WhatsApp/Telegram/P1 messaging channels remain credential-blocked)
@@ -25,9 +26,9 @@
 | **Dynamic Model Discovery & Routing** | **LIVE VERIFIED** | Discovered 70 live Gemini models via official paginated `v1beta/models` API (`x-goog-api-key` header) including 3 embedding models (`gemini-embedding-001`, `gemini-embedding-2`, `gemini-embedding-2-preview`); independent 7-role capability routing + model retirement classifier & recommendations |
 | **Live Semantic RAG & Knowledge Base** | **LIVE VERIFIED** | Indexed policy doc with live `gemini-embedding-001` (768d), retrieved top result on paraphrased query (`score 0.6001`), zero cross-tenant leakage, controlled `reindex-all` dry-run & execution, Ask TAZKO cited exact policy rules |
 | **Global AI Health Header & Persistence** | **LIVE VERIFIED** | Persistent `AiCapabilityHealth` DB table, `GET .../ai/health` (zero external calls on navigation), header badge (`AI Active (6/6)`) + popover persisted across reloads, workspace isolation & AI Firewall (`AI_DISABLED` -> HTTP 403) |
-| **Full Monorepo Build (TS strict + Next.js 15)** | **LOCALLY VERIFIED** / **CI PENDING** | Clean build across all 9 packages, 0 errors |
-| **Unit, PostgreSQL Integration & Security Tests** | **LOCALLY VERIFIED** / **CI PENDING** | `5/5` files, `29/29` tests passed (`5.60s`), including model routing, retirement classifier, secret redaction, SSRF endpoint guard, persistent AI health isolation, embedding migration & AI Firewall |
-| **Automated Playwright E2E (Desktop + 390×844 Mobile)** | **LOCALLY VERIFIED** / **CI PENDING** | `4/4` scenarios passed (`14.7s`), zero console errors, zero mobile horizontal overflow |
+| **Full Monorepo Build (TS strict + Next.js 15)** | **CI VERIFIED** | Clean build across all 9 packages locally & in CI run `48747185314`, 0 errors |
+| **Unit, PostgreSQL Integration & Security Tests** | **CI VERIFIED** | `5/5` files, `29/29` tests passed locally (`5.60s`) & in CI run `48747185314` (model routing, retirement classifier, secret redaction, SSRF endpoint guard, persistent AI health isolation, embedding migration & AI Firewall) |
+| **Automated Playwright E2E (Desktop + 390×844 Mobile)** | **CI VERIFIED** | `4/4` scenarios passed locally (`14.7s`) & in CI run `48747185314`, zero console errors, zero mobile horizontal overflow |
 | **Docker Compose + Native `pgvector` + Backup/Restore** | **CI VERIFIED** | Verified on `ubuntu-latest` (`pgvector/pgvector:pg16`, `redis:7-alpine`, `pgsty/minio:latest`, `migrate-pgvector.sql` HNSW indexes) |
 | **Website Live Chat Widget (`/widget/[workspaceId]`)** | **LIVE VERIFIED** | End-to-end messaging, per-visitor rate limit (20/min), zero internal `/note` leakage |
 | **WhatsApp Business Cloud API & Telegram Bot API** | **SANDBOX VERIFIED** / **EXTERNAL DEPENDENCY BLOCKED** | HMAC/secret verification, status callbacks, 24h window guard, diagnostics probe implemented; live messaging requires Meta Business & BotFather credentials |
