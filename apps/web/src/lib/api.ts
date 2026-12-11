@@ -20,6 +20,7 @@ export async function apiFetch<T>(
     body?: unknown;
     workspaceId?: string;
     token?: string | null;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -39,6 +40,7 @@ export async function apiFetch<T>(
     method: options.method ?? 'GET',
     headers,
     credentials: 'include',
+    signal: options.signal,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 

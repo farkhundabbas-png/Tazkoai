@@ -314,40 +314,35 @@ export function deterministicTransliterateToRomanUrdu(input: string): string {
 }
 
 /**
- * Assesses whether a transcript is empty, low-confidence, or a garbled ASR noise fragment
- * (such as the owner-reported "The heat" artifact) so it NEVER silently runs a business summary or mutating action!
+ * Assesses whether a transcript is truly empty, extremely low-confidence, or a known ASR hallucination
+ * (such as "The heat" or "Thank you for watching").
+ * CRITICAL: NEVER rejects valid short conversational words like "Hello", "Okay", "Haan", "Yes",
+ * "Achha", "Thank you", "Theek hai", "Hi", "No"!
  */
 export function assessTranscriptQuality(
   transcript: string,
   confidence?: number | null,
 ): { ok: boolean; lowConfidence: boolean; reason?: string } {
   const clean = transcript.trim();
-  if (clean.length < 2 || /^[\s.,!?;:\-…]+$/.test(clean)) {
+  if (clean.length === 0 || /^[\s.,!?;:\-…]+$/.test(clean)) {
     return { ok: false, lowConfidence: true, reason: 'Empty or silence-only transcript' };
   }
-  if (typeof confidence === 'number' && Number.isFinite(confidence) && confidence < 0.45) {
-    return { ok: false, lowConfidence: true, reason: `Low speech recognition confidence (${Math.round(confidence * 100)}%)` };
+  if (typeof confidence === 'number' && Number.isFinite(confidence) && confidence < 0.3) {
+    return { ok: false, lowConfidence: true, reason: `Very low speech recognition confidence (${Math.round(confidence * 100)}%)` };
   }
 
-  // Known short ASR hallucination / background noise artifacts that have zero meaningful intent
+  // Known Whisper/Realtime silence-hallucination artifacts ONLY (never valid short conversational words!)
   const lower = clean.toLowerCase().replace(/[.,!?]+$/g, '').trim();
   const noiseArtifacts = new Set([
     'the heat',
     'thank you for watching',
     'thanks for watching',
     'subtitles by',
-    'subscribe',
-    'uh',
-    'um',
-    'hmm',
-    'hm',
-    'you',
-    'the',
-    'a',
-    'it',
+    'amara.org',
+    'mbc 뉴스',
   ]);
   if (noiseArtifacts.has(lower)) {
-    return { ok: false, lowConfidence: true, reason: `Possible speech recognition noise artifact ("${clean}")` };
+    return { ok: false, lowConfidence: true, reason: `Known speech recognition silence artifact ("${clean}")` };
   }
 
   return { ok: true, lowConfidence: false };

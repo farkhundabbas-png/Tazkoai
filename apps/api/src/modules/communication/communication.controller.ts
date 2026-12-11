@@ -600,6 +600,7 @@ export class CommunicationController {
         ...(typeof body.bodyPlain === 'string' ? { bodyPlain: body.bodyPlain } : {}),
         ...(typeof body.recipientAddress === 'string' ? { recipientAddress: body.recipientAddress } : {}),
         ...(typeof body.accountId === 'string' ? { accountId: body.accountId } : {}),
+        ...(materialChange ? { version: { increment: 1 } } : {}),
         ...(materialChange && existing.status === 'APPROVED'
           ? { status: 'PENDING_REVIEW', approvedAt: null, approvalInvalidatedAt: new Date() }
           : {}),
@@ -613,6 +614,7 @@ export class CommunicationController {
     @Req() req: AuthenticatedRequest,
     @Param('workspaceId') workspaceId: string,
     @Param('actionId') actionId: string,
+    @Body() body?: { expectedVersion?: number },
   ) {
     const authReq = req;
     await this.assertMember(authReq, workspaceId);
@@ -620,7 +622,18 @@ export class CommunicationController {
       where: { id: actionId, workspaceId, userId: authReq.auth!.userId },
     });
     if (!existing) throw new NotFoundException('Action item not found');
-    if (existing.status === 'SENT') return { action: existing };
+    if (existing.status === 'SENT' || existing.status === 'SANDBOX_SIMULATED') return { action: existing };
+    if (existing.status === 'CANCELLED') {
+      throw new ForbiddenException('Cannot approve a cancelled draft');
+    }
+    if (existing.expiresAt && existing.expiresAt.getTime() < Date.now()) {
+      throw new ForbiddenException('Draft authorization expired — please recreate or refresh the draft');
+    }
+    if (typeof body?.expectedVersion === 'number' && existing.version !== body.expectedVersion) {
+      throw new ForbiddenException(
+        `Draft version mismatch (expected v${body.expectedVersion}, current v${existing.version}) — please review the updated draft first`,
+      );
+    }
     const updated = await this.prisma.communicationActionItem.update({
       where: { id: actionId },
       data: { status: 'APPROVED', approvedAt: new Date() },
@@ -633,10 +646,16 @@ export class CommunicationController {
     @Req() req: AuthenticatedRequest,
     @Param('workspaceId') workspaceId: string,
     @Param('actionId') actionId: string,
+    @Body() body?: { expectedVersion?: number },
   ) {
     const authReq = req;
     await this.assertMember(authReq, workspaceId);
-    return this.intel.executeActionItem({ workspaceId, userId: authReq.auth!.userId, actionId });
+    return this.intel.executeActionItem({
+      workspaceId,
+      userId: authReq.auth!.userId,
+      actionId,
+      expectedVersion: typeof body?.expectedVersion === 'number' ? body.expectedVersion : undefined,
+    });
   }
 
   @Post('actions/execute-batch')

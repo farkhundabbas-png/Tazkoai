@@ -230,7 +230,8 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Roman Urdu Voice Acceptance Su
     expect(newSessionRecover.json().actionItems.some((a: { id: string }) => a.id === zainabDraft.id)).toBe(true);
     expect(newSessionRecover.json().replyText).toContain('Zainab Ali');
 
-    // Scenario F — Confirmation ("Wohi message send karo") -> MUST NOT call get_pending_orders & MUST report WhatsApp disconnected honestly while preserving draft!
+    // Scenario F — Explicit Send Request ("Wohi message send karo") -> MUST NOT auto-send from voice,
+    // MUST NOT call get_pending_orders, MUST route to visual approval & honestly note WhatsApp disconnected while preserving draft!
     const tConfirm = await app.inject({
       method: 'POST',
       url: `/api/v1/workspaces/${wsId}/voice/turn`,
@@ -238,13 +239,15 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Roman Urdu Voice Acceptance Su
       payload: { sessionId: newSessionRecover.json().sessionId, utterance: 'Wohi message send karo' },
     });
     expect(tConfirm.statusCode).toBe(201);
-    expect(tConfirm.json().detectedIntent).toBe('ACTION_EXECUTION');
+    expect(tConfirm.json().detectedIntent).toBe('VISUAL_APPROVAL_REQUIRED');
     const confirmTools = (tConfirm.json().toolsExecuted as Array<{ toolName: string }>).map((t) => t.toolName);
     expect(confirmTools).not.toContain('get_pending_orders');
-    expect(confirmTools).toContain('execute_approved_action');
+    expect(confirmTools).not.toContain('execute_approved_action');
+    expect(confirmTools).toContain('request_visual_approval');
+    expect(tConfirm.json().replyText.toLowerCase()).toContain('approve & send');
     expect(tConfirm.json().replyText.toLowerCase()).toContain('connected nahi hai');
 
-    // Verify draft was PRESERVED in DB (not lost or falsely marked SENT)
+    // Verify draft was PRESERVED in DB (NEVER auto-sent from voice!)
     const preserved = await prisma.communicationActionItem.findUnique({ where: { id: zainabDraft.id } });
     expect(preserved?.status).toBe('PENDING_REVIEW');
 
@@ -291,7 +294,8 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Roman Urdu Voice Acceptance Su
     });
     expect(ambigConfirm.statusCode).toBe(201);
     expect(ambigConfirm.json().replyText).toContain('2 pending drafts');
-    expect(ambigConfirm.json().toolsExecuted).toHaveLength(0);
+    const ambigTools = (ambigConfirm.json().toolsExecuted as Array<{ toolName: string }>).map((t) => t.toolName);
+    expect(ambigTools).not.toContain('execute_approved_action');
 
     // Scenario K — Draft Editing invalidates prior approval & increments version!
     await prisma.communicationActionItem.update({

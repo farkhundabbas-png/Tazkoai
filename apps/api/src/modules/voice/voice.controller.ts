@@ -73,6 +73,7 @@ export class VoiceController {
     workspace: Awaited<ReturnType<typeof prisma.workspace.findUniqueOrThrow>>;
     budgetExceeded: boolean;
     configs: AiProviderConfig[];
+    voiceChatConfigs: AiProviderConfig[];
     realtimeConfigs: AiProviderConfig[];
     ttsConfigs: AiProviderConfig[];
   }> {
@@ -230,7 +231,19 @@ export class VoiceController {
       (c) => AI_PROVIDER_CAPABILITIES[c.provider]?.supportsTts && Boolean(c.ttsModel) && (c.provider !== 'azure_openai' || Boolean(c.baseUrl)),
     );
 
-    return { workspace: ws, budgetExceeded, configs, realtimeConfigs, ttsConfigs };
+    // Prefer Azure OpenAI deployment (e.g. gpt-5.6-luna / gpt-5.6-terra) as the conversational Voice brain
+    // when configured & enabled on this workspace, while preserving Gemini intact as primary workspace AI & fallback!
+    const azureVoiceCfg = allEnabledConfigs.find(
+      (c) => c.provider === 'azure_openai' && Boolean(c.baseUrl) && Boolean(c.apiKey || c.entraClientSecret),
+    );
+    const voiceChatConfigs: AiProviderConfig[] = azureVoiceCfg
+      ? [
+          { ...azureVoiceCfg, fallbackPolicy: 'CROSS_PROVIDER_EXPLICIT' },
+          ...configs.filter((c) => c.provider !== 'azure_openai'),
+        ]
+      : configs;
+
+    return { workspace: ws, budgetExceeded, configs, voiceChatConfigs, realtimeConfigs, ttsConfigs };
   }
 
   @RequirePermission('ai:use')
@@ -295,7 +308,7 @@ export class VoiceController {
       }),
       this.orchestrator.getUserPreferences(req.auth!.userId),
     ]);
-    const primary = ctx.configs[0] ?? null;
+    const primary = ctx.voiceChatConfigs[0] ?? ctx.configs[0] ?? null;
     const rt = ctx.realtimeConfigs[0] ?? null;
     const tts = ctx.ttsConfigs[0] ?? null;
     const stt = ctx.configs.find((c) => AI_PROVIDER_CAPABILITIES[c.provider]?.supportsAudio) ?? null;
@@ -555,7 +568,7 @@ export class VoiceController {
       turnId: data.turnId,
       transcriptConfidence: data.transcriptConfidence,
       assistantMode: data.assistantMode,
-      providerConfigs: ctx.configs,
+      providerConfigs: ctx.voiceChatConfigs,
     });
   }
 

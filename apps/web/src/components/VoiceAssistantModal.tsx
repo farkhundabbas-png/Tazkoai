@@ -2,6 +2,13 @@
 
 import { API_URL, apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
+import {
+  VoiceTurnTracker,
+  buildCleanSessionUpdate,
+  buildVerbatimSpeakCommand,
+  isLikelySpeakerEcho,
+  readResponseTurnId,
+} from '@/lib/voice-turn-tracker';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode } from '@tazko/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -49,6 +56,8 @@ interface CommDraftActionItem {
   subject?: string | null;
   bodyPlain: string;
   status: string;
+  version?: number;
+  expiresAt?: string | null;
   deliveryStatus?: string | null;
   errorMessage?: string | null;
   missingInfoWarningsJson?: string[];
@@ -162,7 +171,11 @@ export function VoiceAssistantModal({
     codeSwitchingEnabled: true,
     preferredVoice: 'alloy',
   });
-  const handledItemIdsRef = useRef<Set<string>>(new Set());
+  const turnTrackerRef = useRef<VoiceTurnTracker>(new VoiceTurnTracker());
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const assistantSpeakingRef = useRef<boolean>(false);
+  const lastAssistantSpokenTextRef = useRef<string>('');
+  const lastAssistantStoppedAtRef = useRef<number>(0);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
@@ -225,6 +238,8 @@ export function VoiceAssistantModal({
   }, [transcript, proposedActions]);
 
   const stopSpeaking = useCallback((markInterrupted = true) => {
+    assistantSpeakingRef.current = false;
+    lastAssistantStoppedAtRef.current = Date.now();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -242,6 +257,11 @@ export function VoiceAssistantModal({
 
   const cleanupMedia = useCallback(() => {
     stopSpeaking(false);
+    if (activeFetchAbortRef.current) {
+      activeFetchAbortRef.current.abort();
+      activeFetchAbortRef.current = null;
+    }
+    turnTrackerRef.current.reset();
     if (speechRecRef.current) {
       try {
         speechRecRef.current.stop();
@@ -304,18 +324,34 @@ export function VoiceAssistantModal({
     }
   }
 
-  async function speakReply(text: string) {
+  async function speakReply(text: string, turnId?: string) {
+    lastAssistantSpokenTextRef.current = text;
+    assistantSpeakingRef.current = true;
     setVoiceState('Speaking');
     try {
       const tts = await apiFetch<{ mode: string; mimeType?: string; audioBase64?: string }>(
         `/api/v1/workspaces/${workspace.id}/voice/tts`,
         { method: 'POST', workspaceId: workspace.id, body: { text, voice: selectedVoice } },
       );
+      if (turnId && !turnTrackerRef.current.isCurrentTurn(turnId)) {
+        assistantSpeakingRef.current = false;
+        return;
+      }
       if (tts.mode === 'live' && tts.audioBase64) {
         const audio = new Audio(`data:${tts.mimeType ?? 'audio/mpeg'};base64,${tts.audioBase64}`);
         ttsAudioRef.current = audio;
-        audio.onended = () => setVoiceState(engineMode !== 'IDLE' ? 'Ready' : 'Ready');
-        audio.onerror = () => setVoiceState('Ready');
+        audio.onended = () => {
+          assistantSpeakingRef.current = false;
+          lastAssistantStoppedAtRef.current = Date.now();
+          turnTrackerRef.current.markComplete(turnId);
+          setVoiceState('Ready');
+        };
+        audio.onerror = () => {
+          assistantSpeakingRef.current = false;
+          lastAssistantStoppedAtRef.current = Date.now();
+          turnTrackerRef.current.markFailed(turnId);
+          setVoiceState('Ready');
+        };
         await audio.play();
         return;
       }
@@ -328,10 +364,22 @@ export function VoiceAssistantModal({
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = language === 'urdu_script' || language === 'ur' ? 'ur-PK' : language === 'ar' ? 'ar-SA' : 'en-US';
       utter.rate = 1.0;
-      utter.onend = () => setVoiceState('Ready');
-      utter.onerror = () => setVoiceState('Ready');
+      utter.onend = () => {
+        assistantSpeakingRef.current = false;
+        lastAssistantStoppedAtRef.current = Date.now();
+        turnTrackerRef.current.markComplete(turnId);
+        setVoiceState('Ready');
+      };
+      utter.onerror = () => {
+        assistantSpeakingRef.current = false;
+        lastAssistantStoppedAtRef.current = Date.now();
+        turnTrackerRef.current.markFailed(turnId);
+        setVoiceState('Ready');
+      };
       window.speechSynthesis.speak(utter);
     } else {
+      assistantSpeakingRef.current = false;
+      turnTrackerRef.current.markComplete(turnId);
       setVoiceState('Ready');
     }
   }
@@ -380,16 +428,31 @@ export function VoiceAssistantModal({
   ) {
     const clean = rawText.trim();
     if (!clean) return;
+
+    // Cancel any superseded in-flight turn or stale playback before starting this turn
     stopSpeaking(false);
+    if (activeFetchAbortRef.current) {
+      activeFetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeFetchAbortRef.current = controller;
+
+    const generatedTurnId = explicitTurnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const turnId = explicitTurnId
+      ? (turnTrackerRef.current.isCurrentTurn(explicitTurnId) ? explicitTurnId : turnTrackerRef.current.beginTurn(explicitTurnId).id)
+      : turnTrackerRef.current.acceptTranscript(null, generatedTurnId) ?? turnTrackerRef.current.beginTurn(generatedTurnId).id;
+    if (turnTrackerRef.current.current && turnTrackerRef.current.current.id === turnId) {
+      turnTrackerRef.current.current.phase = 'THINKING';
+    }
+
     setErrorBanner(null);
     setVoiceState('Thinking');
 
-    const userMsgId = `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const turnId = explicitTurnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const userMsgId = `u_${turnId}`;
     const hasIndicOrUrdu = /[\u0900-\u097F\u0600-\u06FF]/.test(clean);
     const provisionalText =
       voicePrefs.transcriptScript === 'ROMAN_URDU' && hasIndicOrUrdu
-        ? 'Transcribing to Roman Urdu…'
+        ? 'Normalizing transcript to Roman Urdu…'
         : clean;
 
     setTranscript((prev) => [
@@ -418,6 +481,7 @@ export function VoiceAssistantModal({
       }>(`/api/v1/workspaces/${workspace.id}/voice/turn`, {
         method: 'POST',
         workspaceId: workspace.id,
+        signal: controller.signal,
         body: {
           utterance: clean,
           sessionId: activeSessionId ?? sessionId ?? undefined,
@@ -428,9 +492,15 @@ export function VoiceAssistantModal({
         },
       });
 
+      // STALE RESPONSE GUARD: If the user interrupted or began a newer turn while this request was in flight,
+      // discard the stale assistant response completely so responses NEVER display or play out of order!
+      if (!turnTrackerRef.current.isCurrentTurn(turnId)) {
+        return;
+      }
+
       if (res.duplicateIgnored) {
         setTranscript((prev) => prev.filter((m) => m.id !== userMsgId));
-        setVoiceState('Listening');
+        setVoiceState(engineMode === 'REALTIME_WEBRTC' ? 'Listening' : 'Ready');
         return;
       }
 
@@ -447,7 +517,7 @@ export function VoiceAssistantModal({
       setTranscript((prev) => [
         ...prev,
         {
-          id: `a_${Date.now()}`,
+          id: `a_${turnId}`,
           role: 'assistant',
           text: res.replyText,
           provider: res.provider,
@@ -471,24 +541,31 @@ export function VoiceAssistantModal({
       void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
       void qc.invalidateQueries({ queryKey: ['comm-actions', workspace.id] });
       if (diagOpen) void loadDiagnostics();
+
+      if (!turnTrackerRef.current.canSpeak(turnId)) {
+        return;
+      }
       if (dcRef.current && dcRef.current.readyState === 'open' && res.replyText.trim()) {
-        dcRef.current.send(
-          JSON.stringify({
-            type: 'response.create',
-            response: {
-              conversation: 'none',
-              metadata: { turn_id: turnId },
-              output_modalities: ['audio'],
-              input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: res.replyText.trim() }] }],
-              instructions: 'Read the supplied message aloud exactly as written without adding or translating.',
-            },
-          }),
-        );
+        lastAssistantSpokenTextRef.current = res.replyText.trim();
+        assistantSpeakingRef.current = true;
+        turnTrackerRef.current.markSpeechRequested(turnId);
+        dcRef.current.send(JSON.stringify(buildVerbatimSpeakCommand(res.replyText.trim(), turnId)));
         setVoiceState('Speaking');
+      } else if (res.replyText.trim()) {
+        turnTrackerRef.current.markSpeechRequested(turnId);
+        await speakReply(res.replyText, turnId);
       } else {
-        await speakReply(res.replyText);
+        turnTrackerRef.current.markComplete(turnId);
+        setVoiceState(engineMode === 'REALTIME_WEBRTC' ? 'Listening' : 'Ready');
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (!turnTrackerRef.current.isCurrentTurn(turnId)) {
+        return;
+      }
+      turnTrackerRef.current.markFailed(turnId);
       const msg = err instanceof Error ? err.message : 'Voice turn failed';
       setErrorBanner(msg);
       setVoiceState(msg.toLowerCase().includes('budget') ? 'Budget exceeded' : msg.toLowerCase().includes('firewall') ? 'AI disabled' : 'Connection failed');
@@ -513,7 +590,15 @@ export function VoiceAssistantModal({
       // Browser NEVER receives an ephemeral secret — posts SDP offer and receives SDP answer!
       if (caps?.realtimeAvailable) {
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
+            video: false,
+          });
           localStreamRef.current = stream;
           startAudioLevelMeter(stream);
 
@@ -559,40 +644,22 @@ export function VoiceAssistantModal({
           setSessionId(negotiated.sessionId);
           setActiveProviderLabel(`${negotiated.provider} / ${negotiated.model}`);
 
-          // Reused AI-VOICE `realtime-commands.ts`: configure live session over DataChannel WITHOUT `model`
-          // so `create_response: false` + `gpt-live-transcribe` enforce the "One Brain" grounded architecture!
+          // Clean AI-VOICE `buildCleanSessionUpdate`: NO `model`, NO biasing `transcription.prompt`,
+          // NO forced single-language lock — preserves verbatim Urdu + English speech recognition!
           dc.onopen = () => {
             dc.send(
-              JSON.stringify({
-                type: 'session.update',
-                session: {
-                  type: 'realtime',
-                  audio: {
-                    input: {
-                      transcription: {
-                        model: negotiated.transcriptionModel || 'gpt-live-transcribe',
-                        language: voicePrefs.spokenLanguage === 'en' ? 'en' : 'ur',
-                        prompt:
-                          voicePrefs.transcriptScript === 'ROMAN_URDU'
-                            ? 'Pakistani Urdu and English code-switching. Prefer Roman Urdu Latin script; preserve WhatsApp, Gmail, Outlook, Telegram, names like Zainab Ali, and numbers.'
-                            : undefined,
-                      },
-                      turn_detection: {
-                        type: 'server_vad',
-                        create_response: false,
-                        interrupt_response: false,
-                      },
-                    },
-                    output: { voice: negotiated.voice },
-                  },
-                },
-              }),
+              JSON.stringify(
+                buildCleanSessionUpdate({
+                  transcriptionModel: negotiated.transcriptionModel || 'gpt-live-transcribe',
+                  voice: negotiated.voice,
+                }),
+              ),
             );
           };
 
           dc.onmessage = async (event) => {
             try {
-              const msg = JSON.parse(String(event.data)) as {
+              const msg = JSON.parse(String(event.data)) as Record<string, unknown> & {
                 type?: string;
                 item_id?: string;
                 transcript?: string;
@@ -600,22 +667,53 @@ export function VoiceAssistantModal({
                 logprobs?: Array<{ logprob?: number }>;
               };
               if (msg.type === 'input_audio_buffer.speech_started') {
+                const newTurnId = `rt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                turnTrackerRef.current.beginTurn(newTurnId);
+                if (activeFetchAbortRef.current) {
+                  activeFetchAbortRef.current.abort();
+                  activeFetchAbortRef.current = null;
+                }
+                if (assistantSpeakingRef.current && dcRef.current?.readyState === 'open') {
+                  dcRef.current.send(JSON.stringify({ type: 'response.cancel' }));
+                  assistantSpeakingRef.current = false;
+                  lastAssistantStoppedAtRef.current = Date.now();
+                }
                 setVoiceState('Listening');
               } else if (msg.type === 'output_audio_buffer.started' || msg.type === 'response.audio.delta') {
+                const respTurnId = readResponseTurnId(msg);
+                if (respTurnId && !turnTrackerRef.current.isCurrentTurn(respTurnId)) {
+                  return;
+                }
+                assistantSpeakingRef.current = true;
+                turnTrackerRef.current.markSpeaking(respTurnId);
                 setVoiceState('Speaking');
               } else if (msg.type === 'output_audio_buffer.stopped' || msg.type === 'response.done') {
+                const respTurnId = readResponseTurnId(msg);
+                if (respTurnId && !turnTrackerRef.current.isCurrentTurn(respTurnId)) {
+                  return;
+                }
+                assistantSpeakingRef.current = false;
+                lastAssistantStoppedAtRef.current = Date.now();
+                turnTrackerRef.current.markComplete(respTurnId);
                 setVoiceState('Listening');
               } else if (msg.type === 'conversation.item.input_audio_transcription.completed' && msg.transcript?.trim()) {
+                const rawSpoken = msg.transcript.trim();
+                const recentlySpoke =
+                  assistantSpeakingRef.current || Date.now() - lastAssistantStoppedAtRef.current < 650;
+                if (isLikelySpeakerEcho(rawSpoken, lastAssistantSpokenTextRef.current, recentlySpoke)) {
+                  return;
+                }
+
                 const itemKey = msg.item_id || `rt_${Date.now()}`;
-                if (handledItemIdsRef.current.has(itemKey)) return;
-                handledItemIdsRef.current.add(itemKey);
+                const acceptedTurnId = turnTrackerRef.current.acceptTranscript(itemKey, itemKey);
+                if (!acceptedTurnId) return;
 
                 let conf: number | null = typeof msg.confidence === 'number' ? msg.confidence : null;
                 if (conf === null && Array.isArray(msg.logprobs) && msg.logprobs.length > 0) {
                   const vals = msg.logprobs.map((l) => l.logprob).filter((v): v is number => typeof v === 'number');
                   if (vals.length > 0) conf = Math.min(1, Math.max(0, Math.exp(vals.reduce((a, b) => a + b, 0) / vals.length)));
                 }
-                void submitUtterance(msg.transcript.trim(), negotiated.sessionId, itemKey, conf);
+                void submitUtterance(rawSpoken, negotiated.sessionId, acceptedTurnId, conf);
               }
             } catch {
               // ignore non-JSON events
@@ -743,7 +841,10 @@ export function VoiceAssistantModal({
 
     // MediaRecorder -> Server-side Gemini/Azure Whisper STT
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        video: false,
+      });
       localStreamRef.current = stream;
       startAudioLevelMeter(stream);
       audioChunksRef.current = [];
@@ -1340,34 +1441,65 @@ export function VoiceAssistantModal({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="font-extrabold">
                   ✉️ [{act.channel}] To: {act.recipientName} ({act.recipientAddress})
+                  <span className="ml-1.5 text-[10px] font-mono opacity-75">v{act.version ?? 1} · #{act.id.slice(-6)}</span>
                 </div>
-                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-white border">
-                  {act.status}
+                <span
+                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                    act.status === 'SENT'
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                      : act.status === 'SANDBOX_SIMULATED'
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : 'bg-white'
+                  }`}
+                >
+                  {act.status === 'SANDBOX_SIMULATED' ? 'SANDBOX SIMULATED (Not Externally Sent)' : act.status}
                 </span>
               </div>
               {act.subject && <div className="font-bold text-indigo-800 dark:text-indigo-200">Subject: {act.subject}</div>}
               <pre className="whitespace-pre-wrap font-sans p-2 rounded-lg bg-white/80 dark:bg-black/20 text-[11px] leading-relaxed">
                 {act.bodyPlain}
               </pre>
-              {act.status !== 'SENT' && act.status !== 'CANCELLED' && (
+              {act.errorMessage && (
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                  ⚠️ {act.errorMessage}
+                </div>
+              )}
+              {act.status !== 'SENT' && act.status !== 'SANDBOX_SIMULATED' && act.status !== 'CANCELLED' && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <button
                     type="button"
+                    data-testid={`approve-send-action-${act.id}`}
                     onClick={async () => {
-                      await apiFetch(`/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/approve`, {
-                        method: 'POST',
-                        workspaceId: workspace.id,
-                      });
-                      const exec = await apiFetch<{ ok: boolean; action: CommDraftActionItem }>(
-                        `/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/execute`,
-                        { method: 'POST', workspaceId: workspace.id },
-                      );
-                      setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? exec.action : x)));
-                      showToast(exec.ok ? 'Sent cleanly via provider!' : exec.action.errorMessage ?? 'Channel not connected — draft preserved.');
+                      try {
+                        await apiFetch(`/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/approve`, {
+                          method: 'POST',
+                          workspaceId: workspace.id,
+                          body: { expectedVersion: act.version ?? 1 },
+                        });
+                        const exec = await apiFetch<{
+                          ok: boolean;
+                          deliveryMode?: 'LIVE' | 'SANDBOX_SIMULATED' | 'UNCONFIGURED';
+                          action: CommDraftActionItem;
+                        }>(`/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/execute`, {
+                          method: 'POST',
+                          workspaceId: workspace.id,
+                          body: { expectedVersion: act.version ?? 1 },
+                        });
+                        setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? exec.action : x)));
+                        showToast(
+                          exec.deliveryMode === 'SANDBOX_SIMULATED'
+                            ? 'Simulated in SANDBOX_MODE only — live channel not connected, NO external message sent.'
+                            : exec.ok
+                              ? 'Sent cleanly via connected provider!'
+                              : exec.action.errorMessage ?? 'Channel not connected — draft preserved safely.',
+                        );
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Approval/execution blocked');
+                      }
                     }}
                     className="px-3 py-1.5 rounded-xl font-bold bg-emerald-600 text-white hover:bg-emerald-700"
                   >
-                    ✓ Approve &amp; Send
+                    ✓ Approve &amp; Send (v{act.version ?? 1})
                   </button>
                   <button
                     type="button"

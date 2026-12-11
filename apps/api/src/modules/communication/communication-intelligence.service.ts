@@ -1102,23 +1102,39 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
   }
 
   /**
-   * Idempotent Execution of an APPROVED CommunicationActionItem.
-   * NEVER sends twice if status === 'SENT'. NEVER executes unless explicitly APPROVED!
+   * Idempotent, Strictly Scoped Execution of an Explicitly APPROVED CommunicationActionItem.
+   * - NEVER sends twice if already SENT or SANDBOX_SIMULATED.
+   * - NEVER executes unless explicitly APPROVED, non-expired, owned by the exact user & workspace,
+   *   and matching expectedVersion (when supplied) so edited drafts cannot execute under stale approval!
+   * - HONEST DELIVERY STATUS: Distinguishes LIVE provider delivery (`SENT`) from `SANDBOX_MODE`
+   *   simulation (`SANDBOX_SIMULATED`, externallyDelivered: false) and disconnected channels
+   *   (`PENDING_REVIEW` / `UNCONFIGURED`, draft preserved safely without inserting fake outbound messages!).
    */
   async executeActionItem(params: {
     workspaceId: string;
     userId: string;
     actionId: string;
+    expectedVersion?: number;
   }) {
     const item = await this.prisma.communicationActionItem.findFirst({
       where: { id: params.actionId, workspaceId: params.workspaceId, userId: params.userId },
     });
     if (!item) throw new NotFoundException('Action item not found');
-    if (item.status === 'SENT') {
-      return { ok: true, idempotentReplay: true, action: item };
+    if (item.status === 'SENT' || item.status === 'SANDBOX_SIMULATED') {
+      return {
+        ok: true,
+        idempotentReplay: true,
+        deliveryMode: item.status === 'SANDBOX_SIMULATED' ? ('SANDBOX_SIMULATED' as const) : ('LIVE' as const),
+        action: item,
+      };
     }
     if (item.status !== 'APPROVED') {
       throw new ForbiddenException(`Action must be APPROVED before sending (current status: ${item.status})`);
+    }
+    if (typeof params.expectedVersion === 'number' && item.version !== params.expectedVersion) {
+      throw new ForbiddenException(
+        `Draft changed since approval (expected v${params.expectedVersion}, current v${item.version}) — please review and approve the latest version.`,
+      );
     }
     if (item.expiresAt && item.expiresAt.getTime() < Date.now()) {
       await this.prisma.communicationActionItem.update({
@@ -1134,11 +1150,16 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         ? await this.prisma.communicationAccount.findFirst({ where: { id: item.accountId, workspaceId: params.workspaceId } })
         : null;
       if (!account) {
-        const failed = await this.prisma.communicationActionItem.update({
+        const preserved = await this.prisma.communicationActionItem.update({
           where: { id: item.id },
-          data: { status: 'FAILED', deliveryStatus: 'UNCONFIGURED', errorMessage: 'No sending email account linked' },
+          data: {
+            status: 'PENDING_REVIEW',
+            approvedAt: null,
+            deliveryStatus: 'UNCONFIGURED',
+            errorMessage: 'No connected sending email account linked — draft preserved in Action Queue.',
+          },
         });
-        return { ok: false, action: failed };
+        return { ok: false, deliveryMode: 'UNCONFIGURED' as const, action: preserved };
       }
       const creds: EmailProviderCredentials = account.encryptedCredentials
         ? (() => {
@@ -1161,17 +1182,64 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       const updated = await this.prisma.communicationActionItem.update({
         where: { id: item.id },
         data: {
-          status: sendRes.ok ? 'SENT' : 'FAILED',
+          status: sendRes.ok ? 'SENT' : 'PENDING_REVIEW',
+          approvedAt: sendRes.ok ? item.approvedAt : null,
           deliveryStatus: sendRes.deliveryStatus,
-          executedAt: new Date(),
+          executedAt: sendRes.ok ? new Date() : null,
           providerResultJson: sendRes as unknown as Prisma.InputJsonValue,
           errorMessage: sendRes.error ?? null,
         },
       });
-      return { ok: sendRes.ok, action: updated };
+      return {
+        ok: sendRes.ok,
+        deliveryMode: sendRes.ok ? ('LIVE' as const) : ('UNCONFIGURED' as const),
+        action: updated,
+      };
     }
 
-    // Chat channel execution (record outbound message in conversation if linked + honest delivery status)
+    // Chat channel execution: verify actual channel connection BEFORE writing any message!
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { workspaceId: params.workspaceId, provider: item.channel as never },
+    });
+
+    const isLiveConnected = conn?.status === 'CONNECTED';
+    const isSandboxOnly = conn?.status === 'SANDBOX_MODE';
+
+    if (!isLiveConnected && !isSandboxOnly) {
+      // Disconnected / Not configured: DO NOT record fake outbound message! Preserve draft safely.
+      const preserved = await this.prisma.communicationActionItem.update({
+        where: { id: item.id },
+        data: {
+          status: 'PENDING_REVIEW',
+          approvedAt: null,
+          deliveryStatus: 'UNCONFIGURED',
+          errorMessage: `${item.channel} connector is not connected — draft preserved in Action Queue. Connect ${item.channel} in Channels before sending.`,
+        },
+      });
+      return { ok: false, deliveryMode: 'UNCONFIGURED' as const, action: preserved };
+    }
+
+    if (isSandboxOnly) {
+      // HONEST SANDBOX SIMULATION: NEVER mark as externally SENT!
+      // Do NOT record a fake externally SENT outbound message; store clearly labeled SANDBOX_SIMULATED on the action item!
+      const simulated = await this.prisma.communicationActionItem.update({
+        where: { id: item.id },
+        data: {
+          status: 'SANDBOX_SIMULATED',
+          deliveryStatus: 'SANDBOX_SIMULATED',
+          executedAt: new Date(),
+          providerResultJson: {
+            sandbox: true,
+            externallyDelivered: false,
+            note: `${item.channel} is in SANDBOX_MODE — simulated locally only; NO external message was delivered.`,
+          } as Prisma.InputJsonValue,
+          errorMessage: null,
+        },
+      });
+      return { ok: true, deliveryMode: 'SANDBOX_SIMULATED' as const, action: simulated };
+    }
+
+    // LIVE CONNECTED channel execution
     if (item.sourceConversationId) {
       await this.prisma.message.create({
         data: {
@@ -1189,20 +1257,16 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         data: { lastMessageAt: new Date(), unreadCount: 0 },
       });
     }
-
-    const conn = await this.prisma.channelConnection.findFirst({
-      where: { workspaceId: params.workspaceId, provider: item.channel as never },
-    });
-    const isConnected = conn?.status === 'CONNECTED' || conn?.status === 'SANDBOX_MODE';
-    const updated = await this.prisma.communicationActionItem.update({
+    const sent = await this.prisma.communicationActionItem.update({
       where: { id: item.id },
       data: {
-        status: isConnected ? 'SENT' : 'FAILED',
-        deliveryStatus: isConnected ? 'SENT' : 'UNCONFIGURED',
+        status: 'SENT',
+        deliveryStatus: 'SENT',
         executedAt: new Date(),
-        errorMessage: isConnected ? null : `${item.channel} connector is not configured — draft preserved in workspace.`,
+        providerResultJson: { sandbox: false, externallyDelivered: true } as Prisma.InputJsonValue,
+        errorMessage: null,
       },
     });
-    return { ok: isConnected, action: updated };
+    return { ok: true, deliveryMode: 'LIVE' as const, action: sent };
   }
 }
