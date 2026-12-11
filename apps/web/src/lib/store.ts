@@ -5,6 +5,7 @@ import { create } from 'zustand';
 export type NavView =
   | 'today'
   | 'inbox'
+  | 'email'
   | 'orders'
   | 'khata'
   | 'ratelist'

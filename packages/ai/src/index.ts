@@ -218,8 +218,30 @@ export interface AiProviderConfig {
   ttsModel?: string | null;
   ttsVoice?: string | null;
   realtimeModel?: string | null;
+  realtimeEndpoint?: string | null;
+  realtimeApiKey?: string | null;
+  realtimeTranscriptionModel?: string | null;
   fallbackPolicy?: AiFallbackPolicy;
   approvedFallbackModels?: string[];
+}
+
+/**
+ * Reused from verified AI-VOICE `model-capabilities.ts`:
+ * GPT-5 (e.g. gpt-5.6-terra, gpt-5.6-luna) and o-series reasoning deployments reject non-default
+ * `temperature` with HTTP 400 `unsupported_value` and require `max_completion_tokens` instead of `max_tokens`.
+ */
+const TEMPERATURE_UNSUPPORTED_PATTERNS: readonly RegExp[] = [
+  /(^|[^a-z0-9])gpt-5($|[^0-9])/,
+  /(^|[^a-z0-9])o[1-9]($|[.\-_])/,
+];
+
+export function resolveModelSupportsTemperature(modelIdentifier: string): boolean {
+  const lower = (modelIdentifier || '').toLowerCase();
+  return !TEMPERATURE_UNSUPPORTED_PATTERNS.some((pattern) => pattern.test(lower));
+}
+
+export function usesMaxCompletionTokens(modelIdentifier: string): boolean {
+  return !resolveModelSupportsTemperature(modelIdentifier);
 }
 
 export interface DiscoveredModel {
@@ -2039,7 +2061,7 @@ export class AiGateway {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', ...authHeaders },
               body: JSON.stringify({
-                max_tokens: 512,
+                ...(usesMaxCompletionTokens(model) ? { max_completion_tokens: 1024 } : { max_tokens: 512 }),
                 messages: [
                   {
                     role: 'user',
@@ -2481,8 +2503,10 @@ export class AiGateway {
             ...authHeaders,
           },
           body: JSON.stringify({
-            max_tokens: req.maxTokens ?? 1024,
-            temperature: 0.2,
+            ...(usesMaxCompletionTokens(model)
+              ? { max_completion_tokens: Math.max(req.maxTokens ?? 1024, 512) }
+              : { max_tokens: req.maxTokens ?? 1024 }),
+            ...(resolveModelSupportsTemperature(model) ? { temperature: 0.2 } : {}),
             messages: [
               { role: 'system', content: req.systemPrompt },
               { role: 'user', content: req.userPrompt },
@@ -2519,8 +2543,10 @@ export class AiGateway {
       },
       body: JSON.stringify({
         model,
-        max_tokens: req.maxTokens ?? 1024,
-        temperature: 0.2,
+        ...(usesMaxCompletionTokens(model)
+          ? { max_completion_tokens: Math.max(req.maxTokens ?? 1024, 512) }
+          : { max_tokens: req.maxTokens ?? 1024 }),
+        ...(resolveModelSupportsTemperature(model) ? { temperature: 0.2 } : {}),
         messages: [
           { role: 'system', content: req.systemPrompt },
           { role: 'user', content: req.userPrompt },
@@ -2696,18 +2722,33 @@ export class AiGateway {
       const voice = params.voice || cfg.ttsVoice || 'alloy';
 
       try {
-        if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
-          const base = cfg.baseUrl.replace(/\/$/, '');
-          const authHeaders = await this.resolveAzureAuthHeaders(cfg, true);
+        if (cfg.provider === 'azure_openai' && (cfg.realtimeEndpoint || cfg.baseUrl)) {
+          const base = (cfg.realtimeEndpoint || cfg.baseUrl || '').replace(/\/$/, '');
+          const rtCfg = {
+            ...cfg,
+            apiKey: cfg.realtimeApiKey || cfg.apiKey,
+          };
+          const authHeaders = await this.resolveAzureAuthHeaders(rtCfg, false);
+          const transcriptionModel = cfg.realtimeTranscriptionModel || 'gpt-live-transcribe';
           const resp = await fetch(`${base}/openai/v1/realtime/client_secrets`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...authHeaders },
             body: JSON.stringify({
               session: {
                 type: 'realtime',
                 model,
                 instructions: params.instructions,
-                audio: { output: { voice } },
+                audio: {
+                  input: {
+                    transcription: { model: transcriptionModel },
+                    turn_detection: {
+                      type: 'server_vad',
+                      create_response: false,
+                      interrupt_response: false,
+                    },
+                  },
+                  output: { voice },
+                },
                 ...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
               },
             }),
@@ -2727,7 +2768,7 @@ export class AiGateway {
               model,
               voice,
               ephemeralToken: token,
-              callsUrl: `${base}/openai/v1/realtime/calls`,
+              callsUrl: `${base}/openai/v1/realtime/calls?webrtcfilter=on`,
               expiresAt: json.expires_at ?? json.client_secret?.expires_at,
               latencyMs: Date.now() - started,
             };
@@ -2780,6 +2821,102 @@ export class AiGateway {
       httpStatus: lastHttpStatus,
       errorMessage: lastError,
     };
+  }
+
+  /**
+   * Reused from verified AI-VOICE `azure-realtime.provider.ts`:
+   * Server-side WebRTC SDP negotiation. Mints an ephemeral secret, immediately exchanges SDP
+   * with Azure/OpenAI (`?webrtcfilter=on`), and discards the ephemeral token before returning.
+   * The browser NEVER sees either the long-lived API key OR the ephemeral token!
+   */
+  async negotiateRealtimeCall(params: {
+    workspaceId: string;
+    sdpOffer: string;
+    instructions: string;
+    voice?: string;
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<{
+    ok: boolean;
+    provider: string;
+    model: string;
+    voice: string;
+    transcriptionModel: string;
+    sdpAnswer?: string;
+    callId?: string | null;
+    latencyMs: number;
+    errorMessage?: string;
+  }> {
+    const started = Date.now();
+    const session = await this.createRealtimeSession({
+      workspaceId: params.workspaceId,
+      instructions: params.instructions,
+      voice: params.voice,
+      aiFirewallLocked: params.aiFirewallLocked,
+      workspaceAiEnabled: params.workspaceAiEnabled,
+      providerConfigs: params.providerConfigs,
+    });
+    if (!session.ok || !session.ephemeralToken || !session.callsUrl) {
+      return {
+        ok: false,
+        provider: session.provider,
+        model: session.model,
+        voice: session.voice,
+        transcriptionModel: 'gpt-live-transcribe',
+        latencyMs: Date.now() - started,
+        errorMessage: session.errorMessage ?? 'Unable to mint realtime session',
+      };
+    }
+
+    const matchingCfg = params.providerConfigs.find((c) => c.provider === session.provider);
+    const transcriptionModel = matchingCfg?.realtimeTranscriptionModel || 'gpt-live-transcribe';
+
+    try {
+      const resp = await fetch(session.callsUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.ephemeralToken}`,
+          'Content-Type': 'application/sdp',
+        },
+        body: params.sdpOffer,
+        signal: AbortSignal.timeout(15000),
+      });
+      const sdpAnswer = await resp.text();
+      if (!resp.ok || !sdpAnswer.trim()) {
+        return {
+          ok: false,
+          provider: session.provider,
+          model: session.model,
+          voice: session.voice,
+          transcriptionModel,
+          latencyMs: Date.now() - started,
+          errorMessage: sanitizeProviderError(`Realtime SDP exchange HTTP ${resp.status}`),
+        };
+      }
+      const loc = resp.headers.get('location') ?? '';
+      const callId = loc ? (loc.split('/').pop()?.split('?')[0] || null) : null;
+      return {
+        ok: true,
+        provider: session.provider,
+        model: session.model,
+        voice: session.voice,
+        transcriptionModel,
+        sdpAnswer,
+        callId,
+        latencyMs: Date.now() - started,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: session.provider,
+        model: session.model,
+        voice: session.voice,
+        transcriptionModel,
+        latencyMs: Date.now() - started,
+        errorMessage: sanitizeProviderError(err),
+      };
+    }
   }
 }
 

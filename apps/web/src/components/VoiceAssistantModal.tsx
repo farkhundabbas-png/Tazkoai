@@ -29,6 +29,37 @@ interface ProposedActionItem {
   executionResultJson?: Record<string, unknown> | null;
 }
 
+interface VisualSourceCard {
+  kind: string;
+  id: string;
+  title: string;
+  channel: string;
+  accountLabel?: string;
+  sender?: string;
+  priority?: string;
+  priorityReason?: string;
+  bodyPreview?: string;
+}
+
+interface CommDraftActionItem {
+  id: string;
+  channel: string;
+  recipientName: string;
+  recipientAddress: string;
+  subject?: string | null;
+  bodyPlain: string;
+  status: string;
+  deliveryStatus?: string | null;
+  errorMessage?: string | null;
+  missingInfoWarningsJson?: string[];
+}
+
+interface NextActionSuggestion {
+  label: string;
+  prompt: string;
+  actionType: string;
+}
+
 interface TranscriptEntry {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -36,6 +67,7 @@ interface TranscriptEntry {
   provider?: string;
   model?: string;
   tools?: string[];
+  visualCards?: VisualSourceCard[];
   at: string;
 }
 
@@ -85,6 +117,9 @@ export function VoiceAssistantModal({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [proposedActions, setProposedActions] = useState<ProposedActionItem[]>([]);
+  const [commActionItems, setCommActionItems] = useState<CommDraftActionItem[]>([]);
+  const [nextSuggestions, setNextSuggestions] = useState<NextActionSuggestion[]>([]);
+  const [assistantMode, setAssistantMode] = useState<'SIMPLE' | 'ADVANCED'>(isDukan ? 'SIMPLE' : 'ADVANCED');
   const [resolvingActionId, setResolvingActionId] = useState<string | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -261,19 +296,29 @@ export function VoiceAssistantModal({
 
     try {
       const res = await apiFetch<{
+        sessionId?: string | null;
         replyText: string;
         provider: string;
         model: string;
         mode: string;
         toolsExecuted: Array<{ toolName: string; kind: string; ok: boolean; error?: string }>;
         proposedActions: ProposedActionItem[];
+        actionItems?: CommDraftActionItem[];
+        visualCards?: VisualSourceCard[];
+        nextActionSuggestions?: NextActionSuggestion[];
         warning?: string;
       }>(`/api/v1/workspaces/${workspace.id}/voice/turn`, {
         method: 'POST',
         workspaceId: workspace.id,
-        body: { utterance: clean, sessionId: activeSessionId ?? sessionId ?? undefined, language },
+        body: {
+          utterance: clean,
+          sessionId: activeSessionId ?? sessionId ?? undefined,
+          language,
+          assistantMode,
+        },
       });
 
+      if (res.sessionId && !sessionId) setSessionId(res.sessionId);
       setActiveProviderLabel(`${res.provider} / ${res.model}`);
       setTranscript((prev) => [
         ...prev,
@@ -284,14 +329,41 @@ export function VoiceAssistantModal({
           provider: res.provider,
           model: res.model,
           tools: res.toolsExecuted.map((t) => t.toolName),
+          visualCards: res.visualCards,
           at: new Date().toISOString(),
         },
       ]);
       if (res.proposedActions?.length) {
         setProposedActions((prev) => [...res.proposedActions, ...prev]);
       }
+      if (res.actionItems?.length) {
+        setCommActionItems((prev) => {
+          const map = new Map(prev.map((a) => [a.id, a]));
+          for (const item of res.actionItems!) map.set(item.id, item);
+          return Array.from(map.values());
+        });
+      }
+      setNextSuggestions(res.nextActionSuggestions ?? []);
       void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
-      await speakReply(res.replyText);
+      void qc.invalidateQueries({ queryKey: ['comm-actions', workspace.id] });
+      // Reused AI-VOICE "One Brain" pattern: if active Azure Realtime DataChannel is open, speak grounded text out-of-band!
+      if (dcRef.current && dcRef.current.readyState === 'open' && res.replyText.trim()) {
+        dcRef.current.send(
+          JSON.stringify({
+            type: 'response.create',
+            response: {
+              conversation: 'none',
+              metadata: { turn_id: `turn_${Date.now()}` },
+              output_modalities: ['audio'],
+              input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: res.replyText.trim() }] }],
+              instructions: 'Read the supplied message aloud exactly as written without adding or translating.',
+            },
+          }),
+        );
+        setVoiceState('Speaking');
+      } else {
+        await speakReply(res.replyText);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Voice turn failed';
       setErrorBanner(msg);
@@ -313,26 +385,9 @@ export function VoiceAssistantModal({
     setDurationSec(0);
 
     try {
-      const session = await apiFetch<{
-        sessionId: string;
-        mode: 'REALTIME_WEBRTC' | 'FALLBACK_PIPELINE';
-        provider: string;
-        model: string;
-        voice: string;
-        ephemeralToken?: string;
-        callsUrl?: string;
-        realtimeFallbackReason?: string;
-      }>(`/api/v1/workspaces/${workspace.id}/voice/realtime-session`, {
-        method: 'POST',
-        workspaceId: workspace.id,
-        body: { language, voice: selectedVoice, preferRealtime: true },
-      });
-
-      setSessionId(session.sessionId);
-      setActiveProviderLabel(`${session.provider} / ${session.model}`);
-
-      // Engine 1: True Azure OpenAI / OpenAI GA WebRTC Realtime Speech-to-Speech
-      if (session.mode === 'REALTIME_WEBRTC' && session.ephemeralToken && session.callsUrl) {
+      // Engine 1: Zero-Secret Server-Side SDP Proxy (reused from verified AI-VOICE azure-realtime.provider.ts)
+      // Browser NEVER receives an ephemeral secret — posts SDP offer and receives SDP answer!
+      if (caps?.realtimeAvailable) {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
           localStreamRef.current = stream;
@@ -359,64 +414,73 @@ export function VoiceAssistantModal({
 
           const dc = pc.createDataChannel('oai-events');
           dcRef.current = dc;
+
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+
+          const negotiated = await apiFetch<{
+            sessionId: string;
+            mode: 'REALTIME_WEBRTC';
+            provider: string;
+            model: string;
+            voice: string;
+            transcriptionModel: string;
+            sdpAnswer: string;
+          }>(`/api/v1/workspaces/${workspace.id}/voice/realtime-negotiate`, {
+            method: 'POST',
+            workspaceId: workspace.id,
+            body: { sdpOffer: offer.sdp, language, voice: selectedVoice, assistantMode },
+          });
+
+          setSessionId(negotiated.sessionId);
+          setActiveProviderLabel(`${negotiated.provider} / ${negotiated.model}`);
+
+          // Reused AI-VOICE `realtime-commands.ts`: configure live session over DataChannel WITHOUT `model`
+          // so `create_response: false` + `gpt-live-transcribe` enforce the "One Brain" grounded architecture!
+          dc.onopen = () => {
+            dc.send(
+              JSON.stringify({
+                type: 'session.update',
+                session: {
+                  type: 'realtime',
+                  audio: {
+                    input: {
+                      transcription: { model: negotiated.transcriptionModel || 'gpt-live-transcribe' },
+                      turn_detection: {
+                        type: 'server_vad',
+                        create_response: false,
+                        interrupt_response: false,
+                      },
+                    },
+                    output: { voice: negotiated.voice },
+                  },
+                },
+              }),
+            );
+          };
+
           dc.onmessage = async (event) => {
             try {
               const msg = JSON.parse(String(event.data)) as {
                 type?: string;
                 transcript?: string;
-                name?: string;
-                call_id?: string;
-                arguments?: string;
               };
               if (msg.type === 'input_audio_buffer.speech_started') {
                 setVoiceState('Listening');
-              } else if (msg.type === 'response.audio.delta') {
+              } else if (msg.type === 'output_audio_buffer.started' || msg.type === 'response.audio.delta') {
                 setVoiceState('Speaking');
-              } else if (msg.type === 'response.done') {
+              } else if (msg.type === 'output_audio_buffer.stopped' || msg.type === 'response.done') {
                 setVoiceState('Listening');
-              } else if (msg.type === 'conversation.item.input_audio_transcription.completed' && msg.transcript) {
-                setTranscript((prev) => [...prev, { id: `u_${Date.now()}`, role: 'user', text: msg.transcript!, at: new Date().toISOString() }]);
-              } else if (msg.type === 'response.audio_transcript.done' && msg.transcript) {
-                setTranscript((prev) => [
-                  ...prev,
-                  { id: `a_${Date.now()}`, role: 'assistant', text: msg.transcript!, provider: session.provider, model: session.model, at: new Date().toISOString() },
-                ]);
-              } else if (msg.type === 'response.function_call_arguments.done' && msg.name && msg.call_id) {
-                setVoiceState('Thinking');
-                const parsedArgs = msg.arguments ? (JSON.parse(msg.arguments) as Record<string, unknown>) : {};
-                const toolResp = await apiFetch<{ result: { ok: boolean; data?: unknown; proposedAction?: ProposedActionItem; error?: string } }>(
-                  `/api/v1/workspaces/${workspace.id}/voice/tools/execute`,
-                  { method: 'POST', workspaceId: workspace.id, body: { toolName: msg.name, arguments: parsedArgs, sessionId: session.sessionId } },
-                );
-                if (toolResp.result.proposedAction) {
-                  setProposedActions((prev) => [toolResp.result.proposedAction!, ...prev]);
-                }
-                dc.send(
-                  JSON.stringify({
-                    type: 'conversation.item.create',
-                    item: { type: 'function_call_output', call_id: msg.call_id, output: JSON.stringify(toolResp.result) },
-                  }),
-                );
-                dc.send(JSON.stringify({ type: 'response.create' }));
+              } else if (msg.type === 'conversation.item.input_audio_transcription.completed' && msg.transcript?.trim()) {
+                // Route every finalized spoken utterance through TAZKO's grounded backend brain!
+                void submitUtterance(msg.transcript.trim(), negotiated.sessionId);
               }
             } catch {
               // ignore non-JSON events
             }
           };
 
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          const sdpResp = await fetch(session.callsUrl, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${session.ephemeralToken}`,
-              'Content-Type': 'application/sdp',
-            },
-            body: offer.sdp,
-          });
-          if (!sdpResp.ok) throw new Error(`Realtime WebRTC handshake HTTP ${sdpResp.status}`);
-          const answerSdp = await sdpResp.text();
-          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          await pc.setRemoteDescription({ type: 'answer', sdp: negotiated.sdpAnswer });
 
           setEngineMode('REALTIME_WEBRTC');
           setVoiceState('Listening');
@@ -425,7 +489,7 @@ export function VoiceAssistantModal({
             {
               id: `s_${Date.now()}`,
               role: 'system',
-              text: `Connected live via ${session.provider} WebRTC Realtime (${session.model}). Speak naturally — you can interrupt anytime.`,
+              text: `Connected live via ${negotiated.provider} WebRTC Realtime (${negotiated.model} + ${negotiated.transcriptionModel}, zero-secret server SDP proxy). Speak naturally in English, Urdu, or Roman Urdu!`,
               at: new Date().toISOString(),
             },
           ]);
@@ -437,6 +501,21 @@ export function VoiceAssistantModal({
           );
         }
       }
+
+      const session = await apiFetch<{
+        sessionId: string;
+        mode: 'REALTIME_WEBRTC' | 'FALLBACK_PIPELINE';
+        provider: string;
+        model: string;
+        voice: string;
+        realtimeFallbackReason?: string;
+      }>(`/api/v1/workspaces/${workspace.id}/voice/realtime-session`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { language, voice: selectedVoice, preferRealtime: false },
+      });
+      setSessionId(session.sessionId);
+      setActiveProviderLabel(`${session.provider} / ${session.model}`);
 
       // Engine 2: Universal Live Voice Fallback Pipeline (STT + Business-Aware LLM + TTS / SpeechSynthesis)
       setEngineMode('FALLBACK_PIPELINE');
@@ -651,10 +730,10 @@ export function VoiceAssistantModal({
         'Tariq ka khata balance check karo',
       ]
     : [
-        'Give me today business summary',
-        'Which customers are awaiting a reply?',
+        'Aaj ki important messages batao',
+        'Email Ahmed and tell him the quotation is ready',
         'Bilal ko WhatsApp pe bolo ke order ready hai',
-        'What is our DHA free delivery policy?',
+        'Give me today business summary',
       ];
 
   return (
@@ -700,6 +779,15 @@ export function VoiceAssistantModal({
           </div>
 
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAssistantMode((m) => (m === 'SIMPLE' ? 'ADVANCED' : 'SIMPLE'))}
+              className="px-2 py-1 rounded-lg border text-[11px] font-bold whitespace-nowrap"
+              style={{ borderColor: 'var(--border-subtle)' }}
+              title="Toggle Simple (Dukan) vs Advanced (Executive Chief of Staff) Voice Mode"
+            >
+              {assistantMode === 'SIMPLE' ? '🏪 Simple' : '🏢 Advanced'}
+            </button>
             <select
               aria-label="Voice assistant language"
               className="px-2 py-1 text-xs tazko-input"
@@ -864,7 +952,7 @@ export function VoiceAssistantModal({
           )}
 
           {transcript.map((item) => (
-            <div key={item.id} className={`flex flex-col ${item.role === 'user' ? 'items-end' : 'items-start'}`}>
+            <div key={item.id} className={`flex flex-col ${item.role === 'user' ? 'items-end' : 'items-start'} space-y-1.5`}>
               <div
                 className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm border ${
                   item.role === 'user'
@@ -887,6 +975,117 @@ export function VoiceAssistantModal({
                   </div>
                 )}
               </div>
+
+              {/* Contextual Visual Source Cards (reused AI-VOICE-MOBILE provenance pattern) */}
+              {item.visualCards && item.visualCards.length > 0 && (
+                <div className="w-full max-w-[92%] grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {item.visualCards.map((card, cIdx) => (
+                    <div
+                      key={`${card.id}_${cIdx}`}
+                      className="p-2.5 rounded-xl border text-[11px] space-y-1"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px]">
+                          {card.channel}{card.accountLabel ? ` · ${card.accountLabel}` : ''}
+                        </span>
+                        {card.priority && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px]">
+                            {card.priority}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-bold truncate">{card.title}</div>
+                      {card.bodyPreview && (
+                        <div className="line-clamp-2 opacity-80">{card.bodyPreview}</div>
+                      )}
+                      {card.priorityReason && (
+                        <div className="text-[10px] text-indigo-700 dark:text-indigo-300">💡 {card.priorityReason}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+
+          {/* Contextual Next-Action Suggestion Pills */}
+          {nextSuggestions.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {nextSuggestions.map((s) => (
+                <button
+                  key={s.label}
+                  type="button"
+                  onClick={() => void submitUtterance(s.prompt)}
+                  className="px-3 py-1 rounded-full text-[11px] font-bold border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
+                >
+                  ✨ {s.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Prepared Communication Action Queue Cards (Voice-to-Email / Batch Drafts / Voice-Edited Drafts) */}
+          {commActionItems.map((act) => (
+            <div
+              key={act.id}
+              data-testid={`voice-comm-action-${act.id}`}
+              className="p-3.5 rounded-2xl border-2 border-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/30 space-y-2 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-extrabold">
+                  ✉️ [{act.channel}] To: {act.recipientName} ({act.recipientAddress})
+                </div>
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-white border">
+                  {act.status}
+                </span>
+              </div>
+              {act.subject && <div className="font-bold text-indigo-800 dark:text-indigo-200">Subject: {act.subject}</div>}
+              <pre className="whitespace-pre-wrap font-sans p-2 rounded-lg bg-white/80 dark:bg-black/20 text-[11px] leading-relaxed">
+                {act.bodyPlain}
+              </pre>
+              {act.status !== 'SENT' && act.status !== 'CANCELLED' && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch(`/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/approve`, {
+                        method: 'POST',
+                        workspaceId: workspace.id,
+                      });
+                      const exec = await apiFetch<{ ok: boolean; action: CommDraftActionItem }>(
+                        `/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/execute`,
+                        { method: 'POST', workspaceId: workspace.id },
+                      );
+                      setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? exec.action : x)));
+                      showToast(exec.ok ? 'Sent cleanly via provider!' : exec.action.errorMessage ?? 'Approved & recorded');
+                    }}
+                    className="px-3 py-1.5 rounded-xl font-bold bg-emerald-600 text-white hover:bg-emerald-700"
+                  >
+                    ✓ Approve & Send
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void submitUtterance('Make it shorter and more formal')}
+                    className="px-2.5 py-1.5 rounded-xl font-semibold border bg-white text-slate-800"
+                  >
+                    ✂️ Shorten & Formalize
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await apiFetch<{ action: CommDraftActionItem }>(
+                        `/api/v1/workspaces/${workspace.id}/communication/actions/${act.id}/cancel`,
+                        { method: 'POST', workspaceId: workspace.id },
+                      );
+                      setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? res.action : x)));
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl font-semibold border bg-white text-slate-700"
+                  >
+                    ✕ Cancel
+                  </button>
+                </div>
+              )}
             </div>
           ))}
 

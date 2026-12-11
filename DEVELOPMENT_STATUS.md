@@ -1,11 +1,12 @@
-# TAZKO AI — Release Status (Multi-Provider Azure OpenAI + Real-Time Voice Assistant + Live Gemini 6/6)
+# TAZKO AI — Release Status (Unified Smart Email, Personal Communication DNA, Reused Live Azure OpenAI/Realtime & Live Gemini 6/6)
 
 - **Remote Repository:** https://github.com/farkhundabbas-png/Tazkoai
 - **Active Branch:** `develop/tazko-production`
-- **Previous Verified Green CI Run:** https://github.com/farkhundabbas-png/Tazkoai/actions/runs/48747185314 (`completed` / `success`; new Azure + Voice CI verification pending push)
+- **Previous Verified Green CI Runs:** https://github.com/farkhundabbas-png/Tazkoai/actions/runs/48751503228 (`completed` / `success`) & https://github.com/farkhundabbas-png/Tazkoai/actions/runs/48747185314 (`completed` / `success`)
 - **Protected Baseline (`main`):** Untouched at `c852c4ffd34f56bcb5ba386e21618a66a27336e0`
 - **Preserved Prototype:** `prototype/`
-- **Release Stage:** **Live Gemini AI Verified (6/6) + Multi-Provider Azure OpenAI & Real-Time Voice Assistant Ready** (`OWNER ACCEPTANCE PENDING`; Azure OpenAI live probe & external WhatsApp/Telegram/P1 channels remain credential-blocked)
+- **Preserved Original Repos:** `C:\Users\abnaqvi\AI-VOICE` & `C:\Users\abnaqvi\AI-VOICE-MOBILE` (audited read-only, 100% unmodified)
+- **Release Stage:** **Dual-Provider Live Verified (Google Gemini 6/6 + Azure OpenAI & Realtime 6/6) + Unified Smart Email, Communication DNA & Conversational Voice Chief of Staff** (`OWNER ACCEPTANCE PENDING`; live Gmail/Outlook OAuth & WhatsApp/Telegram credentials remain external-dependency gated)
 - **Last Updated:** 2026-12-11
 
 ## Active Running Local Preview Services
@@ -14,24 +15,20 @@
 - **OpenAPI / Swagger Docs:** http://localhost:4000/docs
 - **PostgreSQL 17.4 (UTF-8, persistent `.tazko-pgdata`):** `127.0.0.1:5432`
 - **Unified Background Worker:** Running (`FOR UPDATE SKIP LOCKED` PostgreSQL queue)
-- **Live Webchat Widget:** `http://localhost:3000/widget/<workspaceId>`
-- **Scoped Mobile Rider Portal:** `http://localhost:3000/rider/<token>`
-- **4 Synthetic Pilot Workspaces (Local Dev Only, password `TazkoDemo!2026`):** `tazko-retail-demo` (live Gemini 6/6 + Voice Assistant verified), `tazko-wholesale-demo`, `tazko-business-pro-demo`, `tazko-agency-demo`
+- **4 Synthetic Pilot Workspaces (Local Dev Only, password `TazkoDemo!2026`):** `tazko-retail-demo` (Live Gemini 6/6 PRIMARY + Reused Live Azure OpenAI & Realtime 6/6 APPROVED FALLBACK), `tazko-wholesale-demo`, `tazko-business-pro-demo`, `tazko-agency-demo`
 
 ## Verification Status Matrix
 
 | Area | Status | Evidence |
 | :--- | :--- | :--- |
-| **Google Gemini Live 6-Capability Suite (Preserved)** | **LIVE VERIFIED** | Preserved encrypted key on `tazko-retail-demo`: Text (`gemini-3.5-flash-lite`), Structured JSON, EN→UR Translation, Vision OCR (`gemini-3.5-flash`), Audio (`gemini-3.5-flash`), Embeddings (`gemini-embedding-001`, 768d) — **6/6 PASSED (`AI_ACTIVE`)** |
-| **Multi-Provider Saved Profiles (`AiProviderProfile`)** | **LOCALLY VERIFIED** | Independent saved profiles per workspace (Gemini `PRIMARY` + Azure OpenAI + OpenAI + Anthropic + OpenAI-Compatible + Local) without overwriting working credentials; explicit approved fallback policy; cross-tenant 403 isolation verified |
-| **Azure OpenAI 8-Capability Engine & WebRTC Realtime Broker** | **LOCALLY VERIFIED** / **EXTERNAL DEPENDENCY BLOCKED** | Implemented resource endpoint, region, API version, API Key & Microsoft Entra ID OAuth2 auth, exact Azure deployment names across 9 roles (Economy, Heavy, Structured, Translation, Vision, Whisper Audio, Embeddings, TTS, GA Realtime WebRTC), ephemeral `/openai/v1/realtime/client_secrets` session broker (zero long-lived keys in browser), deployment discovery with manual fallback, and Portal setup guide; live Azure test awaits owner's Azure endpoint, credentials & deployments (`az` CLI not installed locally) |
-| **Native TAZKO Voice Assistant (Pro & Simple Dukan Mode)** | **LIVE VERIFIED** (Fallback Pipeline) / **EXTERNAL DEPENDENCY BLOCKED** (Azure WebRTC Realtime) | Global header mic button + full modal (`VoiceAssistantModal`) with animated listening orb & speaking waveform, 10 explicit voice states, barge-in interrupt, mute/stop/end, text fallback, language & voice selectors, and Urdu/Dukan copy; live turn verified against real PostgreSQL sales/khata via Gemini `gemini-3.5-flash-lite` |
-| **Business-Aware Voice Tool Registry (24 Tools) & Safe Confirmations** | **LIVE VERIFIED** | 14 read-only tools + 10 proposed-action tools (`VoiceToolsService`) backed by real DB & deterministic `@tazko/commerce` math; rejects ambiguous multi-match customers; enforces `PENDING_CONFIRMATION` -> explicit human approval -> `EXECUTED` with idempotent replay & cross-tenant 403 protection |
-| **Dynamic Model Discovery, Semantic RAG & Global AI Health** | **LIVE VERIFIED** | 70 live Gemini models discovered via paginated `v1beta/models`, 768d semantic RAG with citations, persistent `AiCapabilityHealth` header indicator & popover |
+| **Google Gemini Live 6-Capability Suite (Preserved PRIMARY)** | **LIVE VERIFIED** | Encrypted key preserved on `tazko-retail-demo`: Text (`gemini-3.5-flash-lite`), Structured JSON, EN→UR Translation, Vision OCR (`gemini-3.5-flash`), Audio (`gemini-3.5-flash`), Embeddings (`gemini-embedding-001`, 768d) — **6/6 PASSED (`AI_ACTIVE`)** |
+| **Azure OpenAI & Azure Realtime Live Suite (Reused from AI-VOICE)** | **LIVE VERIFIED** | Imported encrypted from owner's verified `AI-VOICE` resources (`aivoiceapp.openai.azure.com` + `farkhundabbasnaqvi-8255-resource.openai.azure.com`) without touching Gemini: Text (`gpt-5.6-luna`, 2284ms), Structured JSON (`gpt-5.6-luna`, 2408ms), EN→UR Translation (`gpt-5.6-luna`, 1715ms), Vision OCR (`gpt-5.6-terra`, 1268ms, read `"Rs 450 450"`), Embeddings (`text-embedding-3-small`, 457ms, 1536d), GA WebRTC Realtime (`gpt-realtime-2.1-mini` + `gpt-live-transcribe`, 428ms) — **6/6 LIVE PASSED** |
+| **Zero-Secret Server-Side WebRTC SDP Proxy & One-Brain Voice** | **LOCALLY VERIFIED** / **LIVE VERIFIED** (Token Broker) | Reused `AI-VOICE` `azure-realtime.provider.ts` & `realtime-commands.ts` patterns (`POST .../voice/realtime-negotiate`, `?webrtcfilter=on`, `create_response: false`, `conversation: 'none'`, `output_modalities: ['audio']`); zero long-lived or ephemeral secrets ever reach browser JS |
+| **Unified Multi-Account Email (Gmail, Outlook/M365, TLS IMAP/SMTP)** | **LOCALLY VERIFIED** / **EXTERNAL DEPENDENCY BLOCKED** (Live OAuth) | Multiple accounts per provider, strict `PRIVATE_USER` mailbox isolation (403 even to workspace admins), HTML sanitization & remote tracker blocking, quoted-reply separation, duplicate-signature prevention, plaintext IMAP/SMTP rejection & SSRF blocking; live Gmail/M365 OAuth requires OAuth app client credentials & user consent |
+| **Channel-Aware AI, Personal Communication DNA & Recipient Intelligence** | **LIVE VERIFIED** / **LOCALLY VERIFIED** | Distinct Email vs WhatsApp vs SMS (with GSM-7/UCS-2 segment count) vs Multi-Channel drafts, 6-level precedence engine (`SENIOR_MANAGEMENT` overrides channel defaults), opt-in outbound-only DNA analyzer (prompt-injection hardened) |
+| **Hierarchical 3-Level Briefing, Topic Search, Session Memory & Action Queue** | **LIVE VERIFIED** / **LOCALLY VERIFIED** | Level 1 Overall → Level 2 Channel/Account → Level 3 Thread Drill-Down, `INSOCTOR` topic search, promo urgency trap blocking (`LOW`), batch drafting skipping promos, voice editing auto-invalidating prior approval, idempotent Action Queue |
 | **Full Monorepo Build (TS strict + Next.js 15)** | **LOCALLY VERIFIED** | Clean build across all 9 packages, 0 errors |
-| **Unit, PostgreSQL Integration & Security Tests** | **LOCALLY VERIFIED** | `5/5` files, `30/30` tests passed locally (`4.69s`) covering Azure 8-capability routing, non-overwrite multi-provider profiles, 24 voice tools, ambiguity rejection, safe confirmation idempotency & tenant isolation |
-| **Automated Playwright E2E (Desktop + 390×844 Mobile)** | **LOCALLY VERIFIED** | `4/4` scenarios passed locally (`11.0s`), including Global Voice Assistant modal & Multi-Provider Azure OpenAI panel, zero console errors, zero mobile horizontal overflow |
+| **Unit, Real PostgreSQL Integration & Security Tests** | **LOCALLY VERIFIED** | `6/6` files, **`33/33` tests passed** locally (`4.83s`), including dedicated `unified-communication-email-voice.test.ts` covering all 10 mandatory acceptance scenarios |
+| **Automated Playwright E2E (Desktop + 390×844 Mobile)** | **LOCALLY VERIFIED** | `4/4` scenarios passed locally (`11.6s`), including Smart Email & DNA tabs, Channel-Adaptive Composer, Communication DNA, Action Queue, Voice Assistant & Azure Multi-Provider Panel, zero console errors |
 | **Docker Compose + Native `pgvector` + Backup/Restore** | **CI VERIFIED** | Verified on `ubuntu-latest` (`pgvector/pgvector:pg16`, `redis:7-alpine`, `pgsty/minio:latest`, `migrate-pgvector.sql` HNSW indexes) |
-| **Website Live Chat Widget (`/widget/[workspaceId]`)** | **LIVE VERIFIED** | End-to-end messaging, per-visitor rate limit (20/min), zero internal `/note` leakage |
-| **WhatsApp Business Cloud API & Telegram Bot API** | **SANDBOX VERIFIED** / **EXTERNAL DEPENDENCY BLOCKED** | HMAC/secret verification, status callbacks, 24h window guard, diagnostics probe implemented; live messaging requires Meta Business & BotFather credentials |
-| **Messenger, Instagram, Gmail, Outlook, SMS, LinkedIn, X** | **EXTERNAL DEPENDENCY BLOCKED** | OAuth CSRF adapters implemented for P1 (`NOT_CONFIGURED`); LinkedIn & X remain approval-gated (`APPROVAL_REQUIRED`) |
+| **WhatsApp, Telegram, Messenger, Instagram, SMS, LinkedIn, X** | **SANDBOX VERIFIED** / **EXTERNAL DEPENDENCY BLOCKED** | Official webhook/OAuth adapters implemented; live messaging requires provider credentials (LinkedIn & X remain `APPROVAL_REQUIRED`) |

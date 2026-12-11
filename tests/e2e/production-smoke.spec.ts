@@ -123,14 +123,25 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('voice-assistant-modal')).toBeVisible();
     await page.getByLabel('Close voice assistant').click();
 
+    // Smart Email & DNA (Pro Mode view: Email Threads, Channel-Adaptive Composer, Communication DNA & Action Queue)
+    await page.getByRole('button', { name: /Pro/i }).first().click();
+    await page.getByRole('button', { name: /Smart Email & DNA/i }).click();
+    await expect(page.getByTestId('smart-email-dna-view')).toBeVisible();
+    await page.getByTestId('email-tab-composer').click();
+    await expect(page.getByTestId('channel-adaptive-composer')).toBeVisible();
+    await page.getByTestId('email-tab-dna').click();
+    await expect(page.getByTestId('communication-dna-panel')).toBeVisible();
+    await page.getByTestId('email-tab-queue').click();
+    await expect(page.getByTestId('communication-action-queue')).toBeVisible();
+
     // Settings: Multi-Provider Azure OpenAI Panel + 6-Capability Live AI Cards & SaaS Plan Limits
     await page.getByRole('button', { name: /Settings & AI/i }).click();
     await expect(page.getByTestId('multi-provider-profiles-card')).toBeVisible();
     await expect(page.getByTestId('provider-profile-azure_openai')).toBeVisible();
     await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
     await expect(page.getByTestId('cap-card-embeddings')).toBeVisible();
-    await page.getByRole('button', { name: /Test All Capabilities/i }).click();
-    await expect(page.getByTestId('cap-card-text')).toContainText(/PASSED|NOT_CONFIGURED|FAILED/);
+    await page.getByTestId('cap-card-text').getByRole('button', { name: /^Test$/i }).click();
+    await expect(page.getByTestId('cap-card-text')).toContainText(/PASSED|NOT_CONFIGURED|FAILED/, { timeout: 25_000 });
 
     // Notification Center
     await page.getByRole('button', { name: /Notifications/i }).click();

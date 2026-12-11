@@ -221,3 +221,22 @@ When resuming on another PC:
 2. Open `TAZKO_BIBLE.md` first so the AI assistant has 100% product & architectural context.
 3. Preview the existing clickable prototype anytime via `python -m http.server 4173` inside the repo root.
 4. Keep the prototype in `/prototype` (or current root) while initializing the Next.js + PostgreSQL production MVP in `/app` or a new branch (`feat/mvp-backend`).
+
+
+---
+
+## 10. Extended Architecture: Unified Smart Email, Personal Communication DNA & Conversational Chief of Staff (Approved)
+
+### 10.1 Multiple Email Accounts & Strict Mailbox Privacy
+- **Multi-Account Support:** Unlimited accounts per workspace across **Personal Gmail**, **Google Workspace**, **Outlook / Microsoft 365**, **Shared Departmental Mailboxes**, and **Custom TLS-enforced IMAP/SMTP** (`CommunicationAccount`).
+- **Private-by-Default Isolation:** `PRIVATE_USER` accounts are strictly visible, searchable, and actionable ONLY by `ownerUserId` — never exposed to workspace admins, agents, or shared briefings. `WORKSPACE_SHARED` accounts enforce explicit user permissions.
+- **Structured Email Envelopes (`EmailThread`, `EmailMessage`, `EmailAttachment`):** Preserves RFC822 headers (`Message-ID`, `In-Reply-To`, `References`, To/CC/BCC), splits quoted historical replies (`latestVisibleText`) from new requests, sanitizes HTML (stripping scripts/iframes/handlers and blocking remote 1×1 tracking pixels), and prevents duplicate signatures.
+
+### 10.2 Channel-Aware Adaptive AI, Personal Communication DNA & Recipient Intelligence
+- **6-Level Preference Precedence:** (1) Explicit current user instruction → (2) Safety, AI Firewall & provider restrictions (never overridden) → (3) Approved Recipient Relationship Profile (`SENIOR_MANAGEMENT`, `MANAGER`, `TEAM_MEMBER`, `VIP_CUSTOMER`, `CUSTOMER`, etc.) → (4) Account-specific preferences & signature → (5) Channel DNA (`CommunicationDnaProfile`) → (6) Workspace defaults.
+- **Channel-Native Generation:** Email produces structured subject, greeting, paragraphs, closing & single signature; WhatsApp/Telegram produce concise chat; SMS enforces GSM-7/UCS-2 character & segment accounting; `/multi` generates independent tailored drafts per channel.
+- **Opt-In Style Learning:** Analyzes strictly authorized **outbound sent** messages of the user; inbound untrusted emails can never poison or alter writing DNA.
+
+### 10.3 Real-Time Azure Voice Assistant & Advanced Conversational Chief of Staff
+- **Verified AI-VOICE Reuse:** Reuses verified GPT-5 temperature/token capability rules (`gpt-5.6-luna`, `gpt-5.6-terra`), zero-secret server-side Azure GA WebRTC SDP negotiation (`POST /openai/v1/realtime/client_secrets` → `/openai/v1/realtime/calls?webrtcfilter=on`), and "One Brain" grounding (`create_response: false`, `conversation: 'none'`, `output_modalities: ['audio']`).
+- **Hierarchical 3-Level Briefing & Session Memory:** Level 1 Overall Cross-Channel Briefing → Level 2 Platform/Account Briefing → Level 3 Thread/Conversation Drill-Down, Topic-Based Search, Explainable Priority Intelligence (blocking promo urgency traps), Contextual Next-Action Suggestions, Batch Reply Drafting, Voice Editing (auto-invalidating prior approvals), Persistent Idempotent Action Queue (`CommunicationActionItem`), Simple (Dukan) & Advanced (Executive) Voice Modes, and User-Controlled Daily Briefing Preferences.

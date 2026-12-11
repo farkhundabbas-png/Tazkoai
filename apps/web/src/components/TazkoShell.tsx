@@ -10,6 +10,7 @@ import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
 import { VoiceAssistantModal } from './VoiceAssistantModal';
 import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
 import { InboxView } from './views/InboxView';
+import { SmartEmailAndDnaView } from './views/SmartEmailAndDnaView';
 import {
   BrainView,
   ChannelsView,
@@ -177,6 +178,7 @@ export function TazkoShell() {
   const navItems: Array<{ id: NavView; icon: string; label: string; hideInDukan?: boolean; superAdminOnly?: boolean }> = [
     { id: 'today', icon: '☀️', label: isDukan ? 'Aaj Ka Hisab' : 'Today' },
     { id: 'inbox', icon: '💬', label: isDukan ? 'Messages' : 'Unified Inbox' },
+    { id: 'email', icon: '✉️', label: 'Smart Email & DNA', hideInDukan: true },
     { id: 'orders', icon: '🧾', label: isDukan ? 'Orders & Parchi' : 'Orders' },
     { id: 'khata', icon: '📒', label: 'Udhaar Khata' },
     { id: 'ratelist', icon: '📋', label: 'Rate List' },
@@ -383,6 +385,7 @@ export function TazkoShell() {
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
           {activeView === 'today' && <TodayView workspace={activeWorkspace} />}
           {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
+          {activeView === 'email' && <SmartEmailAndDnaView workspace={activeWorkspace} />}
           {activeView === 'orders' && <OrdersView workspace={activeWorkspace} />}
           {activeView === 'khata' && <KhataView workspace={activeWorkspace} />}
           {activeView === 'ratelist' && <RateListView workspace={activeWorkspace} />}

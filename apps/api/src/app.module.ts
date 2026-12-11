@@ -9,6 +9,10 @@ import { AiController } from './modules/ai/ai.controller.js';
 import { AuthController } from './modules/auth/auth.controller.js';
 import { ChannelsController } from './modules/channels/channels.controller.js';
 import { CommerceController } from './modules/commerce/commerce.controller.js';
+import { CommunicationController } from './modules/communication/communication.controller.js';
+import { CommunicationIntelligenceService } from './modules/communication/communication-intelligence.service.js';
+import { EmailConnectorsService } from './modules/email/email-connectors.service.js';
+import { EmailController } from './modules/email/email.controller.js';
 import { HealthController } from './modules/health/health.controller.js';
 import { InboxController } from './modules/inbox/inbox.controller.js';
 import { KhataController } from './modules/khata/khata.controller.js';
@@ -23,6 +27,8 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     AuthController,
     WorkspacesController,
     ChannelsController,
+    EmailController,
+    CommunicationController,
     InboxController,
     AiController,
     CommerceController,
@@ -34,6 +40,8 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
   providers: [
     RealtimeService,
     StorageService,
+    EmailConnectorsService,
+    CommunicationIntelligenceService,
     VoiceToolsService,
     { provide: APP_GUARD, useClass: TazkoAuthGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },

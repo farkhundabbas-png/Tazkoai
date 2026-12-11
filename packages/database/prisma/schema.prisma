@@ -305,6 +305,14 @@ model Workspace {
   aiProviderProfiles     AiProviderProfile[]
   voiceSessions          VoiceSession[]
   voiceProposedActions   VoiceProposedAction[]
+  communicationAccounts  CommunicationAccount[]
+  emailThreads           EmailThread[]
+  emailMessages          EmailMessage[]
+  emailAttachments       EmailAttachment[]
+  communicationDnaProfiles CommunicationDnaProfile[]
+  recipientProfiles      RecipientProfile[]
+  communicationActionItems CommunicationActionItem[]
+  dailyBriefingPreferences DailyBriefingPreference[]
 }
 
 model WorkspaceMembership {
@@ -834,10 +842,13 @@ model AiProviderProfile {
   audioModel            String?
   embeddingModel        String?
   embeddingDims         Int       @default(768)
-  ttsModel              String?
-  ttsVoice              String?   @default("alloy")
-  realtimeModel         String?
-  dailyBudgetUsd        Decimal   @default(2.00) @db.Decimal(10, 4)
+  ttsModel                   String?
+  ttsVoice                   String?   @default("alloy")
+  realtimeModel              String?
+  realtimeEndpoint           String?
+  realtimeApiKeyEnc          String?
+  realtimeTranscriptionModel String?
+  dailyBudgetUsd             Decimal   @default(2.00) @db.Decimal(10, 4)
   monthlyBudgetUsd      Decimal   @default(50.00) @db.Decimal(10, 4)
   configVersion         Int       @default(1)
   lastValidatedAt       DateTime?
@@ -860,6 +871,10 @@ model VoiceSession {
   language       String    @default("ur")
   voice          String    @default("alloy")
   status         String    @default("ACTIVE") // ACTIVE | ENDED | FAILED
+  assistantMode  String    @default("ADVANCED") // SIMPLE | ADVANCED
+  callId         String?
+  turnCount      Int       @default(0)
+  memoryState    Json      @default("{}")
   transcriptJson Json      @default("[]")
   durationSec    Int       @default(0)
   startedAt      DateTime  @default(now())
@@ -867,6 +882,274 @@ model VoiceSession {
 
   workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   @@index([workspaceId, startedAt])
+}
+
+// ============================================================================
+// Unified Smart Email, Multiple Accounts, Communication DNA & Action Queue
+// ============================================================================
+
+model CommunicationAccount {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  provider            String    // GMAIL | OUTLOOK | IMAP_SMTP | WHATSAPP | TELEGRAM | MESSENGER | INSTAGRAM | SMS | WEBCHAT
+  displayName         String
+  emailAddress        String?
+  providerAccountId   String?
+  ownershipScope      String    @default("PRIVATE_USER") // PRIVATE_USER | WORKSPACE_SHARED
+  ownerUserId         String
+  allowedUserIdsJson  Json      @default("[]")
+  status              String    @default("NOT_CONFIGURED") // NOT_CONFIGURED | CONNECTED | AUTH_EXPIRED | DEGRADED | DISCONNECTED | SANDBOX
+  syncStatus          String    @default("IDLE") // IDLE | SYNCING | OK | ERROR
+  canRead             Boolean   @default(true)
+  canSend             Boolean   @default(true)
+  canDraft            Boolean   @default(true)
+  aiProcessingAllowed Boolean   @default(true)
+  defaultLanguage     String    @default("en")
+  defaultTone         String    @default("professional")
+  encryptedCredentials String?
+  oauthScopesJson     Json      @default("[]")
+  imapConfigJson      Json?
+  syncCheckpoint      String?   // Gmail historyId | Graph deltaLink | IMAP UID
+  lastSyncedAt        DateTime?
+  lastError           String?
+  signatureName       String?
+  signatureTitle      String?
+  signatureCompany    String?
+  signatureContact    String?
+  signatureWebsite    String?
+  signatureLogoUrl    String?
+  signatureText       String?
+  signatureHtml       String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  threads             EmailThread[]
+  messages            EmailMessage[]
+  attachments         EmailAttachment[]
+
+  @@index([workspaceId, provider])
+  @@index([workspaceId, ownerUserId, ownershipScope])
+}
+
+model EmailThread {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  accountId          String
+  providerThreadId   String
+  conversationId     String?
+  subject            String
+  participantsJson   Json      @default("[]")
+  snippet            String?
+  unreadCount        Int       @default(0)
+  messageCount       Int       @default(0)
+  priority           String    @default("ROUTINE") // URGENT | IMPORTANT | REQUIRES_ATTENTION | ROUTINE | INFORMATIONAL | LOW
+  priorityReason     String?
+  priorityLockedByUser Boolean @default(false)
+  needsReply         Boolean   @default(false)
+  isArchived         Boolean   @default(false)
+  isStarred          Boolean   @default(false)
+  labelsJson         Json      @default("[]")
+  projectTag         String?
+  incrementalSummary String?
+  openQuestionsJson  Json      @default("[]")
+  decisionsJson      Json      @default("[]")
+  deadlinesJson      Json      @default("[]")
+  lastMessageAt      DateTime  @default(now())
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  workspace          Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account            CommunicationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  messages           EmailMessage[]
+
+  @@unique([accountId, providerThreadId])
+  @@index([workspaceId, lastMessageAt])
+  @@index([workspaceId, priority, needsReply])
+}
+
+model EmailMessage {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  accountId           String
+  threadId            String
+  providerMessageId   String
+  internetMessageId   String?
+  inReplyTo           String?
+  referencesJson      Json      @default("[]")
+  direction           String    @default("INBOUND") // INBOUND | OUTBOUND | DRAFT
+  fromEmail           String
+  fromName            String?
+  replyTo             String?
+  toRecipientsJson    Json      @default("[]")
+  ccRecipientsJson    Json      @default("[]")
+  bccRecipientsJson   Json      @default("[]")
+  subject             String
+  bodyPlain           String
+  latestVisibleText   String
+  bodyHtmlSanitized   String?
+  hasQuotedContent    Boolean   @default(false)
+  isRead              Boolean   @default(false)
+  isDraft             Boolean   @default(false)
+  isImportant         Boolean   @default(false)
+  folder              String    @default("INBOX") // INBOX | SENT | DRAFTS | ARCHIVE | TRASH
+  labelsJson          Json      @default("[]")
+  deliveryStatus      String    @default("RECEIVED") // RECEIVED | DRAFT | QUEUED | SENT | DELIVERED | FAILED
+  sentAt              DateTime?
+  receivedAt          DateTime  @default(now())
+  contentHash         String?
+  aiMetadataJson      Json?
+  createdAt           DateTime  @default(now())
+
+  workspace           Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account             CommunicationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  thread              EmailThread          @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  attachments         EmailAttachment[]
+
+  @@unique([accountId, providerMessageId])
+  @@index([workspaceId, threadId, receivedAt])
+  @@index([workspaceId, accountId, folder])
+}
+
+model EmailAttachment {
+  id                   String   @id @default(cuid())
+  workspaceId          String
+  accountId            String
+  messageId            String
+  providerAttachmentId String?
+  filename             String
+  mimeType             String
+  sizeBytes            Int      @default(0)
+  isInline             Boolean  @default(false)
+  storageKey           String?
+  extractedText        String?
+  summary              String?
+  quarantineStatus     String   @default("CLEAN") // CLEAN | UNSCANNED | QUARANTINED
+  createdAt            DateTime @default(now())
+
+  workspace            Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  account              CommunicationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  message              EmailMessage         @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, messageId])
+}
+
+model CommunicationDnaProfile {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  userId              String
+  channel             String    @default("ALL") // ALL | EMAIL | WHATSAPP | TELEGRAM | INSTAGRAM | MESSENGER | SMS
+  accountId           String?
+  greetingStyle       String    @default("Hello")
+  closingStyle        String    @default("Best regards")
+  formality           String    @default("PROFESSIONAL") // CASUAL | FRIENDLY | BALANCED | PROFESSIONAL | EXECUTIVE_FORMAL
+  messageLength       String    @default("CONCISE") // VERY_SHORT | CONCISE | MODERATE | DETAILED
+  paragraphStyle      String    @default("SHORT_PARAGRAPHS")
+  preferredLanguage   String    @default("en")
+  codeSwitching       String    @default("ALLOW_ROMAN_URDU") // NONE | ALLOW_ROMAN_URDU | NATURAL_MIX
+  vocabularyNotes     String?
+  emojiUsage          String    @default("MINIMAL") // NONE | MINIMAL | MODERATE
+  directness          String    @default("DIRECT_POLITE")
+  politeness          String    @default("HIGH")
+  commonPhrasesJson   Json      @default("[]")
+  subjectStyle        String    @default("CLEAR_ACTIONABLE")
+  exampleMessageIdsJson Json    @default("[]")
+  learningOptIn       Boolean   @default(false)
+  status              String    @default("DRAFT") // DRAFT | APPROVED | DISABLED
+  approvedAt          DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, channel])
+}
+
+model RecipientProfile {
+  id                  String   @id @default(cuid())
+  workspaceId         String
+  customerId          String?
+  emailOrHandle       String
+  displayName         String
+  category            String   @default("CUSTOMER") // SENIOR_MANAGEMENT | MANAGER | TEAM_MEMBER | EMPLOYEE | CUSTOMER | VIP_CUSTOMER | SUPPLIER | BUSINESS_PARTNER | SALES_LEAD | PERSONAL_CONTACT | UNKNOWN
+  isVip               Boolean  @default(false)
+  professionalTitle   String?
+  preferredGreeting   String?
+  preferredLanguage   String?
+  formality           String?
+  responseLength      String?
+  preferredChannel    String?
+  restrictions        String?
+  aiSuggestedCategory String?
+  categoryApproved    Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, emailOrHandle])
+  @@index([workspaceId, category, isVip])
+}
+
+model CommunicationActionItem {
+  id                    String    @id @default(cuid())
+  workspaceId           String
+  userId                String
+  sessionId             String?
+  batchId               String?
+  channel               String    // EMAIL | WHATSAPP | TELEGRAM | INSTAGRAM | MESSENGER | SMS | NOTE
+  accountId             String?
+  recipientName         String
+  recipientAddress      String
+  sourceConversationId  String?
+  sourceThreadId        String?
+  subject               String?
+  bodyPlain             String
+  bodyHtml              String?
+  attachmentsJson       Json      @default("[]")
+  missingInfoWarningsJson Json    @default("[]")
+  status                String    @default("PENDING_REVIEW") // PENDING_REVIEW | APPROVED | SCHEDULED | SENDING | SENT | FAILED | CANCELLED
+  scheduledFor          DateTime?
+  approvalInvalidatedAt DateTime?
+  approvedAt            DateTime?
+  executedAt            DateTime?
+  expiresAt             DateTime?
+  idempotencyKey        String    @unique
+  providerResultJson    Json?
+  deliveryStatus        String?   // PROVIDER_ACCEPTED | SENT | DELIVERED | READ | FAILED | UNCONFIGURED
+  errorMessage          String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, status, createdAt])
+  @@index([workspaceId, batchId])
+}
+
+model DailyBriefingPreference {
+  id                    String   @id @default(cuid())
+  workspaceId           String
+  userId                String
+  morningTime           String   @default("08:30")
+  eveningTime           String?  @default("18:00")
+  timezone              String   @default("Asia/Karachi")
+  enabledChannelsJson   Json     @default("[\"EMAIL\",\"WHATSAPP\",\"TELEGRAM\",\"WEBCHAT\"]")
+  enabledAccountIdsJson Json     @default("[]")
+  vipContactsJson       Json     @default("[]")
+  trackedProjectsJson   Json     @default("[]")
+  preferredLanguage     String   @default("ur")
+  summaryLength         String   @default("CONCISE")
+  spokenBriefingEnabled Boolean  @default(true)
+  quietHoursStart       String?  @default("22:00")
+  quietHoursEnd         String?  @default("07:00")
+  isEnabled             Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
 }
 
 model VoiceProposedAction {
