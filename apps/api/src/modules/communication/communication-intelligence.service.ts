@@ -438,7 +438,7 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         },
         include: {
           customer: { select: { id: true, name: true, phone: true } },
-          messages: { orderBy: { createdAt: 'desc' }, take: 1 },
+          messages: { where: { direction: { in: ['INBOUND', 'OUTBOUND'] } }, orderBy: { createdAt: 'desc' }, take: 1 },
         },
         orderBy: { lastMessageAt: 'desc' },
         take: 40,
