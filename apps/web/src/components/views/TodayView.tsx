@@ -10,6 +10,16 @@ interface BriefingResponse {
   language: { code: string; label: string; native: string; flag: string; rtl: boolean };
   range: string;
   generatedAt: string;
+  ai?: {
+    mode: 'live' | 'deterministic_fallback';
+    provider: string;
+    model: string;
+    narrative: string | null;
+    warning?: string;
+    liveAvailable: boolean;
+    configuredProvider: string;
+    configuredModel: string | null;
+  };
   stats: {
     prioritizedConversations: number;
     openCommitments: number;
@@ -61,6 +71,8 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
   const [agentId, setAgentId] = useState('ALL');
   const [deckIndex, setDeckIndex] = useState(0);
   const [editedDraft, setEditedDraft] = useState<string | null>(null);
+  const [refreshAiFlag, setRefreshAiFlag] = useState(false);
+  const [generatingAiBriefing, setGeneratingAiBriefing] = useState(false);
 
   const { data: teamData } = useQuery({
     queryKey: ['team', workspace.id],
@@ -71,13 +83,35 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
   });
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['briefing', workspace.id, language, range, channel, agentId],
+    queryKey: ['briefing', workspace.id, language, range, channel, agentId, refreshAiFlag],
     queryFn: () =>
       apiFetch<BriefingResponse>(
-        `/api/v1/workspaces/${workspace.id}/ai/briefing?lang=${encodeURIComponent(language)}&range=${range}&channel=${channel}&agentId=${agentId}`,
+        `/api/v1/workspaces/${workspace.id}/ai/briefing?lang=${encodeURIComponent(language)}&range=${range}&channel=${channel}&agentId=${agentId}${refreshAiFlag ? '&refreshAi=1' : ''}`,
         { workspaceId: workspace.id },
       ),
   });
+
+  async function generateLiveAiBriefing() {
+    setGeneratingAiBriefing(true);
+    try {
+      const fresh = await apiFetch<BriefingResponse>(
+        `/api/v1/workspaces/${workspace.id}/ai/briefing?lang=${encodeURIComponent(language)}&range=${range}&channel=${channel}&agentId=${agentId}&refreshAi=1`,
+        { workspaceId: workspace.id },
+      );
+      setRefreshAiFlag(true);
+      qc.setQueryData(['briefing', workspace.id, language, range, channel, agentId, true], fresh);
+      void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
+      showToast(
+        fresh.ai?.mode === 'live'
+          ? `Live AI Briefing generated via ${fresh.ai.provider}/${fresh.ai.model}!`
+          : fresh.ai?.warning ?? 'Returned database-grounded briefing',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to generate AI briefing');
+    } finally {
+      setGeneratingAiBriefing(false);
+    }
+  }
 
   const { data: deckData } = useQuery({
     queryKey: ['followup-deck', workspace.id, language],
@@ -229,7 +263,21 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
               Grounded in authorized conversations, pending orders & Khata balances (AI Firewall-locked chats excluded).
             </div>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={generatingAiBriefing}
+              onClick={generateLiveAiBriefing}
+              className="px-3 py-1 rounded-full text-xs font-bold bg-white text-indigo-800 hover:bg-indigo-50 disabled:opacity-60 whitespace-nowrap"
+            >
+              {generatingAiBriefing
+                ? workspace.mode === 'DUKAN'
+                  ? 'Checking your orders...'
+                  : 'Generating AI Briefing...'
+                : data?.ai?.mode === 'live'
+                  ? '↻ Refresh AI Briefing'
+                  : '✨ Generate AI Briefing'}
+            </button>
             {(['ur', 'en', 'urdu_script', 'ar'] as const).map((code) => {
               const l = getLanguageByCode(code);
               return (
@@ -237,7 +285,7 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
                   key={code}
                   type="button"
                   onClick={() => setLanguage(code)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-semibold transition ${
+                  className={`px-2.5 py-1 rounded-full text-xs font-semibold transition whitespace-nowrap ${
                     language === code ? 'bg-white text-indigo-700' : 'bg-white/15 text-white hover:bg-white/25'
                   }`}
                 >
@@ -247,6 +295,36 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
             })}
           </div>
         </div>
+
+        {/* AI Operational Status & Live Executive Narrative */}
+        {data?.ai && (
+          <div className="mb-3 space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className={`px-2.5 py-0.5 rounded-full font-bold ${data.ai.mode === 'live' ? 'bg-emerald-400/25 text-white border border-emerald-200/40' : 'bg-white/15 text-white/95'}`}>
+                {data.ai.mode === 'live'
+                  ? workspace.mode === 'DUKAN'
+                    ? '✓ AI Ready — Live Summary'
+                    : `✓ Real AI • ${data.ai.provider} / ${data.ai.model}`
+                  : workspace.mode === 'DUKAN'
+                    ? '📋 Live Shop Summary (Click Generate AI Briefing)'
+                    : `Database-Grounded Briefing (${data.ai.liveAvailable ? `AI ready on ${data.ai.configuredProvider}/${data.ai.configuredModel}` : 'Deterministic Fallback'})`}
+              </span>
+              <span className="opacity-75 font-mono">
+                Generated {new Date(data.generatedAt).toLocaleTimeString()}
+              </span>
+            </div>
+            {data.ai.narrative && (
+              <div className="p-3.5 rounded-xl bg-white/15 border border-white/20 text-sm whitespace-pre-wrap leading-relaxed">
+                {data.ai.narrative}
+              </div>
+            )}
+            {data.ai.warning && (
+              <div className="p-2.5 rounded-xl bg-amber-400/20 border border-amber-200/40 text-xs">
+                ⚠️ {data.ai.warning}
+              </div>
+            )}
+          </div>
+        )}
 
         {isLoading && <div className="text-sm py-6 opacity-80">Generating briefing from database...</div>}
         {error && <div className="p-3 rounded-xl bg-rose-500/30 text-sm">{error instanceof Error ? error.message : 'Unable to load briefing'}</div>}

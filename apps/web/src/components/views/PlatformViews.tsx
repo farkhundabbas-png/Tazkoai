@@ -1,5 +1,7 @@
 'use client';
 
+import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
+import { AiSettingsView } from './AiSettingsView';
 import { API_URL, apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -16,12 +18,31 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
   const [ruleName, setRuleName] = useState('');
   const [ruleText, setRuleText] = useState('');
   const [testInput, setTestInput] = useState('Bhai 15 jackets ka wholesale discount kitna hoga?');
-  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{ text: string; status: string; aiMode?: string; aiModel?: string } | null>(null);
   const [kbTitle, setKbTitle] = useState('');
   const [kbUrl, setKbUrl] = useState('');
   const [kbContent, setKbContent] = useState('');
   const [ragQuery, setRagQuery] = useState('');
+  const [ragMeta, setRagMeta] = useState<{ embeddingMode: string; embeddingModel: string; embeddingDims: number; retrievalBackend: string } | null>(null);
   const [ragResults, setRagResults] = useState<Array<{ title: string; content: string; score: number }>>([]);
+  const [reindexPlan, setReindexPlan] = useState<{
+    docCount: number;
+    estimatedChunks: number;
+    estimatedTokens: number;
+    estimatedCostUsd: number;
+    targetProvider: string;
+    targetModel: string;
+    targetDims: number;
+  } | null>(null);
+  const [reindexing, setReindexing] = useState(false);
+
+  const { data: healthData } = useQuery({
+    queryKey: ['ai-health', workspace.id],
+    queryFn: () =>
+      apiFetch<AiHealthSnapshot>(`/api/v1/workspaces/${workspace.id}/ai/health`, { workspaceId: workspace.id }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
 
   const { data: rulesData } = useQuery({
     queryKey: ['ai-rules', workspace.id],
@@ -35,10 +56,30 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
   const { data: kbData } = useQuery({
     queryKey: ['kb', workspace.id],
     queryFn: () =>
-      apiFetch<{ docs: Array<{ id: string; title: string; sourceType: string; sourceUrl: string | null; version: number; _count: { chunks: number } }> }>(
-        `/api/v1/workspaces/${workspace.id}/ai/knowledge`,
-        { workspaceId: workspace.id },
-      ),
+      apiFetch<{
+        docs: Array<{
+          id: string;
+          title: string;
+          sourceType: string;
+          sourceUrl: string | null;
+          version: number;
+          embeddingModel?: string | null;
+          embeddingDims?: number | null;
+          indexingStatus?: string;
+          indexingError?: string | null;
+          _count: { chunks: number };
+        }>;
+        summary?: {
+          activeEmbeddingProvider: string;
+          activeEmbeddingModel: string;
+          activeEmbeddingDims: number;
+          retrievalBackend: string;
+          totalDocs: number;
+          indexedCount: number;
+          awaitingReindexCount: number;
+          failedCount: number;
+        };
+      }>(`/api/v1/workspaces/${workspace.id}/ai/knowledge`, { workspaceId: workspace.id }),
   });
 
   const { data: usageData } = useQuery({
@@ -91,11 +132,11 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
 
   async function runDryTest(ruleId: string) {
     try {
-      const res = await apiFetch<{ execution: { outputText: string } }>(
+      const res = await apiFetch<{ execution: { outputText: string; status: string }; aiMode?: string; aiModel?: string }>(
         `/api/v1/workspaces/${workspace.id}/ai/rules/${ruleId}/test`,
         { method: 'POST', workspaceId: workspace.id, body: { sampleMessage: testInput } },
       );
-      setTestResult(res.execution.outputText);
+      setTestResult({ text: res.execution.outputText, status: res.execution.status, aiMode: res.aiMode, aiModel: res.aiModel });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Dry-run failed');
     }
@@ -104,18 +145,67 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
   async function addKbDoc(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await apiFetch(`/api/v1/workspaces/${workspace.id}/ai/knowledge`, {
-        method: 'POST',
-        workspaceId: workspace.id,
-        body: { title: kbTitle, sourceType: kbUrl ? 'URL' : 'FAQ', sourceUrl: kbUrl || undefined, content: kbContent },
-      });
+      const res = await apiFetch<{ embeddingMode?: string; embeddingModel?: string; embeddingDims?: number }>(
+        `/api/v1/workspaces/${workspace.id}/ai/knowledge`,
+        {
+          method: 'POST',
+          workspaceId: workspace.id,
+          body: { title: kbTitle, sourceType: kbUrl ? 'URL' : 'FAQ', sourceUrl: kbUrl || undefined, content: kbContent },
+        },
+      );
       setKbTitle('');
       setKbUrl('');
       setKbContent('');
-      showToast('Knowledge Base document embedded & indexed!');
+      showToast(
+        res.embeddingMode === 'live'
+          ? `Indexed with live ${res.embeddingModel} (${res.embeddingDims}d vectors)!`
+          : `Indexed with deterministic fallback (${res.embeddingModel})`,
+      );
       void qc.invalidateQueries({ queryKey: ['kb', workspace.id] });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to index document');
+    }
+  }
+
+  async function previewReindexAll() {
+    try {
+      const res = await apiFetch<NonNullable<typeof reindexPlan>>(
+        `/api/v1/workspaces/${workspace.id}/ai/knowledge/reindex-all`,
+        { method: 'POST', workspaceId: workspace.id, body: { dryRun: true, confirm: false } },
+      );
+      setReindexPlan(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to estimate reindex');
+    }
+  }
+
+  async function confirmReindexAll() {
+    setReindexing(true);
+    try {
+      const res = await apiFetch<{ succeeded: number; failed: number; targetModel: string; targetDims: number }>(
+        `/api/v1/workspaces/${workspace.id}/ai/knowledge/reindex-all`,
+        { method: 'POST', workspaceId: workspace.id, body: { dryRun: false, confirm: true } },
+      );
+      setReindexPlan(null);
+      showToast(`Reindexed ${res.succeeded} doc(s) on ${res.targetModel} (${res.targetDims}d)${res.failed ? ` • ${res.failed} failed` : ''}`);
+      void qc.invalidateQueries({ queryKey: ['kb', workspace.id] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Reindex failed');
+    } finally {
+      setReindexing(false);
+    }
+  }
+
+  async function reindexSingleDoc(docId: string) {
+    try {
+      const res = await apiFetch<{ embeddingModel: string; embeddingDims: number }>(
+        `/api/v1/workspaces/${workspace.id}/ai/knowledge/${docId}/reindex`,
+        { method: 'POST', workspaceId: workspace.id },
+      );
+      showToast(`Reindexed on ${res.embeddingModel} (${res.embeddingDims}d)`);
+      void qc.invalidateQueries({ queryKey: ['kb', workspace.id] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Document reindex failed');
     }
   }
 
@@ -131,18 +221,35 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
     });
     const json = await resp.json();
     if (!resp.ok) return showToast(json.message ?? 'Document upload failed');
-    showToast(`Parsed & embedded ${file.name}!`);
+    showToast(`Parsed & embedded ${file.name} (${json.embeddingModel ?? 'indexed'})!`);
     void qc.invalidateQueries({ queryKey: ['kb', workspace.id] });
   }
 
   async function runRagSearch(e: React.FormEvent) {
     e.preventDefault();
     if (!ragQuery.trim()) return;
-    const res = await apiFetch<{ results: Array<{ title: string; content: string; score: number }> }>(
-      `/api/v1/workspaces/${workspace.id}/ai/knowledge/search`,
-      { method: 'POST', workspaceId: workspace.id, body: { query: ragQuery, topK: 4 } },
-    );
-    setRagResults(res.results);
+    try {
+      const res = await apiFetch<{
+        embeddingMode: string;
+        embeddingModel: string;
+        embeddingDims: number;
+        retrievalBackend: string;
+        results: Array<{ title: string; content: string; score: number }>;
+      }>(`/api/v1/workspaces/${workspace.id}/ai/knowledge/search`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { query: ragQuery, topK: 4 },
+      });
+      setRagMeta({
+        embeddingMode: res.embeddingMode,
+        embeddingModel: res.embeddingModel,
+        embeddingDims: res.embeddingDims,
+        retrievalBackend: res.retrievalBackend,
+      });
+      setRagResults(res.results);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Knowledge search failed');
+    }
   }
 
   async function deleteDoc(docId: string) {
@@ -208,8 +315,19 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
           </form>
 
           <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              <span>Rule Tester AI: <strong>{healthData ? `${healthData.providerDisplayName} • ${healthData.models.lightModel}` : 'Checking...'}</strong></span>
+              <span>Status: <strong>{healthData?.overallStatus ?? '—'}</strong></span>
+            </div>
             <input className="w-full px-3 py-1.5 text-xs tazko-input" value={testInput} onChange={(e) => setTestInput(e.target.value)} placeholder="Sample customer message for dry-run..." />
-            {testResult && <div className="p-2.5 rounded-xl bg-indigo-50 text-indigo-900 text-xs">{testResult}</div>}
+            {testResult && (
+              <div className={`p-2.5 rounded-xl text-xs border ${testResult.status === 'FAILED' ? 'bg-rose-50 border-rose-200 text-rose-900' : 'bg-indigo-50 border-indigo-200 text-indigo-950'}`}>
+                <div className="font-bold text-[10px] uppercase mb-0.5">
+                  {testResult.status} {testResult.aiModel ? `• ${testResult.aiMode} (${testResult.aiModel})` : ''}
+                </div>
+                {testResult.text}
+              </div>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -237,35 +355,96 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
 
         {/* Business Knowledge Base & Live RAG Search */}
         <div className="tazko-card p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-bold text-sm">📚 Business Knowledge Base (Hybrid RAG)</h2>
-            <label className="px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-600 text-white cursor-pointer">
-              ⬆️ Upload PDF/DOCX/CSV
-              <input
-                type="file"
-                className="hidden"
-                accept=".pdf,.docx,.xlsx,.csv,.txt"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void uploadKbFile(f);
-                  e.target.value = '';
-                }}
-              />
-            </label>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-sm">📚 Business Knowledge Base (Hybrid RAG)</h2>
+              {kbData?.summary && (
+                <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  Embedding: <strong>{kbData.summary.activeEmbeddingProvider}/{kbData.summary.activeEmbeddingModel}</strong> ({kbData.summary.activeEmbeddingDims}d) • Backend: <strong>{kbData.summary.retrievalBackend}</strong>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={previewReindexAll}
+                className="px-2.5 py-1 rounded-lg text-xs font-bold border border-indigo-300 text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+              >
+                ↻ Reindex All
+              </button>
+              <label className="px-2.5 py-1 rounded-lg text-xs font-bold bg-emerald-600 text-white cursor-pointer whitespace-nowrap">
+                ⬆️ Upload PDF/DOCX/CSV
+                <input
+                  type="file"
+                  className="hidden"
+                  accept=".pdf,.docx,.xlsx,.csv,.txt"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void uploadKbFile(f);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
           </div>
+
+          {kbData?.summary && (
+            <div className="grid grid-cols-3 gap-2 text-[11px]">
+              <div className="p-2 rounded-xl border text-center" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-extrabold text-emerald-700">{kbData.summary.indexedCount}</div>
+                <div style={{ color: 'var(--text-muted)' }}>Indexed</div>
+              </div>
+              <div className="p-2 rounded-xl border text-center" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-extrabold text-amber-700">{kbData.summary.awaitingReindexCount}</div>
+                <div style={{ color: 'var(--text-muted)' }}>Awaiting Reindex</div>
+              </div>
+              <div className="p-2 rounded-xl border text-center" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-extrabold text-rose-700">{kbData.summary.failedCount}</div>
+                <div style={{ color: 'var(--text-muted)' }}>Failed</div>
+              </div>
+            </div>
+          )}
+
+          {reindexPlan && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs space-y-2">
+              <div className="font-bold">Controlled Embedding Reindex Preview</div>
+              <div>
+                Docs: <strong>{reindexPlan.docCount}</strong> • Est. Chunks: <strong>{reindexPlan.estimatedChunks}</strong> • Est. Tokens: <strong>{reindexPlan.estimatedTokens.toLocaleString()}</strong> • Est. Cost: <strong>${reindexPlan.estimatedCostUsd.toFixed(6)}</strong>
+              </div>
+              <div>Target: <code>{reindexPlan.targetProvider}/{reindexPlan.targetModel} ({reindexPlan.targetDims}d)</code></div>
+              <div className="flex gap-2">
+                <button type="button" disabled={reindexing} onClick={confirmReindexAll} className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold whitespace-nowrap">
+                  {reindexing ? 'Reindexing...' : '✓ Confirm & Reindex'}
+                </button>
+                <button type="button" onClick={() => setReindexPlan(null)} className="px-3 py-1.5 rounded-lg border font-bold whitespace-nowrap">
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
           <form onSubmit={addKbDoc} className="space-y-2">
             <input className="w-full px-3 py-2 text-xs tazko-input" value={kbTitle} onChange={(e) => setKbTitle(e.target.value)} placeholder="Document title (e.g. Delivery & Return Policy)" required />
             <input className="w-full px-3 py-2 text-xs tazko-input" value={kbUrl} onChange={(e) => setKbUrl(e.target.value)} placeholder="Optional external source URL (DNS-SSRF protected)" />
             <textarea rows={2} className="w-full px-3 py-2 text-xs tazko-input" value={kbContent} onChange={(e) => setKbContent(e.target.value)} placeholder="Paste FAQ, catalog, or policy text..." required />
-            <button type="submit" className="px-4 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white">+ Embed & Index</button>
+            <button type="submit" className="px-4 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white whitespace-nowrap">+ Embed & Index</button>
           </form>
 
           {/* Live RAG Query Tester */}
           <form onSubmit={runRagSearch} className="flex gap-2">
             <input className="flex-1 px-3 py-1.5 text-xs tazko-input" value={ragQuery} onChange={(e) => setRagQuery(e.target.value)} placeholder="Test semantic + keyword retrieval..." />
-            <button type="submit" className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 text-white">Search KB</button>
+            <button type="submit" className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 text-white whitespace-nowrap">Search KB</button>
           </form>
+          {ragMeta && (
+            <div className="text-[11px] flex flex-wrap gap-1.5">
+              <span className={`px-2 py-0.5 rounded-full font-bold ${ragMeta.embeddingMode === 'live' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-900'}`}>
+                {ragMeta.embeddingMode === 'live' ? 'Real Semantic RAG' : 'Deterministic Fallback'}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono">
+                {ragMeta.embeddingModel} ({ragMeta.embeddingDims}d) • {ragMeta.retrievalBackend}
+              </span>
+            </div>
+          )}
           {ragResults.length > 0 && (
             <div className="space-y-1.5">
               {ragResults.map((r, i) => (
@@ -279,11 +458,22 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
           <div className="space-y-2">
             {(kbData?.docs ?? []).map((d) => (
               <div key={d.id} className="p-3 rounded-xl border text-xs flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
-                <div>
-                  <div className="font-bold">{d.title}</div>
-                  <div style={{ color: 'var(--text-muted)' }}>{d.sourceType} • v{d.version} • {d._count.chunks} embedded chunks</div>
+                <div className="min-w-0">
+                  <div className="font-bold flex items-center gap-1.5 flex-wrap">
+                    <span className="truncate">{d.title}</span>
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${d.indexingStatus === 'INDEXED' ? 'bg-emerald-100 text-emerald-800' : d.indexingStatus === 'FAILED' ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-900'}`}>
+                      {d.indexingStatus ?? 'INDEXED'}
+                    </span>
+                  </div>
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    {d.sourceType} • v{d.version} • {d._count.chunks} chunks {d.embeddingModel ? `• ${d.embeddingModel} (${d.embeddingDims ?? '?'}d)` : ''}
+                  </div>
+                  {d.indexingError && <div className="text-[11px] text-rose-700">{d.indexingError}</div>}
                 </div>
-                <button type="button" onClick={() => deleteDoc(d.id)} className="text-rose-600 font-bold">Delete</button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button type="button" onClick={() => reindexSingleDoc(d.id)} className="text-indigo-700 font-bold whitespace-nowrap">Reindex</button>
+                  <button type="button" onClick={() => deleteDoc(d.id)} className="text-rose-600 font-bold whitespace-nowrap">Delete</button>
+                </div>
               </div>
             ))}
           </div>
@@ -682,186 +872,7 @@ export function ReportsView({ workspace }: { workspace: WorkspaceSummary }) {
 }
 
 export function SettingsView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
-  const qc = useQueryClient();
-
-  const [name, setName] = useState(workspace.name);
-  const [paymentAccountDetails, setPaymentAccountDetails] = useState(workspace.paymentAccountDetails ?? '');
-  const [aiProvider, setAiProvider] = useState<'gemini' | 'openai' | 'anthropic' | 'azure_openai' | 'openai_compatible' | 'local'>('gemini');
-  const [aiLightModel, setAiLightModel] = useState('gemini-2.5-flash-lite');
-  const [aiHeavyModel, setAiHeavyModel] = useState('gemini-2.5-flash');
-  const [aiApiKey, setAiApiKey] = useState('');
-  const [aiDailyBudgetUsd, setAiDailyBudgetUsd] = useState('2.00');
-  const [aiEnabled, setAiEnabled] = useState(workspace.aiEnabled);
-  const [connTestMsg, setConnTestMsg] = useState<string | null>(null);
-  const [capSuiteResults, setCapSuiteResults] = useState<Record<string, { status: string; detail: string }> | null>(null);
-
-  const { data: entitlementsData } = useQuery({
-    queryKey: ['entitlements', workspace.id],
-    queryFn: () =>
-      apiFetch<{
-        plan: { displayName: string; tier: string; maxUsers: number; maxChannels: number; maxAiRules: number; maxKnowledgeDocs: number; maxMonthlyOrders: number; monthlyAiBudgetUsd: number };
-        usage: { users: number; channels: number; aiRules: number; knowledgeDocs: number; monthlyOrders: number; monthlyAiSpendUsd: string };
-      }>(`/api/v1/workspaces/${workspace.id}/entitlements`, { workspaceId: workspace.id }),
-  });
-
-  const { data: capsData } = useQuery({
-    queryKey: ['ai-caps', workspace.id],
-    queryFn: () =>
-      apiFetch<{
-        providers: Array<{ provider: string; displayName: string; supportsAudio: boolean; supportsVision: boolean; supportsEmbeddings: boolean; recommendedLightModel: string; recommendedHeavyModel: string }>;
-        hasLiveProvider: boolean;
-      }>(`/api/v1/workspaces/${workspace.id}/ai/capabilities`, { workspaceId: workspace.id }),
-  });
-
-  async function save(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      await apiFetch(`/api/v1/workspaces/${workspace.id}`, {
-        method: 'PATCH',
-        workspaceId: workspace.id,
-        body: {
-          name,
-          paymentAccountDetails,
-          aiProvider,
-          aiLightModel,
-          aiHeavyModel,
-          aiDailyBudgetUsd: Number(aiDailyBudgetUsd),
-          aiEnabled,
-          ...(aiApiKey ? { aiApiKey } : {}),
-        },
-      });
-      setAiApiKey('');
-      showToast('Workspace & AI settings saved (API key encrypted at rest with AES-256-GCM)');
-      void qc.invalidateQueries({ queryKey: ['me'] });
-      void qc.invalidateQueries({ queryKey: ['ai-caps', workspace.id] });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save settings');
-    }
-  }
-
-  async function runConnectionTest() {
-    setConnTestMsg('Testing live provider connection...');
-    try {
-      const res = await apiFetch<{ results: Record<string, { status: string; detail: string }> }>(
-        `/api/v1/workspaces/${workspace.id}/ai/test-capabilities`,
-        { method: 'POST', workspaceId: workspace.id, body: { provider: aiProvider, lightModel: aiLightModel, heavyModel: aiHeavyModel, ...(aiApiKey ? { apiKey: aiApiKey } : {}) } },
-      );
-      setCapSuiteResults(res.results);
-      setConnTestMsg(`Capability verification completed for ${aiProvider} (honest live probe — no simulated pass).`);
-    } catch (err) {
-      setConnTestMsg(`⚠️ ${err instanceof Error ? err.message : 'Connection test error'}`);
-    }
-  }
-
-  return (
-    <div className="space-y-5 max-w-4xl mx-auto">
-      <form onSubmit={save} className="tazko-card p-6 space-y-4">
-        <h1 className="text-xl font-extrabold">⚙️ Workspace & Multimodal AI Provider Settings</h1>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div><label className="block text-xs font-semibold mb-1">Workspace Name</label><input className="w-full px-3 py-2 text-sm tazko-input" value={name} onChange={(e) => setName(e.target.value)} /></div>
-          <div><label className="block text-xs font-semibold mb-1">Daily AI Budget Limit (USD)</label><input type="number" step="0.5" className="w-full px-3 py-2 text-sm tazko-input" value={aiDailyBudgetUsd} onChange={(e) => setAiDailyBudgetUsd(e.target.value)} /></div>
-        </div>
-        <div><label className="block text-xs font-semibold mb-1">Payment Details (Easypaisa / JazzCash / Bank for Bills & Wasooli)</label><input className="w-full px-3 py-2 text-sm tazko-input" value={paymentAccountDetails} onChange={(e) => setPaymentAccountDetails(e.target.value)} /></div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-xs font-semibold mb-1">AI Provider</label>
-            <select
-              className="w-full px-3 py-2 text-sm tazko-input"
-              value={aiProvider}
-              onChange={(e) => {
-                const next = e.target.value as typeof aiProvider;
-                setAiProvider(next);
-                const cap = capsData?.providers.find((p) => p.provider === next);
-                if (cap) {
-                  setAiLightModel(cap.recommendedLightModel);
-                  setAiHeavyModel(cap.recommendedHeavyModel);
-                }
-              }}
-            >
-              <option value="gemini">Google Gemini</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="azure_openai">Azure OpenAI</option>
-              <option value="openai_compatible">OpenAI-Compatible</option>
-              <option value="local">Local Model (Ollama/vLLM)</option>
-            </select>
-          </div>
-          <div><label className="block text-xs font-semibold mb-1">Economy / Light Model</label><input className="w-full px-3 py-2 text-sm tazko-input" value={aiLightModel} onChange={(e) => setAiLightModel(e.target.value)} /></div>
-          <div><label className="block text-xs font-semibold mb-1">Reasoning / Heavy Model</label><input className="w-full px-3 py-2 text-sm tazko-input" value={aiHeavyModel} onChange={(e) => setAiHeavyModel(e.target.value)} /></div>
-        </div>
-        <div>
-          <label className="block text-xs font-semibold mb-1">Workspace AI API Key (Encrypted at rest — leave blank to keep current)</label>
-          <input type="password" className="w-full px-3 py-2 text-sm tazko-input" value={aiApiKey} onChange={(e) => setAiApiKey(e.target.value)} placeholder="AIza... / sk-..." />
-        </div>
-        <label className="flex items-center gap-2 text-sm font-semibold">
-          <input type="checkbox" checked={aiEnabled} onChange={(e) => setAiEnabled(e.target.checked)} />
-          Enable Workspace AI Processing (uncheck to activate full Workspace AI Firewall)
-        </label>
-        {connTestMsg && <div className="p-2.5 rounded-xl bg-slate-100 text-slate-800 text-xs font-semibold">{connTestMsg}</div>}
-        {capSuiteResults && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-            {Object.entries(capSuiteResults).map(([cap, res]) => (
-              <div key={cap} className="p-2.5 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>
-                <div className="font-bold uppercase text-[10px]">{cap}</div>
-                <div className="font-mono font-bold mt-0.5">{res.status}</div>
-                <div className="text-[11px] opacity-75">{res.detail}</div>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="flex gap-2">
-          <button type="submit" className="px-5 py-2.5 rounded-xl text-sm font-bold bg-indigo-600 text-white">Save Settings</button>
-          <button type="button" onClick={runConnectionTest} className="px-4 py-2.5 rounded-xl text-sm font-bold border border-indigo-200 text-indigo-700">🔌 Run 6-Capability Live Test</button>
-        </div>
-      </form>
-
-      {/* SaaS Subscription Plan Entitlements & Live Usage */}
-      {entitlementsData && (
-        <div className="tazko-card p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="font-bold text-sm">💳 Subscription Plan & Server-Enforced Limits</h2>
-            <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800">
-              {entitlementsData.plan.displayName} ({entitlementsData.plan.tier})
-            </span>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Users: <strong>{entitlementsData.usage.users} / {entitlementsData.plan.maxUsers}</strong></div>
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Channels: <strong>{entitlementsData.usage.channels} / {entitlementsData.plan.maxChannels}</strong></div>
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>AI Rules: <strong>{entitlementsData.usage.aiRules} / {entitlementsData.plan.maxAiRules}</strong></div>
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>KB Docs: <strong>{entitlementsData.usage.knowledgeDocs} / {entitlementsData.plan.maxKnowledgeDocs}</strong></div>
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>Monthly Orders: <strong>{entitlementsData.usage.monthlyOrders} / {entitlementsData.plan.maxMonthlyOrders}</strong></div>
-            <div className="p-3 rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>AI Spend: <strong>${entitlementsData.usage.monthlyAiSpendUsd} / ${entitlementsData.plan.monthlyAiBudgetUsd}</strong></div>
-          </div>
-        </div>
-      )}
-
-      {/* Provider Capability Detection Matrix */}
-      {capsData && (
-        <div className="tazko-card p-5 space-y-2">
-          <h2 className="font-bold text-sm">Detected AI Provider Capabilities</h2>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="border-b uppercase" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
-                <tr><th className="p-2">Provider</th><th className="p-2">Audio</th><th className="p-2">Vision OCR</th><th className="p-2">Embeddings</th><th className="p-2">Recommended Models</th></tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                {capsData.providers.map((p) => (
-                  <tr key={p.provider}>
-                    <td className="p-2 font-bold">{p.displayName}</td>
-                    <td className="p-2">{p.supportsAudio ? '✅ Yes' : '— No'}</td>
-                    <td className="p-2">{p.supportsVision ? '✅ Yes' : '— No'}</td>
-                    <td className="p-2">{p.supportsEmbeddings ? '✅ Yes' : '— No'}</td>
-                    <td className="p-2 font-mono">{p.recommendedLightModel} / {p.recommendedHeavyModel}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  return <AiSettingsView workspace={workspace} />;
 }
 
 export function NotificationsView({ workspace }: { workspace: WorkspaceSummary }) {

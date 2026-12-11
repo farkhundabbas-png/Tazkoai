@@ -1,7 +1,8 @@
-import { Body, Controller, ForbiddenException, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { AI_CAPABILITY_NAMES, validateAiEndpointUrl, type AiProviderName } from '@tazko/ai';
 import { prisma } from '@tazko/database';
-import { encryptSecret, generateSecureToken, hashToken } from '@tazko/security';
+import { decryptSecret, encryptSecret, generateSecureToken, hashToken } from '@tazko/security';
 import { getPlanEntitlements, ManualPilotBillingAdapter } from '@tazko/shared';
 import { z } from 'zod';
 import { AuthOnlyNoWorkspace, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
@@ -25,9 +26,19 @@ const UpdateWorkspaceSchema = z.object({
   aiTrustMode: z.enum(['COPILOT', 'AFTER_HOURS', 'SMART_AUTOPILOT']).optional(),
   aiEnabled: z.boolean().optional(),
   aiProvider: z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']).optional(),
-  aiLightModel: z.string().min(2).max(100).optional(),
-  aiHeavyModel: z.string().min(2).max(100).optional(),
+  aiBaseUrl: z.string().max(300).nullable().optional(),
+  aiLightModel: z.string().min(2).max(120).optional(),
+  aiHeavyModel: z.string().min(2).max(120).optional(),
+  aiStructuredModel: z.string().max(120).nullable().optional(),
+  aiTranslationModel: z.string().max(120).nullable().optional(),
+  aiVisionModel: z.string().max(120).nullable().optional(),
+  aiAudioModel: z.string().max(120).nullable().optional(),
+  aiEmbeddingModel: z.string().max(120).nullable().optional(),
+  aiEmbeddingDims: z.number().int().min(64).max(3072).optional(),
+  aiFallbackPolicy: z.enum(['MANUAL', 'APPROVED_LIST', 'SAME_PROVIDER_BUDGET', 'CROSS_PROVIDER_EXPLICIT']).optional(),
+  aiApprovedFallbackModels: z.array(z.string().min(2).max(120)).max(20).optional(),
   aiApiKey: z.string().min(4).max(300).optional(),
+  removeAiApiKey: z.boolean().optional(),
   aiDailyBudgetUsd: z.number().min(0).max(10000).optional(),
   aiMonthlyBudgetUsd: z.number().min(0).max(100000).optional(),
   paymentAccountDetails: z.string().max(300).optional(),
@@ -150,8 +161,20 @@ export class WorkspacesController {
         aiTrustMode: true,
         aiEnabled: true,
         aiProvider: true,
+        aiBaseUrl: true,
         aiLightModel: true,
         aiHeavyModel: true,
+        aiStructuredModel: true,
+        aiTranslationModel: true,
+        aiVisionModel: true,
+        aiAudioModel: true,
+        aiEmbeddingModel: true,
+        aiEmbeddingDims: true,
+        aiFallbackPolicy: true,
+        aiApprovedFallbackModels: true,
+        aiConfigVersion: true,
+        aiCredentialFingerprint: true,
+        aiLastValidatedAt: true,
         aiDailyBudgetUsd: true,
         aiMonthlyBudgetUsd: true,
         paymentAccountDetails: true,
@@ -164,9 +187,21 @@ export class WorkspacesController {
     });
 
     const { aiEncryptedApiKey, ...safeWorkspace } = workspace;
+    let fingerprint = safeWorkspace.aiCredentialFingerprint;
+    if (aiEncryptedApiKey && !fingerprint) {
+      try {
+        const decrypted = decryptSecret(aiEncryptedApiKey, ENC_KEY());
+        fingerprint = hashToken(decrypted).slice(0, 12);
+        await prisma.workspace.update({ where: { id: workspaceId }, data: { aiCredentialFingerprint: fingerprint } });
+      } catch {
+        fingerprint = 'configured';
+      }
+    }
+
     return {
       workspace: {
         ...safeWorkspace,
+        aiCredentialFingerprint: fingerprint,
         hasCustomAiApiKey: Boolean(aiEncryptedApiKey),
       },
     };
@@ -180,6 +215,43 @@ export class WorkspacesController {
     @Body() body: unknown,
   ) {
     const data = UpdateWorkspaceSchema.parse(body);
+    const existing = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+
+    const nextProvider = (data.aiProvider ?? existing.aiProvider) as AiProviderName;
+    const nextBaseUrl = data.aiBaseUrl !== undefined ? (data.aiBaseUrl?.trim() || null) : existing.aiBaseUrl;
+    const urlCheck = validateAiEndpointUrl(nextProvider, nextBaseUrl);
+    if (!urlCheck.ok) {
+      throw new BadRequestException(urlCheck.error ?? 'Invalid AI base URL');
+    }
+
+    const aiConfigChanged =
+      (data.aiProvider !== undefined && data.aiProvider !== existing.aiProvider) ||
+      (data.aiBaseUrl !== undefined && nextBaseUrl !== existing.aiBaseUrl) ||
+      (data.aiLightModel !== undefined && data.aiLightModel !== existing.aiLightModel) ||
+      (data.aiHeavyModel !== undefined && data.aiHeavyModel !== existing.aiHeavyModel) ||
+      (data.aiStructuredModel !== undefined && (data.aiStructuredModel || null) !== existing.aiStructuredModel) ||
+      (data.aiTranslationModel !== undefined && (data.aiTranslationModel || null) !== existing.aiTranslationModel) ||
+      (data.aiVisionModel !== undefined && (data.aiVisionModel || null) !== existing.aiVisionModel) ||
+      (data.aiAudioModel !== undefined && (data.aiAudioModel || null) !== existing.aiAudioModel) ||
+      (data.aiEmbeddingModel !== undefined && (data.aiEmbeddingModel || null) !== existing.aiEmbeddingModel) ||
+      (data.aiEmbeddingDims !== undefined && data.aiEmbeddingDims !== existing.aiEmbeddingDims) ||
+      Boolean(data.aiApiKey) ||
+      Boolean(data.removeAiApiKey);
+
+    const embeddingChanged =
+      (data.aiProvider !== undefined && data.aiProvider !== existing.aiProvider) ||
+      (data.aiEmbeddingModel !== undefined && (data.aiEmbeddingModel || null) !== existing.aiEmbeddingModel) ||
+      (data.aiEmbeddingDims !== undefined && data.aiEmbeddingDims !== existing.aiEmbeddingDims);
+
+    const credentialPatch: Record<string, unknown> = {};
+    if (data.removeAiApiKey) {
+      credentialPatch.aiEncryptedApiKey = null;
+      credentialPatch.aiCredentialFingerprint = null;
+      credentialPatch.aiLastValidatedAt = null;
+    } else if (data.aiApiKey) {
+      credentialPatch.aiEncryptedApiKey = encryptSecret(data.aiApiKey, ENC_KEY());
+      credentialPatch.aiCredentialFingerprint = hashToken(data.aiApiKey).slice(0, 12);
+    }
 
     const updated = await prisma.workspace.update({
       where: { id: workspaceId },
@@ -192,9 +264,19 @@ export class WorkspacesController {
         ...(data.aiTrustMode !== undefined ? { aiTrustMode: data.aiTrustMode } : {}),
         ...(data.aiEnabled !== undefined ? { aiEnabled: data.aiEnabled } : {}),
         ...(data.aiProvider !== undefined ? { aiProvider: data.aiProvider } : {}),
+        ...(data.aiBaseUrl !== undefined ? { aiBaseUrl: nextBaseUrl } : {}),
         ...(data.aiLightModel !== undefined ? { aiLightModel: data.aiLightModel } : {}),
         ...(data.aiHeavyModel !== undefined ? { aiHeavyModel: data.aiHeavyModel } : {}),
-        ...(data.aiApiKey ? { aiEncryptedApiKey: encryptSecret(data.aiApiKey, ENC_KEY()) } : {}),
+        ...(data.aiStructuredModel !== undefined ? { aiStructuredModel: data.aiStructuredModel?.trim() || null } : {}),
+        ...(data.aiTranslationModel !== undefined ? { aiTranslationModel: data.aiTranslationModel?.trim() || null } : {}),
+        ...(data.aiVisionModel !== undefined ? { aiVisionModel: data.aiVisionModel?.trim() || null } : {}),
+        ...(data.aiAudioModel !== undefined ? { aiAudioModel: data.aiAudioModel?.trim() || null } : {}),
+        ...(data.aiEmbeddingModel !== undefined ? { aiEmbeddingModel: data.aiEmbeddingModel?.trim() || null } : {}),
+        ...(data.aiEmbeddingDims !== undefined ? { aiEmbeddingDims: data.aiEmbeddingDims } : {}),
+        ...(data.aiFallbackPolicy !== undefined ? { aiFallbackPolicy: data.aiFallbackPolicy } : {}),
+        ...(data.aiApprovedFallbackModels !== undefined ? { aiApprovedFallbackModels: data.aiApprovedFallbackModels } : {}),
+        ...(aiConfigChanged ? { aiConfigVersion: { increment: 1 } } : {}),
+        ...credentialPatch,
         ...(data.aiDailyBudgetUsd !== undefined ? { aiDailyBudgetUsd: data.aiDailyBudgetUsd } : {}),
         ...(data.aiMonthlyBudgetUsd !== undefined ? { aiMonthlyBudgetUsd: data.aiMonthlyBudgetUsd } : {}),
         ...(data.paymentAccountDetails !== undefined ? { paymentAccountDetails: data.paymentAccountDetails } : {}),
@@ -211,15 +293,79 @@ export class WorkspacesController {
         aiTrustMode: true,
         aiEnabled: true,
         aiProvider: true,
+        aiBaseUrl: true,
         aiLightModel: true,
         aiHeavyModel: true,
+        aiStructuredModel: true,
+        aiTranslationModel: true,
+        aiVisionModel: true,
+        aiAudioModel: true,
+        aiEmbeddingModel: true,
+        aiEmbeddingDims: true,
+        aiFallbackPolicy: true,
+        aiApprovedFallbackModels: true,
+        aiConfigVersion: true,
+        aiCredentialFingerprint: true,
+        aiLastValidatedAt: true,
         aiDailyBudgetUsd: true,
         aiMonthlyBudgetUsd: true,
         paymentAccountDetails: true,
         subscriptionTier: true,
         enabledModules: true,
+        aiEncryptedApiKey: true,
       },
     });
+
+    // Invalidate affected persisted capability test results whenever credentials or models change
+    if (aiConfigChanged) {
+      const affectedCaps = new Set<string>();
+      if (data.aiProvider !== undefined || data.aiBaseUrl !== undefined || data.aiApiKey || data.removeAiApiKey) {
+        AI_CAPABILITY_NAMES.forEach((c) => affectedCaps.add(c));
+      } else {
+        if (data.aiLightModel !== undefined) {
+          affectedCaps.add('text');
+          if (!updated.aiStructuredModel) affectedCaps.add('structuredJson');
+          if (!updated.aiTranslationModel) affectedCaps.add('translation');
+        }
+        if (data.aiHeavyModel !== undefined) {
+          if (!updated.aiVisionModel) affectedCaps.add('vision');
+          if (!updated.aiAudioModel) affectedCaps.add('audio');
+        }
+        if (data.aiStructuredModel !== undefined) affectedCaps.add('structuredJson');
+        if (data.aiTranslationModel !== undefined) affectedCaps.add('translation');
+        if (data.aiVisionModel !== undefined) affectedCaps.add('vision');
+        if (data.aiAudioModel !== undefined) affectedCaps.add('audio');
+        if (data.aiEmbeddingModel !== undefined || data.aiEmbeddingDims !== undefined) affectedCaps.add('embeddings');
+      }
+
+      if (affectedCaps.size > 0) {
+        const nextStatus = data.removeAiApiKey ? 'NOT_CONFIGURED' : 'STALE';
+        await prisma.aiCapabilityHealth.updateMany({
+          where: { workspaceId, capability: { in: Array.from(affectedCaps) } },
+          data: {
+            status: nextStatus,
+            detail: data.removeAiApiKey
+              ? 'API key removed — configure a key to verify live connectivity'
+              : 'Configuration changed — re-run capability verification',
+          },
+        });
+      }
+    }
+
+    // Preserve all existing KB documents and mark them for controlled reindexing if embedding model/dims changed
+    if (embeddingChanged) {
+      await prisma.knowledgeDoc.updateMany({
+        where: {
+          workspaceId,
+          OR: [
+            { embeddingModel: { not: updated.aiEmbeddingModel } },
+            { embeddingDims: { not: updated.aiEmbeddingDims } },
+            { embeddingProvider: { not: updated.aiProvider } },
+          ],
+        },
+        data: { indexingStatus: 'REINDEX_REQUIRED' },
+      });
+    }
 
     await prisma.auditLog.create({
       data: {
@@ -228,11 +374,23 @@ export class WorkspacesController {
         action: 'workspace.updated',
         resource: 'Workspace',
         resourceId: workspaceId,
-        details: { changedFields: Object.keys(data).filter((k) => k !== 'aiApiKey') },
+        details: {
+          changedFields: Object.keys(data).filter((k) => k !== 'aiApiKey'),
+          aiConfigChanged,
+          embeddingChanged,
+        },
       },
     });
 
-    return { workspace: updated };
+    const { aiEncryptedApiKey, ...safeUpdated } = updated;
+    return {
+      workspace: {
+        ...safeUpdated,
+        hasCustomAiApiKey: Boolean(aiEncryptedApiKey),
+      },
+      aiConfigChanged,
+      embeddingReindexRequired: embeddingChanged,
+    };
   }
 
   @RequirePermission('inbox:read')

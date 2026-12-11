@@ -245,14 +245,26 @@ model Workspace {
   businessCategory       BusinessCategory     @default(ONLINE_BRAND)
   defaultLanguage        String               @default("ur")
   currency               String               @default("PKR")
-  aiTrustMode            AiTrustMode          @default(COPILOT)
-  aiEnabled              Boolean              @default(true)
-  aiProvider             String               @default("gemini")
-  aiLightModel           String               @default("gemini-2.5-flash-lite")
-  aiHeavyModel           String               @default("gemini-2.5-flash")
-  aiEncryptedApiKey      String?
-  aiDailyBudgetUsd       Decimal              @default(2.00) @db.Decimal(10, 4)
-  aiMonthlyBudgetUsd     Decimal              @default(50.00) @db.Decimal(10, 4)
+  aiTrustMode               AiTrustMode          @default(COPILOT)
+  aiEnabled                 Boolean              @default(true)
+  aiProvider                String               @default("gemini")
+  aiBaseUrl                 String?
+  aiLightModel              String               @default("gemini-3.5-flash-lite")
+  aiHeavyModel              String               @default("gemini-3.5-flash")
+  aiStructuredModel         String?
+  aiTranslationModel        String?
+  aiVisionModel             String?
+  aiAudioModel              String?
+  aiEmbeddingModel          String?              @default("gemini-embedding-001")
+  aiEmbeddingDims           Int                  @default(768)
+  aiFallbackPolicy          String               @default("MANUAL") // MANUAL | APPROVED_LIST | SAME_PROVIDER_BUDGET | CROSS_PROVIDER_EXPLICIT
+  aiApprovedFallbackModels  Json                 @default("[]")
+  aiConfigVersion           Int                  @default(1)
+  aiCredentialFingerprint   String?
+  aiLastValidatedAt         DateTime?
+  aiEncryptedApiKey         String?
+  aiDailyBudgetUsd          Decimal              @default(2.00) @db.Decimal(10, 4)
+  aiMonthlyBudgetUsd        Decimal              @default(50.00) @db.Decimal(10, 4)
   paymentAccountDetails  String?              // e.g. Easypaisa / JazzCash / Bank info
   subscriptionTier       SubscriptionTier     @default(FREE_DUKAN)
   isSuspended            Boolean              @default(false)
@@ -281,6 +293,9 @@ model Workspace {
   backgroundJobs         BackgroundJob[]
   notifications          Notification[]
   mergeAudits            MergeAudit[]
+  aiCapabilityHealths    AiCapabilityHealth[]
+  aiModelCaches          AiModelDiscoveryCache[]
+  aiModelChangeLogs      AiModelChangeLog[]
 }
 
 model WorkspaceMembership {
@@ -673,32 +688,42 @@ model AiRuleExecution {
 }
 
 model KnowledgeDoc {
-  id          String           @id @default(cuid())
-  workspaceId String
-  title       String
-  sourceType  String           // TEXT | URL | PDF | CSV | FAQ | POLICY
-  sourceUrl   String?
-  content     String
-  version     Int              @default(1)
-  indexedAt   DateTime?
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+  id                String           @id @default(cuid())
+  workspaceId       String
+  title             String
+  sourceType        String           // TEXT | URL | PDF | DOCX | CSV | FAQ | POLICY
+  sourceUrl         String?
+  content           String
+  version           Int              @default(1)
+  embeddingProvider String?
+  embeddingModel    String?
+  embeddingDims     Int?
+  indexVersion      Int              @default(1)
+  indexingStatus    String           @default("INDEXED") // PENDING | INDEXING | INDEXED | REINDEX_REQUIRED | FAILED
+  indexingError     String?
+  indexedAt         DateTime?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
 
-  workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  chunks      KnowledgeChunk[]
+  workspace         Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  chunks            KnowledgeChunk[]
 
   @@index([workspaceId])
 }
 
 model KnowledgeChunk {
-  id         String       @id @default(cuid())
-  docId      String
-  chunkIndex Int
-  content    String
-  embedding  Json?        // Vector representation (pgvector compatible migration path)
-  createdAt  DateTime     @default(now())
+  id                String       @id @default(cuid())
+  docId             String
+  chunkIndex        Int
+  content           String
+  embedding         Json?        // Vector representation (pgvector compatible migration path)
+  embeddingProvider String?
+  embeddingModel    String?
+  embeddingDims     Int?
+  indexVersion      Int          @default(1)
+  createdAt         DateTime     @default(now())
 
-  doc        KnowledgeDoc @relation(fields: [docId], references: [id], onDelete: Cascade)
+  doc               KnowledgeDoc @relation(fields: [docId], references: [id], onDelete: Cascade)
   @@index([docId])
 }
 
@@ -708,7 +733,9 @@ model AiUsageLog {
   feature          String
   provider         String
   model            String
-  mode             String   // live | deterministic_fallback | blocked_firewall
+  mode             String   // live | deterministic_fallback | blocked_firewall | failed
+  success          Boolean  @default(true)
+  errorCode        String?
   inputTokens      Int      @default(0)
   outputTokens     Int      @default(0)
   estimatedCostUsd Decimal  @default(0.000000) @db.Decimal(12, 6)
@@ -716,6 +743,63 @@ model AiUsageLog {
   createdAt        DateTime @default(now())
 
   workspace        Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, createdAt])
+}
+
+model AiCapabilityHealth {
+  id                    String    @id @default(cuid())
+  workspaceId           String
+  provider              String
+  configVersion         Int       @default(1)
+  credentialFingerprint String?
+  capability            String    // text | structuredJson | translation | vision | audio | embeddings
+  status                String    @default("NOT_TESTED") // NOT_TESTED | PASSED | FAILED | UNSUPPORTED | NOT_CONFIGURED | STALE | BLOCKED_FIREWALL | BUDGET_EXCEEDED
+  testedModel           String?
+  latencyMs             Int?
+  verifiedAt            DateTime?
+  lastSuccessAt         DateTime?
+  lastFailureAt         DateTime?
+  errorCode             String?
+  errorMessage          String?
+  detail                String?
+  metadata              Json?
+  updatedAt             DateTime  @updatedAt
+
+  workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, capability])
+  @@index([workspaceId])
+}
+
+model AiModelDiscoveryCache {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  provider     String
+  modelsJson   Json
+  discoveredAt DateTime @default(now())
+  expiresAt    DateTime
+  lastError    String?
+  updatedAt    DateTime @updatedAt
+
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider])
+  @@index([workspaceId])
+}
+
+model AiModelChangeLog {
+  id              String   @id @default(cuid())
+  workspaceId     String
+  provider        String
+  capability      String
+  previousModel   String?
+  nextModel       String
+  reason          String
+  policyApplied   String
+  appliedByUserId String?
+  createdAt       DateTime @default(now())
+
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   @@index([workspaceId, createdAt])
 }
 

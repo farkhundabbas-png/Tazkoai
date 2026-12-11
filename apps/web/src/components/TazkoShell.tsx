@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
+import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
 import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
 import { InboxView } from './views/InboxView';
 import {
@@ -47,7 +48,18 @@ export function TazkoShell() {
   } = useUiStore();
 
   const [askQuery, setAskQuery] = useState('');
-  const [askAnswer, setAskAnswer] = useState<{ answer: string; sources: Array<{ label: string; excerpt: string }> } | null>(null);
+  const [askLoading, setAskLoading] = useState(false);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [askAnswer, setAskAnswer] = useState<{
+    answer: string;
+    mode?: string;
+    provider?: string;
+    model?: string;
+    latencyMs?: number;
+    warning?: string;
+    ragInfo?: { embeddingMode: string; embeddingModel: string; retrievalBackend: string; matchedChunks: number };
+    sources: Array<{ label: string; excerpt: string }>;
+  } | null>(null);
   const [langSearch, setLangSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
@@ -133,17 +145,24 @@ export function TazkoShell() {
     void qc.invalidateQueries({ queryKey: ['me'] });
   }
 
-  async function runAskAi(e: React.FormEvent) {
-    e.preventDefault();
-    if (!activeWorkspace || !askQuery.trim()) return;
+  async function runAskAi(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!activeWorkspace || !askQuery.trim() || askLoading) return;
+    setAskLoading(true);
+    setAskError(null);
     try {
-      const res = await apiFetch<{ answer: string; sources: Array<{ label: string; excerpt: string }> }>(
+      const res = await apiFetch<NonNullable<typeof askAnswer>>(
         `/api/v1/workspaces/${activeWorkspace.id}/ai/ask`,
         { method: 'POST', workspaceId: activeWorkspace.id, body: { question: askQuery, lang: language } },
       );
       setAskAnswer(res);
+      void qc.invalidateQueries({ queryKey: ['ai-usage', activeWorkspace.id] });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'AI query blocked');
+      const msg = err instanceof Error ? err.message : 'AI query blocked';
+      setAskError(msg);
+      showToast(msg);
+    } finally {
+      setAskLoading(false);
     }
   }
 
@@ -293,14 +312,14 @@ export function TazkoShell() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Topbar */}
         <header
-          className="h-14 border-b px-4 flex items-center justify-between gap-3 shrink-0"
+          className="h-14 border-b px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-3 shrink-0 overflow-x-clip"
           style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 flex-1 max-w-lg">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0 max-w-lg">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="md:hidden px-2 py-1 rounded-lg border text-xs font-bold"
+              className="md:hidden px-2 py-1.5 rounded-lg border text-xs font-bold shrink-0"
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               ☰
@@ -308,27 +327,30 @@ export function TazkoShell() {
             <button
               type="button"
               onClick={() => setAskAiOpen(true)}
-              className="flex-1 min-w-0 text-left px-3 py-1.5 rounded-xl text-xs flex items-center justify-between gap-2 border whitespace-nowrap overflow-hidden"
+              className="flex-1 min-w-0 text-left px-2.5 sm:px-3 py-1.5 rounded-xl text-xs flex items-center justify-between gap-1.5 border whitespace-nowrap overflow-hidden"
               style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
             >
-              <span className="truncate">✨ Ask TAZKO Chief of Staff...</span>
+              <span className="truncate sm:hidden">✨ Ask AI</span>
+              <span className="truncate hidden sm:inline">✨ Ask TAZKO Chief of Staff...</span>
               <kbd className="hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/70 border shrink-0">Ctrl K</kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <AiHealthIndicator workspace={activeWorkspace} />
             <button
               type="button"
               onClick={() => setLangPickerOpen(true)}
-              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold border"
+              className="px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-semibold border whitespace-nowrap"
               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
             >
-              {currentLang.flag} {currentLang.native} ▾
+              {currentLang.flag} <span className="hidden sm:inline">{currentLang.native}</span> ▾
             </button>
             <button
               type="button"
               onClick={toggleTheme}
-              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold border"
+              aria-label="Toggle light or dark theme"
+              className="px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-semibold border whitespace-nowrap"
               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
             >
               {theme === 'light' ? '🌙' : '☀️'}
@@ -363,54 +385,95 @@ export function TazkoShell() {
         </main>
       </div>
 
-      {/* Global Ask AI Chief of Staff Modal (Solid opaque surface — fixes dark-mode bleed bug!) */}
-      {askAiOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setAskAiOpen(false)}>
-          <div
-            className="w-full max-w-xl rounded-2xl p-5 shadow-2xl border space-y-4"
-            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-extrabold text-base">✨ Ask TAZKO Chief of Staff</h3>
-              <button type="button" onClick={() => setAskAiOpen(false)} className="text-sm font-bold">
-                ✕
-              </button>
-            </div>
-            <form onSubmit={runAskAi} className="flex gap-2">
-              <input
-                autoFocus
-                className="flex-1 px-3 py-2 text-sm tazko-input"
-                value={askQuery}
-                onChange={(e) => setAskQuery(e.target.value)}
-                placeholder="e.g. How much payment is outstanding? Which orders are pending?"
-              />
-              <button type="submit" className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white">
-                Ask
-              </button>
-            </form>
-            {askAnswer && (
-              <div className="space-y-3">
-                <div className="p-3.5 rounded-xl text-sm whitespace-pre-wrap" style={{ background: 'var(--bg-subtle)' }}>
-                  {askAnswer.answer}
-                </div>
-                {askAnswer.sources.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-bold uppercase" style={{ color: 'var(--text-muted)' }}>
-                      Source Evidence
-                    </div>
-                    {askAnswer.sources.map((s, idx) => (
-                      <div key={idx} className="text-xs px-2.5 py-1.5 rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
-                        <strong>{s.label}:</strong> {s.excerpt}
-                      </div>
-                    ))}
+      {/* Global Ask AI Chief of Staff Modal */}
+      {askAiOpen && (() => {
+        const cachedHealth = qc.getQueryData<AiHealthSnapshot>(['ai-health', activeWorkspace.id]);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setAskAiOpen(false)}>
+            <div
+              className="w-full max-w-xl rounded-2xl p-5 shadow-2xl border space-y-4 max-h-[88vh] overflow-y-auto"
+              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-extrabold text-base">✨ Ask TAZKO Chief of Staff</h3>
+                  <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+                    <span>{cachedHealth ? cachedHealth.headline : activeWorkspace.aiEnabled ? 'AI Ready' : 'AI Disabled'}</span>
+                    {cachedHealth?.models.heavyModel && (
+                      <code className="px-1.5 py-0.5 rounded bg-black/5 font-mono text-[10px]">{cachedHealth.models.heavyModel}</code>
+                    )}
                   </div>
-                )}
+                </div>
+                <button type="button" onClick={() => setAskAiOpen(false)} className="text-sm font-bold px-2 py-1">
+                  ✕
+                </button>
               </div>
-            )}
+              <form onSubmit={runAskAi} className="flex gap-2">
+                <input
+                  autoFocus
+                  className="flex-1 px-3 py-2 text-sm tazko-input"
+                  value={askQuery}
+                  onChange={(e) => setAskQuery(e.target.value)}
+                  placeholder="e.g. How much payment is outstanding? What is our return policy?"
+                />
+                <button
+                  type="submit"
+                  disabled={askLoading || !askQuery.trim()}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {askLoading ? 'Thinking...' : 'Ask'}
+                </button>
+              </form>
+              {askError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between gap-2">
+                  <span>⚠️ {askError}</span>
+                  <button type="button" onClick={() => runAskAi()} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold whitespace-nowrap">
+                    ↻ Retry
+                  </button>
+                </div>
+              )}
+              {askAnswer && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className={`px-2 py-0.5 rounded-full font-bold ${askAnswer.mode === 'live' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-900'}`}>
+                      {askAnswer.mode === 'live' ? `Real AI • ${askAnswer.provider}/${askAnswer.model}` : 'Deterministic Fallback'}
+                    </span>
+                    {askAnswer.ragInfo && (
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 font-semibold">
+                        KB: {askAnswer.ragInfo.matchedChunks} match(es) • {askAnswer.ragInfo.retrievalBackend} ({askAnswer.ragInfo.embeddingModel})
+                      </span>
+                    )}
+                    {askAnswer.latencyMs != null && (
+                      <span className="font-mono" style={{ color: 'var(--text-muted)' }}>{askAnswer.latencyMs}ms</span>
+                    )}
+                  </div>
+                  {askAnswer.warning && (
+                    <div className="text-[11px] px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900">
+                      ⚠️ {askAnswer.warning}
+                    </div>
+                  )}
+                  <div className="p-3.5 rounded-xl text-sm whitespace-pre-wrap" style={{ background: 'var(--bg-subtle)' }}>
+                    {askAnswer.answer}
+                  </div>
+                  {askAnswer.sources.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-bold uppercase" style={{ color: 'var(--text-muted)' }}>
+                        Source Evidence & Citations ({askAnswer.sources.length})
+                      </div>
+                      {askAnswer.sources.map((s, idx) => (
+                        <div key={idx} className="text-xs px-2.5 py-1.5 rounded-lg border" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <strong>{s.label}:</strong> {s.excerpt}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 25-Language Picker Modal */}
       {langPickerOpen && (

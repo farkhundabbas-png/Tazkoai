@@ -449,7 +449,7 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     });
     expect(forgedOauth.statusCode).toBe(401);
 
-    // 6. Verify RAG retrievalBackend reports truthful backend (pgvector_native in CI pgvector/pg16, json_cosine_fallback locally)
+    // 6. Verify RAG retrievalBackend reports truthful backend
     const ragCheck = await app.inject({
       method: 'POST',
       url: `/api/v1/workspaces/${wsA}/ai/knowledge/search`,
@@ -457,7 +457,91 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
       payload: { query: 'UniqueTokenZebra99 returns policy' },
     });
     expect(ragCheck.statusCode).toBe(201);
-    expect(['pgvector_native', 'json_cosine_fallback']).toContain(ragCheck.json().retrievalBackend);
+    expect(['pgvector_native', 'json_semantic_hybrid', 'deterministic_keyword_fallback']).toContain(ragCheck.json().retrievalBackend);
     expect(ragCheck.json().results.length).toBeGreaterThan(0);
+
+    // 7. Persistent AI Health isolation, config invalidation (STALE), embedding migration & AI Firewall
+    const healthA = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/health`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(healthA.statusCode).toBe(200);
+    expect(healthA.json().overallStatus).toBe('AI_NOT_CONFIGURED');
+    expect(healthA.json().capabilities).toHaveLength(6);
+
+    // Tenant B MUST be rejected from reading Tenant A's AI health (403)
+    const crossTenantHealth = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/health`,
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(crossTenantHealth.statusCode).toBe(403);
+
+    // Changing embedding model preserves KB docs and flags them REINDEX_REQUIRED; dry-run estimates & confirm reindexes
+    const patchEmbed = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsA}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { aiEmbeddingModel: 'gemini-embedding-2', aiEmbeddingDims: 768 },
+    });
+    expect(patchEmbed.statusCode).toBe(200);
+    expect(patchEmbed.json().embeddingReindexRequired).toBe(true);
+
+    const kbBefore = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(kbBefore.json().summary.awaitingReindexCount).toBeGreaterThan(0);
+
+    const dryReindex = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge/reindex-all`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { dryRun: true, confirm: false },
+    });
+    expect(dryReindex.statusCode).toBe(201);
+    expect(dryReindex.json().dryRun).toBe(true);
+    expect(dryReindex.json().docCount).toBeGreaterThan(0);
+
+    const execReindex = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/knowledge/reindex-all`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { dryRun: false, confirm: true },
+    });
+    expect(execReindex.statusCode).toBe(201);
+    expect(execReindex.json().succeeded).toBeGreaterThan(0);
+
+    // Disabling AI immediately flips persistent health to AI_DISABLED & blocks test-capabilities with 403
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsA}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { aiEnabled: false },
+    });
+    const disabledHealth = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/health`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(disabledHealth.json().overallStatus).toBe('AI_DISABLED');
+
+    const blockedTest = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/ai/test-capabilities`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {},
+    });
+    expect(blockedTest.statusCode).toBe(403);
+
+    // Re-enable AI
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsA}`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { aiEnabled: true },
+    });
   });
 });

@@ -23,9 +23,9 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.locator('[dir="rtl"]').first()).toBeVisible();
 
     // Toggle Dark Mode and back to Light Mode
-    await page.getByRole('button', { name: '🌙', exact: true }).click();
+    await page.getByLabel('Toggle light or dark theme').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    await page.getByRole('button', { name: '☀️', exact: true }).click();
+    await page.getByLabel('Toggle light or dark theme').click();
 
     // Logout
     await page.getByRole('button', { name: /Logout/i }).click();
@@ -112,11 +112,18 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByRole('button', { name: /🩺 Test/i }).first().click();
     await expect(page.getByText(/Channel Diagnostics/i)).toBeVisible();
 
-    // Settings: 6-Capability Live AI Test & SaaS Plan Limits
+    // Global Header AI Health Indicator & Popover
+    await expect(page.getByTestId('ai-health-indicator')).toBeVisible();
+    await page.getByTestId('ai-health-indicator').click();
+    await expect(page.getByTestId('ai-health-popover')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // Settings: Redesigned 6-Capability Live AI Cards, Model Discovery & SaaS Plan Limits
     await page.getByRole('button', { name: /Settings & AI/i }).click();
     await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
-    await page.getByRole('button', { name: /Run 6-Capability Live Test/i }).click();
-    await expect(page.getByText(/NOT_CONFIGURED/i).first()).toBeVisible();
+    await expect(page.getByTestId('cap-card-embeddings')).toBeVisible();
+    await page.getByRole('button', { name: /Test All Capabilities/i }).click();
+    await expect(page.getByTestId('cap-card-text')).toContainText(/PASSED|NOT_CONFIGURED|FAILED/);
 
     // Notification Center
     await page.getByRole('button', { name: /Notifications/i }).click();

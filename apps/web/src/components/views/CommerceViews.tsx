@@ -1,5 +1,6 @@
 'use client';
 
+import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
 import { API_URL, apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -17,6 +18,7 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [selectedRiderId, setSelectedRiderId] = useState('');
   const [deliveryFee, setDeliveryFee] = useState('0');
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
   const [calcResult, setCalcResult] = useState<{
     matchedItems: Array<{ rateListItemId: string; name: string; unit: string; quantity: string; unitPrice: string; lineTotal: string }>;
     unmatchedSegments: string[];
@@ -63,6 +65,44 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
         { workspaceId: workspace.id },
       ),
   });
+
+  const { data: aiHealth } = useQuery({
+    queryKey: ['ai-health', workspace.id],
+    queryFn: () =>
+      apiFetch<AiHealthSnapshot>(`/api/v1/workspaces/${workspace.id}/ai/health`, { workspaceId: workspace.id }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  async function handleDukanVoiceUpload(file: File) {
+    setVoiceStatus('🎙️ Listening to voice order...');
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const token = window.localStorage.getItem('tazko_token');
+      const resp = await fetch(`${API_URL}/api/v1/workspaces/${workspace.id}/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'x-workspace-id': workspace.id, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: 'include',
+        body: form,
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.message ?? 'Voice upload failed');
+      if (json.transcription?.transcript) {
+        setOrderText(json.transcription.transcript);
+      }
+      if (json.orderSuggestion) {
+        setCalcResult(json.orderSuggestion);
+        setVoiceStatus('✓ Please review extracted items below');
+      } else {
+        setVoiceStatus(json.warning ? '⚠️ AI temporarily unavailable — type order below' : '✓ Voice note processed');
+      }
+      void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
+    } catch (err) {
+      setVoiceStatus('⚠️ AI temporarily unavailable');
+      showToast(err instanceof Error ? err.message : 'Voice order failed');
+    }
+  }
 
   const customers = customersData?.customers ?? [];
   const riders = ridersData?.riders ?? [];
@@ -181,7 +221,27 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
 
       {/* Deterministic Rate-List Auto-Bill Box */}
       <div className="tazko-card p-5 space-y-3">
-        <div className="font-bold text-sm">⚡ Voice / Text-to-Order Calculator (Matched strictly to Workspace Rate List)</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="font-bold text-sm">⚡ Voice / Text-to-Order Calculator (Matched strictly to Workspace Rate List)</div>
+          <div className="flex items-center gap-2">
+            <span className={`text-[11px] font-bold px-2.5 py-1 rounded-full ${aiHealth?.overallStatus === 'AI_ACTIVE' || aiHealth?.overallStatus === 'AI_PARTIALLY_ACTIVE' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}`}>
+              {voiceStatus ?? (aiHealth?.overallStatus === 'AI_ACTIVE' || aiHealth?.overallStatus === 'AI_PARTIALLY_ACTIVE' ? '✓ AI Ready' : 'AI Temporarily Unavailable')}
+            </span>
+            <label className="px-2.5 py-1 rounded-xl text-xs font-bold border border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 cursor-pointer whitespace-nowrap">
+              🎙️ Upload Voice Order
+              <input
+                type="file"
+                className="hidden"
+                accept="audio/*"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleDukanVoiceUpload(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+        </div>
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
           <div className="md:col-span-6">
             <input className="w-full px-3 py-2 text-sm tazko-input" value={orderText} onChange={(e) => setOrderText(e.target.value)} placeholder="e.g. Do kilo aata, ek kilo chawal aur teen litre oil" />

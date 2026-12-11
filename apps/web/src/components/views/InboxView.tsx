@@ -1,5 +1,6 @@
 'use client';
 
+import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
 import { API_URL, apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -52,13 +53,24 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
   const [composerMode, setComposerMode] = useState<'OUTBOUND' | 'NOTE'>('OUTBOUND');
   const [sending, setSending] = useState(false);
   const [toneWarning, setToneWarning] = useState<{ reason?: string; suggestedRewrite?: string } | null>(null);
-  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [translations, setTranslations] = useState<Record<string, { text: string; model?: string; mode?: string }>>({});
   const [uploading, setUploading] = useState(false);
+  const [uploadStatusMsg, setUploadStatusMsg] = useState<string | null>(null);
+  const [drafting, setDrafting] = useState(false);
+  const [lastDraftMeta, setLastDraftMeta] = useState<{ mode: string; provider: string; model?: string; latencyMs?: number } | null>(null);
   const [extractedPreview, setExtractedPreview] = useState<{
     matchedItems: Array<{ rateListItemId: string; name: string; unit: string; quantity: string; unitPrice: string; lineTotal: string }>;
     unmatchedSegments: string[];
     subtotal: string;
   } | null>(null);
+
+  const { data: aiHealth } = useQuery({
+    queryKey: ['ai-health', workspace.id],
+    queryFn: () =>
+      apiFetch<AiHealthSnapshot>(`/api/v1/workspaces/${workspace.id}/ai/health`, { workspaceId: workspace.id }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
 
   const { data: listData } = useQuery({
     queryKey: ['conversations', workspace.id, search, statusFilter, unreadOnly],
@@ -152,12 +164,25 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
   async function handleFileUpload(file: File) {
     if (!activeConv) return;
     setUploading(true);
+    const isAudio = file.type.startsWith('audio/');
+    const isImage = file.type.startsWith('image/');
+    setUploadStatusMsg(
+      workspace.mode === 'DUKAN'
+        ? isAudio
+          ? '🎙️ Listening to voice note...'
+          : isImage
+            ? '🧾 Reading your bill...'
+            : '📎 Uploading file...'
+        : isAudio
+          ? 'Transcribing voice note...'
+          : isImage
+            ? 'Running Vision OCR...'
+            : 'Uploading attachment...',
+    );
     try {
       const form = new FormData();
       form.append('file', file);
       const token = window.localStorage.getItem('tazko_token');
-      const isAudio = file.type.startsWith('audio/');
-      const isImage = file.type.startsWith('image/');
       const endpoint = isAudio
         ? `${API_URL}/api/v1/workspaces/${workspace.id}/ai/transcribe?conversationId=${activeConv.id}`
         : isImage
@@ -197,12 +222,19 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
       if (json.orderSuggestion?.matchedItems?.length) {
         setExtractedPreview(json.orderSuggestion);
       }
-      showToast(json.warning ? `Uploaded (${json.warning})` : `Uploaded ${file.name} securely!`);
+      showToast(
+        json.warning
+          ? `Uploaded (${json.warning})`
+          : workspace.mode === 'DUKAN' && json.orderSuggestion?.matchedItems?.length
+            ? 'Please review extracted items on the right!'
+            : `Uploaded ${file.name} (${json.model ? `via ${json.model}` : 'stored'})!`,
+      );
       void qc.invalidateQueries({ queryKey: ['conversation', workspace.id, activeConv.id] });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'File upload failed');
     } finally {
       setUploading(false);
+      setUploadStatusMsg(null);
     }
   }
 
@@ -233,18 +265,23 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
   }
 
   async function handleAiDraft() {
-    if (!activeConv) return;
+    if (!activeConv || drafting) return;
+    setDrafting(true);
     try {
-      const res = await apiFetch<{ draft: string; mode: string; ragCitations?: Array<{ title: string }> }>(
+      const res = await apiFetch<{ draft: string; mode: string; provider: string; model?: string; latencyMs?: number; ragCitations?: Array<{ title: string }> }>(
         `/api/v1/workspaces/${workspace.id}/ai/conversations/${activeConv.id}/draft`,
         { method: 'POST', workspaceId: workspace.id, body: { lang: language } },
       );
       setComposerMode('OUTBOUND');
       setComposerText(res.draft);
+      setLastDraftMeta({ mode: res.mode, provider: res.provider, model: res.model, latencyMs: res.latencyMs });
       const cite = res.ragCitations?.length ? ` (cited KB: ${res.ragCitations.map((c) => c.title).join(', ')})` : '';
-      showToast(res.mode === 'live' ? `AI Draft ready${cite}` : `Draft ready (deterministic fallback)${cite}`);
+      showToast(res.mode === 'live' ? `Real AI Draft via ${res.model ?? res.provider}${cite}` : `Draft ready (deterministic fallback)${cite}`);
+      void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'AI Draft blocked');
+    } finally {
+      setDrafting(false);
     }
   }
 
@@ -261,11 +298,11 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
 
   async function handleTranslate(msgId: string) {
     try {
-      const res = await apiFetch<{ translatedText: string }>(
+      const res = await apiFetch<{ translatedText: string; model?: string; mode?: string }>(
         `/api/v1/workspaces/${workspace.id}/ai/messages/${msgId}/translate`,
         { method: 'POST', workspaceId: workspace.id, body: { targetLang: language } },
       );
-      setTranslations((prev) => ({ ...prev, [msgId]: res.translatedText }));
+      setTranslations((prev) => ({ ...prev, [msgId]: { text: res.translatedText, model: res.model, mode: res.mode } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Translation blocked');
     }
@@ -511,7 +548,12 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                       )}
                       {translations[m.id] && (
                         <div className="mt-1.5 pt-1.5 border-t border-black/10 text-xs font-medium text-indigo-700">
-                          🌐 {translations[m.id]}
+                          <div>🌐 {translations[m.id]!.text}</div>
+                          {translations[m.id]!.model && (
+                            <div className="text-[10px] opacity-70 font-mono mt-0.5">
+                              {translations[m.id]!.mode === 'live' ? `Real AI (${translations[m.id]!.model})` : 'Fallback'}
+                            </div>
+                          )}
                         </div>
                       )}
                       <div className="flex gap-3 mt-1.5">
@@ -562,8 +604,8 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                   <button type="button" onClick={() => setComposerMode('NOTE')} className={`px-2.5 py-1 rounded-lg text-xs font-bold ${composerMode === 'NOTE' ? 'bg-amber-400 text-amber-950' : 'bg-slate-100 text-slate-700'}`}>
                     🔒 Note
                   </button>
-                  <label className="px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 cursor-pointer hover:bg-slate-200">
-                    {uploading ? 'Uploading...' : '📎 Audio / Image / File'}
+                  <label className="px-2.5 py-1 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 cursor-pointer hover:bg-slate-200 whitespace-nowrap">
+                    {uploading ? (uploadStatusMsg ?? 'Processing...') : '📎 Audio / Image / File'}
                     <input
                       type="file"
                       className="hidden"
@@ -592,11 +634,24 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                       ))}
                     </select>
                   )}
-                  <button type="button" onClick={handleAiDraft} className="px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100">
-                    ✨ AI Draft
+                  <button
+                    type="button"
+                    disabled={drafting || activeConv.aiFirewallLocked || !workspace.aiEnabled}
+                    onClick={handleAiDraft}
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {drafting ? 'Drafting...' : '✨ AI Draft'}
                   </button>
                 </div>
               </div>
+              {lastDraftMeta && (
+                <div className="text-[10px] flex items-center justify-between px-2 py-1 rounded-lg bg-indigo-50/70 text-indigo-900">
+                  <span>
+                    Last Draft: <strong>{lastDraftMeta.mode === 'live' ? `Real AI (${lastDraftMeta.provider}/${lastDraftMeta.model})` : 'Deterministic Fallback'}</strong>
+                  </span>
+                  {lastDraftMeta.latencyMs != null && <span className="font-mono">{lastDraftMeta.latencyMs}ms</span>}
+                </div>
+              )}
 
               <div className="flex gap-2">
                 <textarea
@@ -644,6 +699,41 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
             {activeConv.aiFirewallLocked && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
                 🔒 <strong>AI Firewall Active:</strong> Server blocks drafts, summaries, translations, transcription & OCR for this chat.
+              </div>
+            )}
+
+            {/* Compact Inbox AI Capability Status */}
+            {aiHealth && !activeConv.aiFirewallLocked && (
+              <div className="p-3 rounded-xl border space-y-1.5 text-[11px]" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                <div className="font-bold flex items-center justify-between">
+                  <span>{workspace.mode === 'DUKAN' ? '🤖 Shop AI Helper' : '🤖 Inbox AI Capabilities'}</span>
+                  <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    {workspace.mode === 'DUKAN'
+                      ? aiHealth.overallStatus === 'AI_ACTIVE' || aiHealth.overallStatus === 'AI_PARTIALLY_ACTIVE'
+                        ? 'AI Ready'
+                        : 'AI Temporarily Unavailable'
+                      : aiHealth.providerDisplayName}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {aiHealth.capabilities
+                    .filter((c) => c.capability !== 'embeddings')
+                    .map((c) => (
+                      <span
+                        key={c.capability}
+                        className={`px-1.5 py-0.5 rounded font-semibold text-[10px] ${
+                          c.status === 'PASSED'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : c.status === 'FAILED'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {c.capability === 'text' ? 'Draft' : c.capability === 'structuredJson' ? 'Extract' : c.capability === 'translation' ? 'Translate' : c.capability === 'vision' ? 'OCR' : 'Voice'}{' '}
+                        {c.status === 'PASSED' ? '✓' : c.status === 'FAILED' ? '✕' : '•'}
+                      </span>
+                    ))}
+                </div>
               </div>
             )}
 

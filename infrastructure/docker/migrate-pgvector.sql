@@ -1,7 +1,9 @@
 -- TAZKO Native pgvector Migration (PostgreSQL 16+ with pgvector)
--- Uses an un-dimensioned `vector` column so 64d (local deterministic), 768d (Gemini),
--- and 1536d (OpenAI) embeddings store cleanly without dimension collision, plus
--- dimension-specific HNSW indexes for fast cosine similarity search.
+-- Uses an un-dimensioned `vector` column so 64d (local deterministic), 768d (Gemini MRL),
+-- 1536d (OpenAI / Gemini MRL), and 3072d (full Gemini / OpenAI-large) embeddings store cleanly
+-- without arbitrary vector truncation or padding.
+-- Partial HNSW indexes cover <= 2000d vectors (64d, 768d, 1536d); larger dimensions (e.g. 3072d)
+-- use exact cosine distance scan scoped by workspaceId + embeddingProvider + embeddingModel + embeddingDims.
 
 DO $$
 BEGIN
@@ -9,8 +11,9 @@ BEGIN
     CREATE EXTENSION IF NOT EXISTS vector;
     ALTER TABLE "KnowledgeChunk"
       ADD COLUMN IF NOT EXISTS "embeddingVector" vector,
-      ADD COLUMN IF NOT EXISTS "embeddingModel" TEXT DEFAULT 'deterministic-64d',
-      ADD COLUMN IF NOT EXISTS "embeddingDims" INTEGER DEFAULT 64;
+      ADD COLUMN IF NOT EXISTS "embeddingProvider" TEXT,
+      ADD COLUMN IF NOT EXISTS "embeddingModel" TEXT,
+      ADD COLUMN IF NOT EXISTS "embeddingDims" INTEGER;
 
     CREATE INDEX IF NOT EXISTS "idx_kc_vec_64_hnsw"
       ON "KnowledgeChunk" USING hnsw (("embeddingVector"::vector(64)) vector_cosine_ops)
@@ -25,7 +28,8 @@ BEGIN
       WHERE "embeddingDims" = 1536;
   ELSE
     ALTER TABLE "KnowledgeChunk"
-      ADD COLUMN IF NOT EXISTS "embeddingModel" TEXT DEFAULT 'deterministic-64d',
-      ADD COLUMN IF NOT EXISTS "embeddingDims" INTEGER DEFAULT 64;
+      ADD COLUMN IF NOT EXISTS "embeddingProvider" TEXT,
+      ADD COLUMN IF NOT EXISTS "embeddingModel" TEXT,
+      ADD COLUMN IF NOT EXISTS "embeddingDims" INTEGER;
   END IF;
 END $$;
