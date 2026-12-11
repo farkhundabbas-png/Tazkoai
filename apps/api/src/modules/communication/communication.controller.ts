@@ -606,6 +606,12 @@ export class CommunicationController {
           : {}),
       },
     });
+    if (materialChange) {
+      await this.prisma.voiceApprovalChallenge.updateMany({
+        where: { actionId, status: 'ACTIVE' },
+        data: { status: 'INVALIDATED', invalidatedReason: 'Draft edited after challenge creation' },
+      });
+    }
     return { action: updated, approvalInvalidated: Boolean(materialChange && existing.status === 'APPROVED') };
   }
 
@@ -708,6 +714,10 @@ export class CommunicationController {
     const updated = await this.prisma.communicationActionItem.update({
       where: { id: actionId },
       data: { status: 'CANCELLED' },
+    });
+    await this.prisma.voiceApprovalChallenge.updateMany({
+      where: { actionId, status: 'ACTIVE' },
+      data: { status: 'INVALIDATED', invalidatedReason: 'Draft cancelled' },
     });
     return { action: updated };
   }

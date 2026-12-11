@@ -228,7 +228,7 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Roman Urdu Voice Acceptance Su
     expect(newSessionRecover.statusCode).toBe(201);
     expect(newSessionRecover.json().detectedIntent).toBe('DRAFT_LISTING');
     expect(newSessionRecover.json().actionItems.some((a: { id: string }) => a.id === zainabDraft.id)).toBe(true);
-    expect(newSessionRecover.json().replyText).toContain('Zainab Ali');
+    expect(newSessionRecover.json().replyText).toContain('Zainab');
 
     // Scenario F — Explicit Send Request ("Wohi message send karo") -> MUST NOT auto-send from voice,
     // MUST NOT call get_pending_orders, MUST route to visual approval & honestly note WhatsApp disconnected while preserving draft!

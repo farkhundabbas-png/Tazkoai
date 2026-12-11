@@ -160,10 +160,23 @@ export function buildCleanSessionUpdate(params: {
 }
 
 /**
- * Verbatim Out-of-Band Speaker Command (`conversation: 'none'`), correlated by `metadata.turn_id`.
+ * Natural Verbatim Out-of-Band Speaker Command (`conversation: 'none'`), correlated by `metadata.turn_id`.
+ * Guides natural human prosody and smooth Urdu+English code-switching while strictly forbidding
+ * the realtime speaker from adding, translating, or rewriting any grounded facts or draft content!
  */
-export function buildVerbatimSpeakCommand(answer: string, turnId: string): Record<string, unknown> {
+export function buildVerbatimSpeakCommand(
+  answer: string,
+  turnId: string,
+  style: 'NATURAL_FRIENDLY' | 'PROFESSIONAL' | 'EXECUTIVE' = 'NATURAL_FRIENDLY',
+): Record<string, unknown> {
   const text = answer.trim();
+  const toneCue =
+    style === 'EXECUTIVE'
+      ? 'Speak in a calm, crisp, executive tone at a natural steady pace.'
+      : style === 'PROFESSIONAL'
+        ? 'Speak in a polite, warm, professional tone with clear pronunciation.'
+        : 'Speak in a warm, natural, conversational human tone — like a helpful personal assistant on a call, never robotic.';
+
   return {
     type: 'response.create',
     response: {
@@ -178,9 +191,8 @@ export function buildVerbatimSpeakCommand(answer: string, turnId: string): Recor
         },
       ],
       instructions:
-        'Read the supplied message aloud to the user, exactly as written. ' +
-        'Do not add, remove, summarise, translate, answer or comment on it. ' +
-        'Speak only those words.',
+        `${toneCue} Pronounce Urdu words and common English words (like WhatsApp, email, draft, message) smoothly and naturally. ` +
+        'Read ONLY the supplied message aloud verbatim — do not add, remove, summarise, translate, answer, or comment on it.',
     },
   };
 }

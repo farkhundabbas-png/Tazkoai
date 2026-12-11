@@ -90,6 +90,21 @@ interface UserVoicePrefs {
   autoDetect: boolean;
   codeSwitchingEnabled: boolean;
   preferredVoice: string;
+  assistantStyle: 'NATURAL_FRIENDLY' | 'PROFESSIONAL' | 'EXECUTIVE';
+  responseVerbosity: 'CONCISE' | 'BALANCED' | 'DETAILED';
+  speakingSpeed: number;
+  approvalMode: 'VISUAL_ONLY' | 'VOICE_SCOPED' | 'BOTH';
+  voiceProviderPreference: 'AUTO' | 'AZURE_OPENAI' | 'GEMINI';
+}
+
+interface ActiveVoiceChallenge {
+  id: string;
+  actionId: string;
+  recipientName: string;
+  channel: string;
+  draftVersion: number;
+  expiresAt: string;
+  confirmationHint: string;
 }
 
 interface VoiceDiagnosticRow {
@@ -124,6 +139,7 @@ interface VoiceCapabilitiesResponse {
   availableTools: Array<{ name: string; kind: string; description: string }>;
   pendingActions: ProposedActionItem[];
   pendingDrafts?: CommDraftActionItem[];
+  activeChallenge?: ActiveVoiceChallenge | null;
   preferences?: UserVoicePrefs;
 }
 
@@ -142,7 +158,7 @@ export function VoiceAssistantModal({
   const langMeta = getLanguageByCode(language);
 
   const [voiceState, setVoiceState] = useState<VoiceState>('Ready');
-  const [selectedVoice, setSelectedVoice] = useState('alloy');
+  const [selectedVoice, setSelectedVoice] = useState('coral');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [engineMode, setEngineMode] = useState<'IDLE' | 'REALTIME_WEBRTC' | 'FALLBACK_PIPELINE'>('IDLE');
   const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
@@ -154,6 +170,7 @@ export function VoiceAssistantModal({
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [proposedActions, setProposedActions] = useState<ProposedActionItem[]>([]);
   const [commActionItems, setCommActionItems] = useState<CommDraftActionItem[]>([]);
+  const [activeChallenge, setActiveChallenge] = useState<ActiveVoiceChallenge | null>(null);
   const [nextSuggestions, setNextSuggestions] = useState<NextActionSuggestion[]>([]);
   const [assistantMode, setAssistantMode] = useState<'SIMPLE' | 'ADVANCED'>(isDukan ? 'SIMPLE' : 'ADVANCED');
   const [resolvingActionId, setResolvingActionId] = useState<string | null>(null);
@@ -167,9 +184,14 @@ export function VoiceAssistantModal({
     aiResponseLanguage: 'ur-Latn',
     aiSpokenLanguage: 'ur',
     outboundLanguage: 'MATCH_RECIPIENT',
-    autoDetect: true,
+    autoDetect: false,
     codeSwitchingEnabled: true,
-    preferredVoice: 'alloy',
+    preferredVoice: 'coral',
+    assistantStyle: 'NATURAL_FRIENDLY',
+    responseVerbosity: 'CONCISE',
+    speakingSpeed: 1.0,
+    approvalMode: 'VISUAL_ONLY',
+    voiceProviderPreference: 'AZURE_OPENAI',
   });
   const turnTrackerRef = useRef<VoiceTurnTracker>(new VoiceTurnTracker());
   const activeFetchAbortRef = useRef<AbortController | null>(null);
@@ -205,26 +227,20 @@ export function VoiceAssistantModal({
     else if (voiceState === 'AI disabled' || voiceState === 'Budget exceeded') setVoiceState('Ready');
     if (caps.preferences) {
       setVoicePrefs(caps.preferences);
-      setSelectedVoice(caps.preferences.preferredVoice || 'alloy');
+      setSelectedVoice(caps.preferences.preferredVoice || 'coral');
     }
-    if (caps.pendingDrafts?.length) {
-      setCommActionItems((prev) => {
-        const map = new Map(prev.map((a) => [a.id, a]));
-        for (const d of caps.pendingDrafts!) map.set(d.id, d);
-        return Array.from(map.values());
-      });
+    setActiveChallenge(caps.activeChallenge ?? null);
+    if (caps.pendingDrafts) {
+      setCommActionItems(caps.pendingDrafts);
     }
-    if (caps.pendingActions?.length) {
-      setProposedActions((prev) => {
-        const existingIds = new Set(prev.map((a) => a.id));
-        const merged = [...prev];
-        for (const a of caps.pendingActions) {
-          if (!existingIds.has(a.id)) merged.push(a);
-        }
-        return merged;
-      });
-    }
+    setProposedActions(caps.pendingActions ?? []);
   }, [caps, voiceState]);
+
+  useEffect(() => {
+    if (open) {
+      void qc.invalidateQueries({ queryKey: ['voice-caps', workspace.id] });
+    }
+  }, [open, qc, workspace.id]);
 
   // Session timer
   useEffect(() => {
@@ -363,7 +379,7 @@ export function VoiceAssistantModal({
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = language === 'urdu_script' || language === 'ur' ? 'ur-PK' : language === 'ar' ? 'ar-SA' : 'en-US';
-      utter.rate = 1.0;
+      utter.rate = voicePrefs.speakingSpeed || 1.0;
       utter.onend = () => {
         assistantSpeakingRef.current = false;
         lastAssistantStoppedAtRef.current = Date.now();
@@ -468,6 +484,8 @@ export function VoiceAssistantModal({
         detectedIntent?: string;
         preferences?: UserVoicePrefs;
         duplicateIgnored?: boolean;
+        spokenResponse?: string;
+        displayResponse?: string;
         replyText: string;
         provider: string;
         model: string;
@@ -477,6 +495,7 @@ export function VoiceAssistantModal({
         actionItems?: CommDraftActionItem[];
         visualCards?: VisualSourceCard[];
         nextActionSuggestions?: NextActionSuggestion[];
+        activeChallenge?: ActiveVoiceChallenge | null;
         warning?: string;
       }>(`/api/v1/workspaces/${workspace.id}/voice/turn`, {
         method: 'POST',
@@ -513,13 +532,16 @@ export function VoiceAssistantModal({
         setVoicePrefs(res.preferences);
       }
       if (res.sessionId && !sessionId) setSessionId(res.sessionId);
+      const displayText = res.displayResponse || res.replyText;
+      const spokenText = (res.spokenResponse || res.replyText || '').trim();
+      setActiveChallenge(res.activeChallenge ?? null);
       setActiveProviderLabel(`${res.provider} / ${res.model}`);
       setTranscript((prev) => [
         ...prev,
         {
           id: `a_${turnId}`,
           role: 'assistant',
-          text: res.replyText,
+          text: displayText,
           provider: res.provider,
           model: res.model,
           tools: res.toolsExecuted.map((t) => t.toolName),
@@ -545,15 +567,17 @@ export function VoiceAssistantModal({
       if (!turnTrackerRef.current.canSpeak(turnId)) {
         return;
       }
-      if (dcRef.current && dcRef.current.readyState === 'open' && res.replyText.trim()) {
-        lastAssistantSpokenTextRef.current = res.replyText.trim();
+      if (dcRef.current && dcRef.current.readyState === 'open' && spokenText) {
+        lastAssistantSpokenTextRef.current = spokenText;
         assistantSpeakingRef.current = true;
         turnTrackerRef.current.markSpeechRequested(turnId);
-        dcRef.current.send(JSON.stringify(buildVerbatimSpeakCommand(res.replyText.trim(), turnId)));
+        dcRef.current.send(
+          JSON.stringify(buildVerbatimSpeakCommand(spokenText, turnId, voicePrefs.assistantStyle)),
+        );
         setVoiceState('Speaking');
-      } else if (res.replyText.trim()) {
+      } else if (spokenText) {
         turnTrackerRef.current.markSpeechRequested(turnId);
-        await speakReply(res.replyText, turnId);
+        await speakReply(spokenText, turnId);
       } else {
         turnTrackerRef.current.markComplete(turnId);
         setVoiceState(engineMode === 'REALTIME_WEBRTC' ? 'Listening' : 'Ready');
@@ -1073,14 +1097,32 @@ export function VoiceAssistantModal({
               aria-label="Voice style"
               className="px-2 py-1 text-xs tazko-input"
               value={selectedVoice}
-              onChange={(e) => setSelectedVoice(e.target.value)}
+              onChange={(e) => {
+                setSelectedVoice(e.target.value);
+                void saveVoicePrefs({ preferredVoice: e.target.value });
+              }}
             >
-              {(caps?.supportedVoices ?? ['alloy', 'coral', 'echo', 'sage', 'shimmer', 'verse']).map((v) => (
+              {(caps?.supportedVoices ?? ['coral', 'alloy', 'ash', 'ballad', 'echo', 'sage', 'shimmer', 'verse']).map((v) => (
                 <option key={v} value={v}>
                   🔊 {v}
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              onClick={() =>
+                void speakReply(
+                  voicePrefs.aiResponseLanguage === 'en'
+                    ? 'Hello! I am TAZKO, your personal assistant. How can I help you today?'
+                    : 'Assalam-o-Alaikum! Main TAZKO hoon. Aaj aapki kya madad kar sakta hoon?',
+                )
+              }
+              className="px-2 py-1 rounded-lg border text-[11px] font-bold whitespace-nowrap"
+              style={{ borderColor: 'var(--border-subtle)' }}
+              title="Preview selected assistant voice"
+            >
+              ▶ Preview
+            </button>
             <button type="button" onClick={onClose} className="px-2 py-1 text-sm font-bold" aria-label="Close voice assistant">
               ✕
             </button>
@@ -1191,6 +1233,51 @@ export function VoiceAssistantModal({
                   Auto Detect
                 </label>
               </div>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">Voice Sending Approval Mode</span>
+                <select
+                  data-testid="select-approval-mode"
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.approvalMode}
+                  onChange={(e) =>
+                    void saveVoicePrefs({ approvalMode: e.target.value as UserVoicePrefs['approvalMode'] })
+                  }
+                >
+                  <option value="VISUAL_ONLY">Visual Confirm Only (Default)</option>
+                  <option value="VOICE_SCOPED">Secure Hands-Free Voice Confirm</option>
+                  <option value="BOTH">Both Visual &amp; Scoped Voice</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">Conversational Style</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.assistantStyle}
+                  onChange={(e) =>
+                    void saveVoicePrefs({ assistantStyle: e.target.value as UserVoicePrefs['assistantStyle'] })
+                  }
+                >
+                  <option value="NATURAL_FRIENDLY">Natural &amp; Friendly</option>
+                  <option value="PROFESSIONAL">Professional</option>
+                  <option value="EXECUTIVE">Executive Concise</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">Voice Brain Provider</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.voiceProviderPreference}
+                  onChange={(e) =>
+                    void saveVoicePrefs({
+                      voiceProviderPreference: e.target.value as UserVoicePrefs['voiceProviderPreference'],
+                    })
+                  }
+                >
+                  <option value="AZURE_OPENAI">Azure OpenAI (Consistent Chat + Drafts)</option>
+                  <option value="GEMINI">Google Gemini</option>
+                  <option value="AUTO">Auto (Primary Workspace AI)</option>
+                </select>
+              </label>
             </div>
           </div>
         )}
@@ -1370,6 +1457,18 @@ export function VoiceAssistantModal({
                 style={item.role === 'assistant' ? { background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' } : undefined}
               >
                 <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+                {item.role === 'user' && (
+                  <div className="mt-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setTextInput(item.text)}
+                      className="text-[10px] opacity-80 hover:opacity-100 underline"
+                      title="Correct transcript and resend"
+                    >
+                      ✎ Correct
+                    </button>
+                  </div>
+                )}
                 {(item.model || (item.tools && item.tools.length > 0)) && (
                   <div className="mt-1.5 pt-1 border-t border-black/10 text-[10px] opacity-75 flex flex-wrap gap-1.5 font-mono">
                     {item.model && <span>{item.provider}/{item.model}</span>}
@@ -1428,6 +1527,24 @@ export function VoiceAssistantModal({
                   ✨ {s.label}
                 </button>
               ))}
+            </div>
+          )}
+
+          {/* Active Scoped Hands-Free Voice Confirmation Banner */}
+          {activeChallenge && (
+            <div
+              data-testid="active-voice-challenge-banner"
+              className="p-3 rounded-2xl border-2 border-emerald-400 bg-emerald-50/90 text-emerald-950 text-xs flex flex-wrap items-center justify-between gap-2"
+            >
+              <div>
+                <div className="font-extrabold">🎙️ Secure Hands-Free Confirmation Active ({activeChallenge.channel})</div>
+                <div className="mt-0.5">
+                  To send to <strong>{activeChallenge.recipientName}</strong>, say:{' '}
+                  <span className="font-mono font-bold bg-white/80 px-1.5 py-0.5 rounded">
+                    &ldquo;{activeChallenge.confirmationHint}&rdquo;
+                  </span>
+                </div>
+              </div>
             </div>
           )}
 

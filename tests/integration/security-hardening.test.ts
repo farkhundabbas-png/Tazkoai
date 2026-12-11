@@ -602,12 +602,28 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     expect(ambigTool.json().result.ok).toBe(false);
     expect(ambigTool.json().result.error).toContain('Ambiguous customer');
 
-    // Exact customer creates PENDING_CONFIRMATION proposal; cross-tenant confirm blocked (403); owner confirm executes idempotently!
-    const exactTool = await app.inject({
+    // Legacy messaging bypass via /voice/actions/:id/confirm MUST be blocked (403) so outbound messages only use canonical Action Queue / scoped approval!
+    const exactWaTool = await app.inject({
       method: 'POST',
       url: `/api/v1/workspaces/${wsA}/voice/tools/execute`,
       headers: { authorization: `Bearer ${tokenA}` },
       payload: { toolName: 'prepare_whatsapp_message', arguments: { customerQuery: 'Ali Khan', message: 'Your order is ready' } },
+    });
+    expect(exactWaTool.statusCode).toBe(201);
+    const waActionId = exactWaTool.json().result.proposedAction.id as string;
+    const legacyBypass = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/actions/${waActionId}/confirm`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(legacyBypass.statusCode).toBe(403);
+
+    // Non-messaging proposal (`create_follow_up_reminder`): cross-tenant confirm blocked (403); owner confirm executes idempotently!
+    const exactTool = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/tools/execute`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { toolName: 'create_follow_up_reminder', arguments: { customerQuery: 'Ali Khan', summary: 'Follow up on quotation tomorrow' } },
     });
     expect(exactTool.statusCode).toBe(201);
     expect(exactTool.json().result.ok).toBe(true);

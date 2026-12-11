@@ -1155,19 +1155,47 @@ model DailyBriefingPreference {
 }
 
 model UserVoicePreference {
-  id                   String   @id @default(cuid())
-  userId               String   @unique
-  spokenLanguage       String   @default("ur")
-  transcriptLanguage   String   @default("ur-Latn")
-  transcriptScript     String   @default("ROMAN_URDU") // ROMAN_URDU | URDU_SCRIPT | ENGLISH | HINDI_SCRIPT | ORIGINAL
-  aiResponseLanguage   String   @default("ur-Latn")
-  aiSpokenLanguage     String   @default("ur")
-  outboundLanguage     String   @default("MATCH_RECIPIENT")
-  autoDetect           Boolean  @default(true)
-  codeSwitchingEnabled Boolean  @default(true)
-  preferredVoice       String   @default("alloy")
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  id                      String   @id @default(cuid())
+  userId                  String   @unique
+  spokenLanguage          String   @default("ur")
+  transcriptLanguage      String   @default("ur-Latn")
+  transcriptScript        String   @default("ROMAN_URDU") // ROMAN_URDU | URDU_SCRIPT | ENGLISH | HINDI_SCRIPT | ORIGINAL
+  aiResponseLanguage      String   @default("ur-Latn")
+  aiSpokenLanguage        String   @default("ur")
+  outboundLanguage        String   @default("MATCH_RECIPIENT")
+  autoDetect              Boolean  @default(false)
+  codeSwitchingEnabled    Boolean  @default(true)
+  preferredVoice          String   @default("coral")
+  assistantStyle          String   @default("NATURAL_FRIENDLY") // NATURAL_FRIENDLY | PROFESSIONAL | EXECUTIVE
+  responseVerbosity       String   @default("CONCISE") // CONCISE | BALANCED | DETAILED
+  speakingSpeed           Float    @default(1.0)
+  approvalMode            String   @default("VISUAL_ONLY") // VISUAL_ONLY | VOICE_SCOPED | BOTH
+  voiceProviderPreference String   @default("AZURE_OPENAI") // AUTO | AZURE_OPENAI | GEMINI
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+}
+
+model VoiceApprovalChallenge {
+  id                String    @id @default(cuid())
+  workspaceId       String
+  userId            String
+  sessionId         String
+  actionId          String
+  draftVersion      Int
+  recipientName     String
+  recipientAddress  String
+  channel           String
+  accountId         String?
+  contentHash       String
+  nonce             String    @unique
+  status            String    @default("ACTIVE") // ACTIVE | CONSUMED | INVALIDATED | EXPIRED
+  invalidatedReason String?
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  consumedAt        DateTime?
+
+  @@index([workspaceId, userId, sessionId, status])
+  @@index([actionId, status])
 }
 
 model VoiceTurnDiagnostic {

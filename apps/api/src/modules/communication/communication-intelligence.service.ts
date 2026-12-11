@@ -277,6 +277,8 @@ export class CommunicationIntelligenceService {
     explicitTone?: string;
     explicitLength?: string;
     explicitLanguage?: string;
+    /** Optional authorized provider configs from an active voice session for consistent model routing. */
+    preferredProviderConfigs?: AiProviderConfig[];
   }): Promise<GeneratedChannelDraft> {
     const ws = await this.prisma.workspace.findUnique({ where: { id: params.workspaceId } });
     if (!ws?.aiEnabled) {
@@ -306,7 +308,10 @@ export class CommunicationIntelligenceService {
       missingInfoWarnings.push('Attachment referenced in draft — remember to verify the file is attached before sending.');
     }
 
-    const providerConfigs = await this.resolveWorkspaceProviderConfigs(params.workspaceId);
+    const providerConfigs =
+      params.preferredProviderConfigs && params.preferredProviderConfigs.length > 0
+        ? params.preferredProviderConfigs
+        : await this.resolveWorkspaceProviderConfigs(params.workspaceId);
     const recip = params.recipientName || params.recipientIdentifier || 'there';
 
     const channelRules = isEmail
@@ -400,9 +405,10 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
   }
 
   /**
-   * Deterministic cross-platform incoming message counts + explicit connection & demo-data status.
-   * Never reports "no emails received" when no email account is connected!
-   * Distinguishes total received messages vs unread conversations vs demo/sandbox data.
+   * Deterministic cross-platform incoming/outgoing counts + explicit connection & demo-data status.
+   * - Strictly separates INBOUND customer messages from OUTBOUND replies, internal NOTEs, and unsent drafts!
+   * - Computes Today (in user's configured timezone) vs Last 7 Days independently.
+   * - Never reports "no emails received" when no email account is connected!
    */
   async getPlatformCoverageAndCounts(params: {
     workspaceId: string;
@@ -410,23 +416,47 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     role?: string;
     dateFrom?: Date;
   }) {
-    const since = params.dateFrom ?? new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const [ws, channelConns, allEmailAccounts, inboundMessages] = await Promise.all([
+    const [briefingPref, ws, channelConns, allEmailAccounts] = await Promise.all([
+      this.prisma.dailyBriefingPreference.findUnique({
+        where: { workspaceId_userId: { workspaceId: params.workspaceId, userId: params.userId } },
+        select: { timezone: true },
+      }),
       this.prisma.workspace.findUnique({ where: { id: params.workspaceId }, select: { isDemoSeeded: true, aiEnabled: true } }),
       this.prisma.channelConnection.findMany({ where: { workspaceId: params.workspaceId } }),
       this.prisma.communicationAccount.findMany({
         where: { workspaceId: params.workspaceId, provider: { in: ['GMAIL', 'OUTLOOK', 'IMAP_SMTP'] } },
       }),
-      this.prisma.message.findMany({
-        where: { workspaceId: params.workspaceId, direction: 'INBOUND', createdAt: { gte: since } },
-        select: { id: true, provider: true, conversationId: true },
-      }),
     ]);
+
+    const timezone = briefingPref?.timezone || 'Asia/Karachi';
+    const startOfToday = this.computeStartOfTodayInTimezone(timezone);
+    const since = params.dateFrom ?? new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
     const accessibleEmailAccounts = allEmailAccounts.filter((a) => this.canAccessAccount(a, params.userId, params.role));
     const accessibleIds = accessibleEmailAccounts.map((a) => a.id);
 
-    const [inboundEmailMessages, unreadConversations, pendingDrafts] = await Promise.all([
+    const [
+      inboundMessagesWindow,
+      inboundMessagesToday,
+      outgoingMessagesToday,
+      inboundEmailMessages,
+      inboundEmailsToday,
+      unreadConversations,
+      savedDraftsCount,
+      pendingApprovalsCount,
+    ] = await Promise.all([
+      this.prisma.message.findMany({
+        where: { workspaceId: params.workspaceId, direction: 'INBOUND', createdAt: { gte: since } },
+        select: { id: true, provider: true, conversationId: true, createdAt: true },
+      }),
+      this.prisma.message.findMany({
+        where: { workspaceId: params.workspaceId, direction: 'INBOUND', createdAt: { gte: startOfToday } },
+        select: { id: true, provider: true },
+      }),
+      this.prisma.message.findMany({
+        where: { workspaceId: params.workspaceId, direction: 'OUTBOUND', createdAt: { gte: startOfToday } },
+        select: { id: true, provider: true, deliveryStatus: true },
+      }),
       accessibleIds.length > 0
         ? this.prisma.emailMessage.findMany({
             where: {
@@ -438,19 +468,42 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
             include: { account: { select: { id: true, provider: true, displayName: true } } },
           })
         : Promise.resolve([]),
+      accessibleIds.length > 0
+        ? this.prisma.emailMessage.count({
+            where: {
+              workspaceId: params.workspaceId,
+              accountId: { in: accessibleIds },
+              direction: 'INBOUND',
+              receivedAt: { gte: startOfToday },
+            },
+          })
+        : Promise.resolve(0),
       this.prisma.conversation.findMany({
         where: { workspaceId: params.workspaceId, unreadCount: { gt: 0 }, aiFirewallLocked: false },
         select: { id: true, primaryChannel: true, unreadCount: true },
       }),
       this.prisma.communicationActionItem.count({
-        where: { workspaceId: params.workspaceId, userId: params.userId, status: { in: ['PENDING_REVIEW', 'APPROVED'] } },
+        where: { workspaceId: params.workspaceId, userId: params.userId, status: 'PENDING_REVIEW' },
+      }),
+      this.prisma.communicationActionItem.count({
+        where: { workspaceId: params.workspaceId, userId: params.userId, status: 'APPROVED' },
       }),
     ]);
 
     const msgCountByProvider: Record<string, number> = {};
-    for (const m of inboundMessages) {
+    for (const m of inboundMessagesWindow) {
       const k = String(m.provider);
       msgCountByProvider[k] = (msgCountByProvider[k] ?? 0) + 1;
+    }
+    const todayInByProvider: Record<string, number> = {};
+    for (const m of inboundMessagesToday) {
+      const k = String(m.provider);
+      todayInByProvider[k] = (todayInByProvider[k] ?? 0) + 1;
+    }
+    const todayOutByProvider: Record<string, number> = {};
+    for (const m of outgoingMessagesToday) {
+      const k = String(m.provider);
+      todayOutByProvider[k] = (todayOutByProvider[k] ?? 0) + 1;
     }
     const unreadByProvider: Record<string, number> = {};
     for (const c of unreadConversations) {
@@ -469,6 +522,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       platform: string;
       connectionStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED';
       incomingMessageCount: number;
+      incomingTodayCount: number;
+      outgoingTodayCount: number;
       unreadCount: number;
       isDemoData: boolean;
       detail: string;
@@ -477,31 +532,30 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     for (const p of ['WHATSAPP', 'TELEGRAM', 'WEBCHAT', 'MESSENGER', 'INSTAGRAM', 'SMS'] as const) {
       const conn = channelConns.find((c) => String(c.provider) === p);
       const count = msgCountByProvider[p] ?? 0;
+      const todayIn = todayInByProvider[p] ?? 0;
+      const todayOut = todayOutByProvider[p] ?? 0;
       const unread = unreadByProvider[p] ?? 0;
       const isSandbox = conn?.status === 'SANDBOX_MODE' || Boolean(conn?.sandboxMode);
       const isLiveConnected = conn?.status === 'CONNECTED' && !isSandbox;
-      const isDemoOnly = (isSandbox || (Boolean(ws?.isDemoSeeded) && count > 0 && !isLiveConnected));
-      const status = isLiveConnected
-        ? 'CONNECTED'
-        : isDemoOnly
-          ? 'DEMO_ONLY'
-          : 'NOT_CONNECTED';
+      const isDemoOnly = isSandbox || (Boolean(ws?.isDemoSeeded) && count > 0 && !isLiveConnected);
+      const status = isLiveConnected ? 'CONNECTED' : isDemoOnly ? 'DEMO_ONLY' : 'NOT_CONNECTED';
       platforms.push({
         platform: p,
         connectionStatus: status,
         incomingMessageCount: count,
+        incomingTodayCount: todayIn,
+        outgoingTodayCount: todayOut,
         unreadCount: unread,
         isDemoData: isDemoOnly,
         detail:
           status === 'CONNECTED'
-            ? `Connected — ${count} incoming message(s), ${unread} unread`
+            ? `Connected — ${todayIn} incoming today (${count} in last 7d), ${unread} unread`
             : status === 'DEMO_ONLY'
-              ? `Demo/Sandbox data only — ${count} demo message(s) (live account not connected)`
+              ? `Demo/test data only — ${todayIn} incoming today (${count} in last 7d), live account not connected`
               : 'Not connected',
       });
     }
 
-    // Email accounts coverage (Gmail, Outlook, IMAP/SMTP)
     const emailAccountsStatus = accessibleEmailAccounts.map((a) => {
       const count = emailCountByAccount[a.id] ?? 0;
       const connStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED' =
@@ -536,6 +590,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
           platform: ep,
           connectionStatus: 'NOT_CONNECTED',
           incomingMessageCount: 0,
+          incomingTodayCount: 0,
+          outgoingTodayCount: 0,
           unreadCount: 0,
           isDemoData: false,
           detail: `${ep} account not connected`,
@@ -559,6 +615,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
           platform: ep,
           connectionStatus: status,
           incomingMessageCount: total,
+          incomingTodayCount: inboundEmailsToday,
+          outgoingTodayCount: 0,
           unreadCount: total,
           isDemoData: anyDemo && !anyConnected,
           detail: `${matching.length} account(s) (${status}) — ${total} incoming email(s)`,
@@ -567,15 +625,167 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     }
 
     return {
-      totalIncomingMessages: inboundMessages.length + inboundEmailMessages.length,
-      totalIncomingChatMessages: inboundMessages.length,
+      timezone,
+      incomingMessagesToday: inboundMessagesToday.length + inboundEmailsToday,
+      outgoingMessagesToday: outgoingMessagesToday.length,
+      totalIncomingMessages: inboundMessagesWindow.length + inboundEmailMessages.length,
+      totalIncomingChatMessages: inboundMessagesWindow.length,
       totalIncomingEmails: inboundEmailMessages.length,
       totalUnreadMessages: unreadConversations.reduce((s, c) => s + c.unreadCount, 0),
-      pendingDraftsCount: pendingDrafts,
+      savedDraftsCount,
+      pendingApprovalsCount,
+      pendingDraftsCount: savedDraftsCount + pendingApprovalsCount,
+      connectedChannels: platforms.filter((p) => p.connectionStatus === 'CONNECTED').map((p) => p.platform),
+      demoOnlyChannels: platforms.filter((p) => p.connectionStatus === 'DEMO_ONLY').map((p) => p.platform),
+      disconnectedChannels: platforms.filter((p) => p.connectionStatus === 'NOT_CONNECTED').map((p) => p.platform),
+      syncFailedAccounts: emailAccountsStatus.filter((a) => a.connectionStatus === 'SYNC_FAILED').map((a) => a.displayName),
       hasConnectedEmailAccount: emailAccountsStatus.some((a) => a.connectionStatus === 'CONNECTED' || a.connectionStatus === 'SYNC_PENDING' || a.connectionStatus === 'DEMO_ONLY'),
       hasAnyConfiguredEmailAccount: emailAccountsStatus.length > 0,
       emailAccounts: emailAccountsStatus,
       platforms,
+    };
+  }
+
+  private computeStartOfTodayInTimezone(timezone: string): Date {
+    try {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now);
+      const y = Number(parts.find((p) => p.type === 'year')?.value ?? now.getUTCFullYear());
+      const m = Number(parts.find((p) => p.type === 'month')?.value ?? now.getUTCMonth() + 1);
+      const d = Number(parts.find((p) => p.type === 'day')?.value ?? now.getUTCDate());
+      // Compute exact offset at midnight in target timezone
+      const utcMidnight = new Date(Date.UTC(y, m - 1, d, 0, 0, 0));
+      const tzString = utcMidnight.toLocaleString('en-US', { timeZone: timezone });
+      const tzDate = new Date(tzString);
+      const offsetMs = tzDate.getTime() - utcMidnight.getTime();
+      return new Date(utcMidnight.getTime() - offsetMs);
+    } catch {
+      const fallback = new Date();
+      fallback.setHours(0, 0, 0, 0);
+      return fallback;
+    }
+  }
+
+  /**
+   * Independent Direction-Aware Conversation Inspector.
+   * Strictly separates:
+   * - Latest INBOUND customer message ("Zainab ka kya message aaya tha?")
+   * - Latest OUTBOUND reply ("Maine Zainab ko kya reply diya tha?") + simulated vs live status
+   * - Latest saved CommunicationActionItem draft ("Zainab wala draft kya tha?")
+   * - Internal notes count (NEVER mixed into incoming or outgoing!)
+   */
+  async getConversationDirectionalView(params: {
+    workspaceId: string;
+    userId: string;
+    conversationId?: string;
+    customerNameQuery?: string;
+  }) {
+    const conv = params.conversationId
+      ? await this.prisma.conversation.findFirst({
+          where: { id: params.conversationId, workspaceId: params.workspaceId, aiFirewallLocked: false },
+          include: { customer: true },
+        })
+      : params.customerNameQuery
+        ? await this.prisma.conversation.findFirst({
+            where: {
+              workspaceId: params.workspaceId,
+              aiFirewallLocked: false,
+              customer: { name: { contains: params.customerNameQuery, mode: 'insensitive' } },
+            },
+            include: { customer: true },
+            orderBy: { lastMessageAt: 'desc' },
+          })
+        : null;
+
+    if (!conv) return null;
+
+    const [inboundMsgs, outboundMsgs, notesCount, latestDraft, conn] = await Promise.all([
+      this.prisma.message.findMany({
+        where: { conversationId: conv.id, workspaceId: params.workspaceId, direction: 'INBOUND' },
+        orderBy: { createdAt: 'desc' },
+        take: 5,
+      }),
+      this.prisma.message.findMany({
+        where: { conversationId: conv.id, workspaceId: params.workspaceId, direction: 'OUTBOUND' },
+        orderBy: { createdAt: 'desc' },
+        take: 5,
+      }),
+      this.prisma.message.count({
+        where: { conversationId: conv.id, workspaceId: params.workspaceId, direction: 'NOTE' },
+      }),
+      this.prisma.communicationActionItem.findFirst({
+        where: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: { in: ['PENDING_REVIEW', 'APPROVED'] },
+          OR: [
+            { sourceConversationId: conv.id },
+            ...(conv.customer?.name ? [{ recipientName: { contains: conv.customer.name.replace(/\s*\[DEMO\]/i, '').trim(), mode: 'insensitive' as const } }] : []),
+          ],
+        },
+        orderBy: { updatedAt: 'desc' },
+      }),
+      this.prisma.channelConnection.findFirst({
+        where: { workspaceId: params.workspaceId, provider: conv.primaryChannel as never },
+      }),
+    ]);
+
+    const latestInbound = inboundMsgs[0] ?? null;
+    const latestOutbound = outboundMsgs[0] ?? null;
+    const channelIsSandbox = conn?.status === 'SANDBOX_MODE' || Boolean(conn?.sandboxMode) || !conn;
+    const hasUnansweredIncoming = Boolean(
+      latestInbound && (!latestOutbound || latestInbound.createdAt.getTime() > latestOutbound.createdAt.getTime()),
+    );
+
+    const history = [...inboundMsgs.slice(0, 4), ...outboundMsgs.slice(0, 4)]
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .slice(-6)
+      .map((m) => ({
+        id: m.id,
+        direction: m.direction === 'INBOUND' ? ('INCOMING' as const) : ('OUTGOING' as const),
+        body: m.body,
+        deliveryStatus: m.deliveryStatus,
+        isSimulated: m.direction === 'OUTBOUND' && channelIsSandbox,
+        createdAt: m.createdAt.toISOString(),
+      }));
+
+    return {
+      conversationId: conv.id,
+      customerId: conv.customerId,
+      customerName: conv.customer?.name ?? 'Customer',
+      customerPhone: conv.customer?.phone ?? null,
+      channel: String(conv.primaryChannel),
+      channelMode: conn?.status === 'CONNECTED' && !conn.sandboxMode ? 'LIVE' : channelIsSandbox ? 'SANDBOX_ONLY' : 'NOT_CONNECTED',
+      latestIncoming: latestInbound
+        ? { id: latestInbound.id, body: latestInbound.body, createdAt: latestInbound.createdAt.toISOString() }
+        : null,
+      latestOutgoing: latestOutbound
+        ? {
+            id: latestOutbound.id,
+            body: latestOutbound.body,
+            deliveryStatus: latestOutbound.deliveryStatus,
+            isSimulated: channelIsSandbox,
+            createdAt: latestOutbound.createdAt.toISOString(),
+          }
+        : null,
+      hasUnansweredIncoming,
+      latestSavedDraft: latestDraft
+        ? {
+            id: latestDraft.id,
+            subject: latestDraft.subject,
+            bodyPlain: latestDraft.bodyPlain,
+            version: latestDraft.version,
+            status: latestDraft.status,
+            updatedAt: latestDraft.updatedAt.toISOString(),
+          }
+        : null,
+      internalNotesCount: notesCount,
+      history,
     };
   }
 
@@ -618,7 +828,9 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         },
         include: {
           customer: { select: { id: true, name: true, phone: true } },
-          messages: { where: { direction: { in: ['INBOUND', 'OUTBOUND'] } }, orderBy: { createdAt: 'desc' }, take: 1 },
+          // CRITICAL DIRECTION FIX: Always fetch latest INBOUND customer message for briefing preview,
+          // NEVER confuse an outgoing reply or internal note with an incoming customer message!
+          messages: { where: { direction: 'INBOUND' }, orderBy: { createdAt: 'desc' }, take: 1 },
         },
         orderBy: { lastMessageAt: 'desc' },
         take: 40,

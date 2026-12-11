@@ -351,4 +351,175 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Authorization Safety & Regress
     });
     expect(expApprove.statusCode).toBe(403);
   });
+
+  it('DIRECTIONAL ACCURACY (17C), CROSS-PLATFORM COUNTS (17F), HANDS-FREE SCOPED VOICE SENDING (17D), LEGACY BYPASS BLOCK (17E) & SESSION-RESTART PERSISTENCE (17G)', async () => {
+    // Clear drafts left over from earlier test cases in this workspace so counts & single-draft assertions are clean
+    await prisma.communicationActionItem.updateMany({
+      where: { workspaceId: wsId, status: { in: ['PENDING_REVIEW', 'APPROVED'] } },
+      data: { status: 'CANCELLED' },
+    });
+
+    // 1. Seed mixed conversation for Zainab: INCOMING + OUTGOING + INTERNAL NOTE + SAVED DRAFT
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: zainabConvId,
+        provider: 'WHATSAPP',
+        direction: 'OUTBOUND',
+        body: 'Simulated old outgoing reply to Zainab.',
+        deliveryStatus: 'SENT',
+      },
+    });
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: zainabConvId,
+        provider: 'WHATSAPP',
+        direction: 'NOTE',
+        body: 'PRIVATE INTERNAL NOTE — NEVER EXPOSE AS CUSTOMER MESSAGE',
+        deliveryStatus: 'DELIVERED',
+      },
+    });
+
+    // 17C: Ask what message CAME FROM Zainab -> MUST return INCOMING ("Mera order kab tak deliver hoga?"), NOT outgoing or note!
+    const qIn = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Zainab wala message detail mein batao' },
+    });
+    expect(qIn.statusCode).toBe(201);
+    expect(qIn.json().spokenResponse).toContain('Mera order kab tak deliver hoga');
+    expect(qIn.json().spokenResponse).not.toContain('Simulated old outgoing reply');
+    expect(qIn.json().spokenResponse).not.toContain('PRIVATE INTERNAL NOTE');
+
+    // 17F: Verify platform briefing counts exclude outgoing/notes and include TELEGRAM/GMAIL/OUTLOOK status
+    const qBrief = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Aaj saare platforms par kitne messages aaye hain?' },
+    });
+    expect(qBrief.statusCode).toBe(201);
+    expect(qBrief.json().displayResponse).toContain('TELEGRAM');
+    expect(qBrief.json().displayResponse).toContain('GMAIL');
+    // Must count 1 incoming WhatsApp message (NOT 3 with outgoing+note!)
+    expect(qBrief.json().spokenResponse).toContain('1');
+
+    // 17D: Enable Secure Hands-Free Voice Confirmation (`VOICE_SCOPED`)
+    const prefUpd = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/workspaces/${wsId}/voice/preferences`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { approvalMode: 'VOICE_SCOPED', assistantStyle: 'NATURAL_FRIENDLY', aiResponseLanguage: 'ur-Latn', autoDetect: false },
+    });
+    expect(prefUpd.statusCode).toBe(200);
+    expect(prefUpd.json().preferences.approvalMode).toBe('VOICE_SCOPED');
+
+    // Create fresh draft for Zainab -> MUST issue an active scoped VoiceApprovalChallenge!
+    const draftRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Zainab Ali ko bolo ke aapka saaman aaj shaam tak pohanch jayega' },
+    });
+    expect(draftRes.statusCode).toBe(201);
+    const hfSessionId = draftRes.json().sessionId as string;
+    const hfDraftId = draftRes.json().actionItems[0].id as string;
+    expect(draftRes.json().activeChallenge).toBeTruthy();
+    expect(draftRes.json().activeChallenge.actionId).toBe(hfDraftId);
+    // Spoken response must be natural — ZERO technical jargon!
+    expect(draftRes.json().spokenResponse).not.toMatch(/Action Queue|SANDBOX_MODE|\(v1\)/i);
+
+    // CRITICAL: Bare "Haan" STILL MUST NOT execute even when VOICE_SCOPED challenge is active!
+    const bareHaan = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: hfSessionId, utterance: 'Haan' },
+    });
+    expect(bareHaan.statusCode).toBe(201);
+    expect((bareHaan.json().toolsExecuted as Array<{ toolName: string }>).map((t) => t.toolName)).not.toContain(
+      'execute_scoped_voice_approval',
+    );
+    expect((await prisma.communicationActionItem.findUnique({ where: { id: hfDraftId } }))?.status).toBe('PENDING_REVIEW');
+
+    // Because bare "Haan" was general chat, it invalidated the prior challenge!
+    // Re-issue challenge cleanly by asking to send the draft, then confirm with EXPLICIT SCOPED phrase!
+    const askSend = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: hfSessionId, utterance: 'Wohi message send karo' },
+    });
+    expect(askSend.statusCode).toBe(201);
+    expect(askSend.json().activeChallenge?.actionId).toBe(hfDraftId);
+
+    // Explicit scoped voice confirmation ("Haan, Zainab wala message bhej do") -> EXECUTES ONLY THAT DRAFT!
+    const scopedConfirm = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: hfSessionId, utterance: 'Haan, Zainab wala message bhej do' },
+    });
+    expect(scopedConfirm.statusCode).toBe(201);
+    expect((scopedConfirm.json().toolsExecuted as Array<{ toolName: string }>).map((t) => t.toolName)).toContain(
+      'execute_scoped_voice_approval',
+    );
+    // Honest sandbox reporting in natural Roman Urdu (NOT claiming real WhatsApp sent!)
+    expect(scopedConfirm.json().spokenResponse.toLowerCase()).toContain('test mode');
+    expect((await prisma.communicationActionItem.findUnique({ where: { id: hfDraftId } }))?.status).toBe('SANDBOX_SIMULATED');
+
+    // 17G: Draft edit + actual session close & reopen persistence check
+    const draft2 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: hfSessionId, utterance: 'Zainab Ali ko bolo ke kal subah delivery hogi' },
+    });
+    const draft2Id = draft2.json().actionItems[0].id as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: hfSessionId, utterance: 'Isko thora professional kar do' },
+    });
+    // End the voice session explicitly (invalidates active challenge, preserves draft v2!)
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/sessions/${hfSessionId}/end`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { durationSec: 45 },
+    });
+    // Open brand-new session and retrieve pending drafts -> exact same draft2Id & v2 recovered!
+    const reopened = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Mere pending drafts batao' },
+    });
+    expect(reopened.statusCode).toBe(201);
+    const recovered = (reopened.json().actionItems as Array<{ id: string; version: number }>).find((a) => a.id === draft2Id);
+    expect(recovered).toBeTruthy();
+    expect(recovered?.version).toBeGreaterThanOrEqual(2);
+
+    // 17E: Legacy VoiceProposedAction messaging bypass MUST be rejected with 403!
+    const legacyAct = await prisma.voiceProposedAction.create({
+      data: {
+        workspaceId: wsId,
+        userId,
+        toolName: 'prepare_whatsapp_message',
+        title: 'Legacy WhatsApp send',
+        summary: 'Attempt bypass',
+        payloadJson: { customerId: 'x', channel: 'WHATSAPP', message: 'bypass' },
+        status: 'PENDING_CONFIRMATION',
+      },
+    });
+    const legacyBypass = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/actions/${legacyAct.id}/confirm`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(legacyBypass.statusCode).toBe(403);
+  });
 });

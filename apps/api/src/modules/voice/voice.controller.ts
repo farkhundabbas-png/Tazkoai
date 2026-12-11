@@ -267,6 +267,11 @@ export class VoiceController {
         autoDetect: z.boolean().optional(),
         codeSwitchingEnabled: z.boolean().optional(),
         preferredVoice: z.string().min(2).max(24).optional(),
+        assistantStyle: z.enum(['NATURAL_FRIENDLY', 'PROFESSIONAL', 'EXECUTIVE']).optional(),
+        responseVerbosity: z.enum(['CONCISE', 'BALANCED', 'DETAILED']).optional(),
+        speakingSpeed: z.number().min(0.8).max(1.25).optional(),
+        approvalMode: z.enum(['VISUAL_ONLY', 'VOICE_SCOPED', 'BOTH']).optional(),
+        voiceProviderPreference: z.enum(['AUTO', 'AZURE_OPENAI', 'GEMINI']).optional(),
       })
       .parse(body ?? {});
     const preferences = await this.orchestrator.updateUserPreferences(req.auth!.userId, patch);
@@ -295,9 +300,23 @@ export class VoiceController {
   @Get('capabilities')
   async getVoiceCapabilities(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
     const ctx = await this.resolveWorkspaceAiConfigs(workspaceId);
-    const [pendingActions, pendingDrafts, preferences] = await Promise.all([
+    const expiryCutoff = new Date(Date.now() - 30 * 60 * 1000);
+    // Cleanly expire stale or legacy-messaging VoiceProposedAction items so old confirmation cards never conflict!
+    await prisma.voiceProposedAction.updateMany({
+      where: {
+        workspaceId,
+        status: 'PENDING_CONFIRMATION',
+        OR: [
+          { createdAt: { lt: expiryCutoff } },
+          { toolName: { in: ['prepare_whatsapp_message', 'prepare_telegram_message', 'draft_customer_reply'] } },
+        ],
+      },
+      data: { status: 'EXPIRED', resolvedAt: new Date() },
+    });
+
+    const [pendingActions, pendingDrafts, preferences, activeChallenge] = await Promise.all([
       prisma.voiceProposedAction.findMany({
-        where: { workspaceId, status: 'PENDING_CONFIRMATION' },
+        where: { workspaceId, userId: req.auth!.userId, status: 'PENDING_CONFIRMATION' },
         orderBy: { createdAt: 'desc' },
         take: 10,
       }),
@@ -307,8 +326,13 @@ export class VoiceController {
         take: 15,
       }),
       this.orchestrator.getUserPreferences(req.auth!.userId),
+      prisma.voiceApprovalChallenge.findFirst({
+        where: { workspaceId, userId: req.auth!.userId, status: 'ACTIVE', expiresAt: { gt: new Date() } },
+        orderBy: { createdAt: 'desc' },
+      }),
     ]);
-    const primary = ctx.voiceChatConfigs[0] ?? ctx.configs[0] ?? null;
+    const preferredConfigs = this.selectVoiceChatConfigsByPreference(ctx.voiceChatConfigs, ctx.configs, preferences.voiceProviderPreference);
+    const primary = preferredConfigs[0] ?? ctx.configs[0] ?? null;
     const rt = ctx.realtimeConfigs[0] ?? null;
     const tts = ctx.ttsConfigs[0] ?? null;
     const stt = ctx.configs.find((c) => AI_PROVIDER_CAPABILITIES[c.provider]?.supportsAudio) ?? null;
@@ -328,13 +352,30 @@ export class VoiceController {
       llmAvailable: Boolean(primary) && ctx.workspace.aiEnabled && !ctx.budgetExceeded,
       llmProvider: primary?.provider ?? 'deterministic_fallback',
       llmModel: primary ? resolveModelForTask(primary, 'text') : 'deterministic-local',
-      supportedVoices: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'],
+      supportedVoices: ['coral', 'alloy', 'ash', 'ballad', 'echo', 'sage', 'shimmer', 'verse'],
       availableTools: BUSINESS_VOICE_TOOL_SCHEMAS.map((t) => ({ name: t.name, kind: t.kind, description: t.description })),
       pendingActions,
       pendingDrafts,
+      activeChallenge,
       preferences,
       azureSetupGuide: AZURE_SETUP_GUIDE,
     };
+  }
+
+  private selectVoiceChatConfigsByPreference(
+    voiceChatConfigs: AiProviderConfig[],
+    defaultConfigs: AiProviderConfig[],
+    pref: string,
+  ): AiProviderConfig[] {
+    if (pref === 'GEMINI') {
+      const gem = defaultConfigs.find((c) => c.provider === 'gemini');
+      return gem ? [gem] : defaultConfigs;
+    }
+    if (pref === 'AZURE_OPENAI') {
+      const az = voiceChatConfigs.find((c) => c.provider === 'azure_openai');
+      return az ? [az] : defaultConfigs;
+    }
+    return voiceChatConfigs.length > 0 ? voiceChatConfigs : defaultConfigs;
   }
 
   /**
@@ -556,6 +597,13 @@ export class VoiceController {
       throw new ForbiddenException('Workspace AI budget exceeded.');
     }
 
+    const prefs = await this.orchestrator.getUserPreferences(req.auth!.userId);
+    const chosenConfigs = this.selectVoiceChatConfigsByPreference(
+      ctx.voiceChatConfigs,
+      ctx.configs,
+      prefs.voiceProviderPreference,
+    );
+
     return this.orchestrator.runOrchestratedTurn({
       workspaceId,
       workspaceName: ctx.workspace.name,
@@ -568,7 +616,7 @@ export class VoiceController {
       turnId: data.turnId,
       transcriptConfidence: data.transcriptConfidence,
       assistantMode: data.assistantMode,
-      providerConfigs: ctx.voiceChatConfigs,
+      providerConfigs: chosenConfigs,
     });
   }
 
@@ -710,6 +758,11 @@ export class VoiceController {
   @RequirePermission('ai:use')
   @Post('sessions/:sessionId/end')
   async endSession(@Param('workspaceId') workspaceId: string, @Param('sessionId') sessionId: string, @Body() body: unknown) {
+    // Invalidate any active scoped voice approval challenges when a session ends!
+    await prisma.voiceApprovalChallenge.updateMany({
+      where: { workspaceId, sessionId, status: 'ACTIVE' },
+      data: { status: 'INVALIDATED', invalidatedReason: 'Voice session ended' },
+    });
     const { durationSec = 0 } = z.object({ durationSec: z.number().int().min(0).default(0) }).parse(body ?? {});
     await prisma.voiceSession.updateMany({
       where: { id: sessionId, workspaceId },

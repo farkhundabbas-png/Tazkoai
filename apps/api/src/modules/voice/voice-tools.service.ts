@@ -1127,15 +1127,42 @@ export class VoiceToolsService {
 
   /**
    * Executes an explicitly user-confirmed proposed action with full tenant isolation,
-   * RBAC verification, deterministic arithmetic, and honest external delivery reporting.
+   * user ownership check, expiry enforcement, RBAC verification, and canonical messaging safety.
    */
   async confirmProposedAction(ctx: VoiceToolContext, actionId: string) {
     const action = await prisma.voiceProposedAction.findFirst({
       where: { id: actionId, workspaceId: ctx.workspaceId },
     });
     if (!action) throw new NotFoundException('Proposed action not found in workspace');
-    if (action.status !== 'PENDING_CONFIRMATION') {
+    if (action.userId !== ctx.userId) {
+      throw new ForbiddenException('Only the authenticated user who created this proposed action can confirm it.');
+    }
+    if (action.status === 'EXECUTED') {
       return { ok: true, idempotentReplay: true, action, result: action.executionResultJson };
+    }
+    if (action.status === 'CANCELLED' || action.status === 'EXPIRED' || action.status !== 'PENDING_CONFIRMATION') {
+      throw new ForbiddenException(`Cannot execute action in status ${action.status}.`);
+    }
+
+    // Enforce 30-minute expiry on legacy VoiceProposedAction items so stale cards can never execute!
+    const ageMs = Date.now() - action.createdAt.getTime();
+    if (ageMs > 30 * 60 * 1000) {
+      await prisma.voiceProposedAction.update({
+        where: { id: action.id },
+        data: { status: 'EXPIRED', resolvedAt: new Date() },
+      });
+      throw new ForbiddenException('This confirmation request has expired. Please create a fresh action.');
+    }
+
+    // CRITICAL SAFETY: Legacy messaging actions cannot bypass the canonical CommunicationActionItem approval lifecycle!
+    if (['draft_customer_reply', 'prepare_whatsapp_message', 'prepare_telegram_message'].includes(action.toolName)) {
+      await prisma.voiceProposedAction.update({
+        where: { id: action.id },
+        data: { status: 'EXPIRED', resolvedAt: new Date() },
+      });
+      throw new ForbiddenException(
+        'Legacy messaging confirmation endpoint is disabled. Please approve and send outbound messages through the canonical Action Queue or scoped voice approval.',
+      );
     }
 
     const payload = action.payloadJson as Record<string, unknown>;
@@ -1143,7 +1170,7 @@ export class VoiceToolsService {
     let finalStatus: 'EXECUTED' | 'FAILED' = 'EXECUTED';
 
     try {
-      if (['draft_customer_reply', 'prepare_whatsapp_message', 'prepare_telegram_message', 'prepare_invoice', 'prepare_payment_reminder'].includes(action.toolName)) {
+      if (['prepare_invoice', 'prepare_payment_reminder'].includes(action.toolName)) {
         this.assertPerm(ctx.role, 'inbox:reply');
         const customerId = String(payload.customerId);
         const channel = String(payload.channel ?? 'WHATSAPP') as 'WHATSAPP' | 'TELEGRAM' | 'WEBCHAT';

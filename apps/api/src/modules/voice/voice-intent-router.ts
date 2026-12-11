@@ -198,7 +198,7 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
 
   // 9. Draft Editing
   if (
-    (/\b(short|shorter|formal|formalize|expand|friendly|rewrite|edit|chota|mukhtasar)\b/i.test(lower) &&
+    (/\b(short|shorter|formal|formalize|professional|expand|friendly|rewrite|edit|chota|mukhtasar)\b/i.test(lower) &&
       (ctx.hasPendingDrafts || /\b(draft|email|message|isko|usko|wali|wala)\b/i.test(lower))) ||
     /\b(last draft edit|draft edit karo)\b/i.test(lower)
   ) {
