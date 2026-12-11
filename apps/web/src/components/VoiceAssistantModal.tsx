@@ -71,6 +71,31 @@ interface TranscriptEntry {
   at: string;
 }
 
+interface UserVoicePrefs {
+  spokenLanguage: string;
+  transcriptLanguage: string;
+  transcriptScript: 'ROMAN_URDU' | 'URDU_SCRIPT' | 'ENGLISH' | 'HINDI_SCRIPT' | 'ORIGINAL';
+  aiResponseLanguage: string;
+  aiSpokenLanguage: string;
+  outboundLanguage: string;
+  autoDetect: boolean;
+  codeSwitchingEnabled: boolean;
+  preferredVoice: string;
+}
+
+interface VoiceDiagnosticRow {
+  id: string;
+  turnId: string;
+  rawScript: string;
+  normalizedTranscript: string;
+  detectedIntent: string;
+  selectedToolsJson: string[];
+  draftId: string | null;
+  normalizationMs: number;
+  totalLatencyMs: number;
+  createdAt: string;
+}
+
 interface VoiceCapabilitiesResponse {
   aiEnabled: boolean;
   budgetExceeded: boolean;
@@ -89,6 +114,8 @@ interface VoiceCapabilitiesResponse {
   supportedVoices: string[];
   availableTools: Array<{ name: string; kind: string; description: string }>;
   pendingActions: ProposedActionItem[];
+  pendingDrafts?: CommDraftActionItem[];
+  preferences?: UserVoicePrefs;
 }
 
 export function VoiceAssistantModal({
@@ -121,6 +148,21 @@ export function VoiceAssistantModal({
   const [nextSuggestions, setNextSuggestions] = useState<NextActionSuggestion[]>([]);
   const [assistantMode, setAssistantMode] = useState<'SIMPLE' | 'ADVANCED'>(isDukan ? 'SIMPLE' : 'ADVANCED');
   const [resolvingActionId, setResolvingActionId] = useState<string | null>(null);
+  const [langPanelOpen, setLangPanelOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<VoiceDiagnosticRow[]>([]);
+  const [voicePrefs, setVoicePrefs] = useState<UserVoicePrefs>({
+    spokenLanguage: 'ur',
+    transcriptLanguage: 'ur-Latn',
+    transcriptScript: 'ROMAN_URDU',
+    aiResponseLanguage: 'ur-Latn',
+    aiSpokenLanguage: 'ur',
+    outboundLanguage: 'MATCH_RECIPIENT',
+    autoDetect: true,
+    codeSwitchingEnabled: true,
+    preferredVoice: 'alloy',
+  });
+  const handledItemIdsRef = useRef<Set<string>>(new Set());
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
@@ -148,6 +190,17 @@ export function VoiceAssistantModal({
     if (!caps.aiEnabled) setVoiceState('AI disabled');
     else if (caps.budgetExceeded) setVoiceState('Budget exceeded');
     else if (voiceState === 'AI disabled' || voiceState === 'Budget exceeded') setVoiceState('Ready');
+    if (caps.preferences) {
+      setVoicePrefs(caps.preferences);
+      setSelectedVoice(caps.preferences.preferredVoice || 'alloy');
+    }
+    if (caps.pendingDrafts?.length) {
+      setCommActionItems((prev) => {
+        const map = new Map(prev.map((a) => [a.id, a]));
+        for (const d of caps.pendingDrafts!) map.set(d.id, d);
+        return Array.from(map.values());
+      });
+    }
     if (caps.pendingActions?.length) {
       setProposedActions((prev) => {
         const existingIds = new Set(prev.map((a) => a.id));
@@ -283,20 +336,75 @@ export function VoiceAssistantModal({
     }
   }
 
-  async function submitUtterance(rawText: string, activeSessionId?: string | null) {
+  async function saveVoicePrefs(patch: Partial<UserVoicePrefs>) {
+    try {
+      const res = await apiFetch<{ preferences: UserVoicePrefs }>(
+        `/api/v1/workspaces/${workspace.id}/voice/preferences`,
+        { method: 'PATCH', workspaceId: workspace.id, body: patch },
+      );
+      setVoicePrefs(res.preferences);
+      setSelectedVoice(res.preferences.preferredVoice || 'alloy');
+      void qc.invalidateQueries({ queryKey: ['voice-caps', workspace.id] });
+      showToast(`Voice preference saved: Transcript=${res.preferences.transcriptScript}, AI=${res.preferences.aiResponseLanguage}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save voice preferences');
+    }
+  }
+
+  async function resetVoicePrefs() {
+    const res = await apiFetch<{ preferences: UserVoicePrefs }>(
+      `/api/v1/workspaces/${workspace.id}/voice/preferences/reset`,
+      { method: 'POST', workspaceId: workspace.id },
+    );
+    setVoicePrefs(res.preferences);
+    showToast('Voice language preferences reset to Roman Urdu defaults.');
+  }
+
+  async function loadDiagnostics() {
+    try {
+      const res = await apiFetch<{ diagnostics: VoiceDiagnosticRow[] }>(
+        `/api/v1/workspaces/${workspace.id}/voice/diagnostics`,
+        { workspaceId: workspace.id },
+      );
+      setDiagnostics(res.diagnostics ?? []);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function submitUtterance(
+    rawText: string,
+    activeSessionId?: string | null,
+    explicitTurnId?: string,
+    transcriptConfidence?: number | null,
+  ) {
     const clean = rawText.trim();
     if (!clean) return;
     stopSpeaking(false);
     setErrorBanner(null);
     setVoiceState('Thinking');
+
+    const userMsgId = `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const turnId = explicitTurnId || `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const hasIndicOrUrdu = /[\u0900-\u097F\u0600-\u06FF]/.test(clean);
+    const provisionalText =
+      voicePrefs.transcriptScript === 'ROMAN_URDU' && hasIndicOrUrdu
+        ? 'Transcribing to Roman Urdu…'
+        : clean;
+
     setTranscript((prev) => [
       ...prev,
-      { id: `u_${Date.now()}`, role: 'user', text: clean, at: new Date().toISOString() },
+      { id: userMsgId, role: 'user', text: provisionalText, at: new Date().toISOString() },
     ]);
 
     try {
       const res = await apiFetch<{
         sessionId?: string | null;
+        turnId?: string;
+        normalizedTranscript?: string;
+        detectedIntent?: string;
+        preferences?: UserVoicePrefs;
+        duplicateIgnored?: boolean;
         replyText: string;
         provider: string;
         model: string;
@@ -313,11 +421,27 @@ export function VoiceAssistantModal({
         body: {
           utterance: clean,
           sessionId: activeSessionId ?? sessionId ?? undefined,
+          turnId,
+          transcriptConfidence: transcriptConfidence ?? null,
           language,
           assistantMode,
         },
       });
 
+      if (res.duplicateIgnored) {
+        setTranscript((prev) => prev.filter((m) => m.id !== userMsgId));
+        setVoiceState('Listening');
+        return;
+      }
+
+      if (res.normalizedTranscript) {
+        setTranscript((prev) =>
+          prev.map((m) => (m.id === userMsgId ? { ...m, text: res.normalizedTranscript! } : m)),
+        );
+      }
+      if (res.preferences) {
+        setVoicePrefs(res.preferences);
+      }
       if (res.sessionId && !sessionId) setSessionId(res.sessionId);
       setActiveProviderLabel(`${res.provider} / ${res.model}`);
       setTranscript((prev) => [
@@ -346,14 +470,14 @@ export function VoiceAssistantModal({
       setNextSuggestions(res.nextActionSuggestions ?? []);
       void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
       void qc.invalidateQueries({ queryKey: ['comm-actions', workspace.id] });
-      // Reused AI-VOICE "One Brain" pattern: if active Azure Realtime DataChannel is open, speak grounded text out-of-band!
+      if (diagOpen) void loadDiagnostics();
       if (dcRef.current && dcRef.current.readyState === 'open' && res.replyText.trim()) {
         dcRef.current.send(
           JSON.stringify({
             type: 'response.create',
             response: {
               conversation: 'none',
-              metadata: { turn_id: `turn_${Date.now()}` },
+              metadata: { turn_id: turnId },
               output_modalities: ['audio'],
               input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: res.replyText.trim() }] }],
               instructions: 'Read the supplied message aloud exactly as written without adding or translating.',
@@ -445,7 +569,14 @@ export function VoiceAssistantModal({
                   type: 'realtime',
                   audio: {
                     input: {
-                      transcription: { model: negotiated.transcriptionModel || 'gpt-live-transcribe' },
+                      transcription: {
+                        model: negotiated.transcriptionModel || 'gpt-live-transcribe',
+                        language: voicePrefs.spokenLanguage === 'en' ? 'en' : 'ur',
+                        prompt:
+                          voicePrefs.transcriptScript === 'ROMAN_URDU'
+                            ? 'Pakistani Urdu and English code-switching. Prefer Roman Urdu Latin script; preserve WhatsApp, Gmail, Outlook, Telegram, names like Zainab Ali, and numbers.'
+                            : undefined,
+                      },
                       turn_detection: {
                         type: 'server_vad',
                         create_response: false,
@@ -463,7 +594,10 @@ export function VoiceAssistantModal({
             try {
               const msg = JSON.parse(String(event.data)) as {
                 type?: string;
+                item_id?: string;
                 transcript?: string;
+                confidence?: number;
+                logprobs?: Array<{ logprob?: number }>;
               };
               if (msg.type === 'input_audio_buffer.speech_started') {
                 setVoiceState('Listening');
@@ -472,8 +606,16 @@ export function VoiceAssistantModal({
               } else if (msg.type === 'output_audio_buffer.stopped' || msg.type === 'response.done') {
                 setVoiceState('Listening');
               } else if (msg.type === 'conversation.item.input_audio_transcription.completed' && msg.transcript?.trim()) {
-                // Route every finalized spoken utterance through TAZKO's grounded backend brain!
-                void submitUtterance(msg.transcript.trim(), negotiated.sessionId);
+                const itemKey = msg.item_id || `rt_${Date.now()}`;
+                if (handledItemIdsRef.current.has(itemKey)) return;
+                handledItemIdsRef.current.add(itemKey);
+
+                let conf: number | null = typeof msg.confidence === 'number' ? msg.confidence : null;
+                if (conf === null && Array.isArray(msg.logprobs) && msg.logprobs.length > 0) {
+                  const vals = msg.logprobs.map((l) => l.logprob).filter((v): v is number => typeof v === 'number');
+                  if (vals.length > 0) conf = Math.min(1, Math.max(0, Math.exp(vals.reduce((a, b) => a + b, 0) / vals.length)));
+                }
+                void submitUtterance(msg.transcript.trim(), negotiated.sessionId, itemKey, conf);
               }
             } catch {
               // ignore non-JSON events
@@ -774,11 +916,38 @@ export function VoiceAssistantModal({
                 </strong>
               </span>
               <span>•</span>
-              <span>{engineMode === 'REALTIME_WEBRTC' ? 'WebRTC Speech-to-Speech' : 'Business-Aware Voice Pipeline'}</span>
+              <span
+                data-testid="voice-active-language-badge"
+                className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold text-[10px]"
+              >
+                🔤 Transcript: {voicePrefs.transcriptScript.replace('_', ' ')} · AI: {voicePrefs.aiResponseLanguage === 'ur-Latn' ? 'Roman Urdu' : voicePrefs.aiResponseLanguage}
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              data-testid="toggle-voice-lang-settings"
+              onClick={() => setLangPanelOpen((v) => !v)}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-bold whitespace-nowrap ${langPanelOpen ? 'bg-indigo-600 text-white border-indigo-600' : ''}`}
+              style={langPanelOpen ? undefined : { borderColor: 'var(--border-subtle)' }}
+            >
+              🌐 Language
+            </button>
+            <button
+              type="button"
+              data-testid="toggle-voice-diagnostics"
+              onClick={() => {
+                const next = !diagOpen;
+                setDiagOpen(next);
+                if (next) void loadDiagnostics();
+              }}
+              className={`px-2 py-1 rounded-lg border text-[11px] font-bold whitespace-nowrap ${diagOpen ? 'bg-slate-800 text-white border-slate-800' : ''}`}
+              style={diagOpen ? undefined : { borderColor: 'var(--border-subtle)' }}
+            >
+              🔍 Trace
+            </button>
             <button
               type="button"
               onClick={() => setAssistantMode((m) => (m === 'SIMPLE' ? 'ADVANCED' : 'SIMPLE'))}
@@ -816,6 +985,142 @@ export function VoiceAssistantModal({
             </button>
           </div>
         </div>
+
+        {/* Expandable Voice & Language Preferences Panel (Persisted per Authenticated User) */}
+        {langPanelOpen && (
+          <div
+            data-testid="voice-language-settings"
+            className="p-3.5 border-b text-xs space-y-2.5"
+            style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-extrabold">🌐 Voice &amp; Transcript Language Preferences (Persisted)</div>
+              <button type="button" onClick={resetVoicePrefs} className="text-[11px] text-indigo-600 font-bold hover:underline">
+                Reset to Defaults
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">Spoken Language</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.spokenLanguage}
+                  onChange={(e) => void saveVoicePrefs({ spokenLanguage: e.target.value })}
+                >
+                  <option value="ur">Urdu + English (Code-Switching)</option>
+                  <option value="en">English</option>
+                  <option value="ar">Arabic</option>
+                  <option value="hi">Hindi</option>
+                  <option value="pa">Punjabi</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">My Speech Transcript Script</span>
+                <select
+                  data-testid="select-transcript-script"
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.transcriptScript}
+                  onChange={(e) =>
+                    void saveVoicePrefs({
+                      transcriptScript: e.target.value as UserVoicePrefs['transcriptScript'],
+                      transcriptLanguage: e.target.value === 'ENGLISH' ? 'en' : e.target.value === 'URDU_SCRIPT' ? 'urdu_script' : 'ur-Latn',
+                    })
+                  }
+                >
+                  <option value="ROMAN_URDU">Roman Urdu (Latin — Transliterates)</option>
+                  <option value="URDU_SCRIPT">Urdu Script (اردو)</option>
+                  <option value="ENGLISH">English (Translates Urdu speech)</option>
+                  <option value="HINDI_SCRIPT">Hindi Script (देवनागरी)</option>
+                  <option value="ORIGINAL">Original Raw ASR Transcript</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">AI Response Text</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.aiResponseLanguage}
+                  onChange={(e) => void saveVoicePrefs({ aiResponseLanguage: e.target.value })}
+                >
+                  <option value="ur-Latn">Roman Urdu</option>
+                  <option value="en">English</option>
+                  <option value="urdu_script">Urdu Script</option>
+                  <option value="ar">Arabic</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">AI Spoken Language</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.aiSpokenLanguage}
+                  onChange={(e) => void saveVoicePrefs({ aiSpokenLanguage: e.target.value })}
+                >
+                  <option value="ur">Natural Urdu + English Terms</option>
+                  <option value="en">English</option>
+                  <option value="ar">Arabic</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-bold block">Outbound Message Language</span>
+                <select
+                  className="w-full px-2 py-1 text-xs tazko-input"
+                  value={voicePrefs.outboundLanguage}
+                  onChange={(e) => void saveVoicePrefs({ outboundLanguage: e.target.value })}
+                >
+                  <option value="MATCH_RECIPIENT">Match Recipient / Thread</option>
+                  <option value="ur-Latn">Roman Urdu</option>
+                  <option value="en">English</option>
+                  <option value="urdu_script">Urdu Script</option>
+                </select>
+              </label>
+              <div className="flex items-end gap-3 pb-1">
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.codeSwitchingEnabled}
+                    onChange={(e) => void saveVoicePrefs({ codeSwitchingEnabled: e.target.checked })}
+                  />
+                  Code-Switching
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={voicePrefs.autoDetect}
+                    onChange={(e) => void saveVoicePrefs({ autoDetect: e.target.checked })}
+                  />
+                  Auto Detect
+                </label>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Developer Voice Diagnostics Drawer (Redacted Turn Traceability) */}
+        {diagOpen && (
+          <div
+            data-testid="voice-diagnostics-panel"
+            className="p-3 border-b text-[11px] max-h-40 overflow-y-auto space-y-1.5"
+            style={{ background: 'var(--bg-app)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="font-extrabold flex items-center justify-between">
+              <span>🔍 Voice Turn Traceability (Latest {diagnostics.length} turns)</span>
+              <button type="button" onClick={() => void loadDiagnostics()} className="text-indigo-600 font-bold">
+                ↻ Refresh
+              </button>
+            </div>
+            {diagnostics.length === 0 ? (
+              <div style={{ color: 'var(--text-muted)' }}>No turns recorded yet.</div>
+            ) : (
+              diagnostics.slice(0, 6).map((d) => (
+                <div key={d.id} className="p-1.5 rounded border font-mono text-[10px]" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div>
+                    <strong>{d.detectedIntent}</strong> · script:{d.rawScript} · tools:[{(d.selectedToolsJson ?? []).join(',') || 'none'}] · {d.totalLatencyMs}ms (norm:{d.normalizationMs}ms)
+                  </div>
+                  <div className="truncate opacity-80">&ldquo;{d.normalizedTranscript}&rdquo;{d.draftId ? ` · draftId:${d.draftId}` : ''}</div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
 
         {/* Animated Listening / Speaking Visualizer + Controls */}
         <div className="p-4 border-b flex flex-col items-center gap-3" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
@@ -1058,18 +1363,25 @@ export function VoiceAssistantModal({
                         { method: 'POST', workspaceId: workspace.id },
                       );
                       setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? exec.action : x)));
-                      showToast(exec.ok ? 'Sent cleanly via provider!' : exec.action.errorMessage ?? 'Approved & recorded');
+                      showToast(exec.ok ? 'Sent cleanly via provider!' : exec.action.errorMessage ?? 'Channel not connected — draft preserved.');
                     }}
                     className="px-3 py-1.5 rounded-xl font-bold bg-emerald-600 text-white hover:bg-emerald-700"
                   >
-                    ✓ Approve & Send
+                    ✓ Approve &amp; Send
                   </button>
                   <button
                     type="button"
-                    onClick={() => void submitUtterance('Make it shorter and more formal')}
+                    onClick={() => void speakReply(`${act.channel} draft for ${act.recipientName}: ${act.bodyPlain}`)}
                     className="px-2.5 py-1.5 rounded-xl font-semibold border bg-white text-slate-800"
                   >
-                    ✂️ Shorten & Formalize
+                    🔊 Read Aloud
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void submitUtterance('Isko short aur formal karo')}
+                    className="px-2.5 py-1.5 rounded-xl font-semibold border bg-white text-slate-800"
+                  >
+                    ✏️ Shorten &amp; Formalize
                   </button>
                   <button
                     type="button"

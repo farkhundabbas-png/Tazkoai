@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Inject, Param, Post, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Inject, Param, Patch, Post, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import {
   AI_PROVIDER_CAPABILITIES,
@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { CommunicationIntelligenceService } from '../communication/communication-intelligence.service.js';
+import { VoiceOrchestratorService } from './voice-orchestrator.service.js';
 import { BUSINESS_VOICE_TOOL_SCHEMAS, VoiceToolsService, type VoiceToolResult } from './voice-tools.service.js';
 
 /**
@@ -65,6 +66,7 @@ export class VoiceController {
   constructor(
     @Inject(VoiceToolsService) private readonly tools: VoiceToolsService,
     @Inject(CommunicationIntelligenceService) private readonly commIntel: CommunicationIntelligenceService,
+    @Inject(VoiceOrchestratorService) private readonly orchestrator: VoiceOrchestratorService,
   ) {}
 
   private async resolveWorkspaceAiConfigs(workspaceId: string): Promise<{
@@ -232,14 +234,67 @@ export class VoiceController {
   }
 
   @RequirePermission('ai:use')
-  @Get('capabilities')
-  async getVoiceCapabilities(@Param('workspaceId') workspaceId: string) {
-    const ctx = await this.resolveWorkspaceAiConfigs(workspaceId);
-    const pendingActions = await prisma.voiceProposedAction.findMany({
-      where: { workspaceId, status: 'PENDING_CONFIRMATION' },
+  @Get('preferences')
+  async getPreferences(@Req() req: AuthenticatedRequest) {
+    const preferences = await this.orchestrator.getUserPreferences(req.auth!.userId);
+    return { preferences };
+  }
+
+  @RequirePermission('ai:use')
+  @Patch('preferences')
+  async updatePreferences(@Req() req: AuthenticatedRequest, @Body() body: unknown) {
+    const patch = z
+      .object({
+        spokenLanguage: z.string().min(2).max(20).optional(),
+        transcriptLanguage: z.string().min(2).max(20).optional(),
+        transcriptScript: z.enum(['ROMAN_URDU', 'URDU_SCRIPT', 'ENGLISH', 'HINDI_SCRIPT', 'ORIGINAL']).optional(),
+        aiResponseLanguage: z.string().min(2).max(20).optional(),
+        aiSpokenLanguage: z.string().min(2).max(20).optional(),
+        outboundLanguage: z.string().min(2).max(30).optional(),
+        autoDetect: z.boolean().optional(),
+        codeSwitchingEnabled: z.boolean().optional(),
+        preferredVoice: z.string().min(2).max(24).optional(),
+      })
+      .parse(body ?? {});
+    const preferences = await this.orchestrator.updateUserPreferences(req.auth!.userId, patch);
+    return { preferences };
+  }
+
+  @RequirePermission('ai:use')
+  @Post('preferences/reset')
+  async resetPreferences(@Req() req: AuthenticatedRequest) {
+    const preferences = await this.orchestrator.resetUserPreferences(req.auth!.userId);
+    return { preferences };
+  }
+
+  @RequirePermission('ai:use')
+  @Get('diagnostics')
+  async listDiagnostics(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
+    const rows = await prisma.voiceTurnDiagnostic.findMany({
+      where: { workspaceId, userId: req.auth!.userId },
       orderBy: { createdAt: 'desc' },
-      take: 10,
+      take: 30,
     });
+    return { diagnostics: rows };
+  }
+
+  @RequirePermission('ai:use')
+  @Get('capabilities')
+  async getVoiceCapabilities(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
+    const ctx = await this.resolveWorkspaceAiConfigs(workspaceId);
+    const [pendingActions, pendingDrafts, preferences] = await Promise.all([
+      prisma.voiceProposedAction.findMany({
+        where: { workspaceId, status: 'PENDING_CONFIRMATION' },
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+      }),
+      prisma.communicationActionItem.findMany({
+        where: { workspaceId, userId: req.auth!.userId, status: { in: ['PENDING_REVIEW', 'APPROVED'] } },
+        orderBy: { updatedAt: 'desc' },
+        take: 15,
+      }),
+      this.orchestrator.getUserPreferences(req.auth!.userId),
+    ]);
     const primary = ctx.configs[0] ?? null;
     const rt = ctx.realtimeConfigs[0] ?? null;
     const tts = ctx.ttsConfigs[0] ?? null;
@@ -263,6 +318,8 @@ export class VoiceController {
       supportedVoices: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse'],
       availableTools: BUSINESS_VOICE_TOOL_SCHEMAS.map((t) => ({ name: t.name, kind: t.kind, description: t.description })),
       pendingActions,
+      pendingDrafts,
+      preferences,
       azureSetupGuide: AZURE_SETUP_GUIDE,
     };
   }
@@ -471,7 +528,9 @@ export class VoiceController {
       .object({
         utterance: z.string().min(1).max(2000),
         sessionId: z.string().optional(),
-        language: z.string().default('ur'),
+        turnId: z.string().max(120).optional(),
+        transcriptConfidence: z.number().min(0).max(1).nullable().optional(),
+        language: z.string().optional(),
         assistantMode: z.enum(['SIMPLE', 'ADVANCED']).optional(),
       })
       .parse(body);
@@ -484,189 +543,20 @@ export class VoiceController {
       throw new ForbiddenException('Workspace AI budget exceeded.');
     }
 
-    const lang = getLanguageByCode(data.language);
-    const userId = req.auth!.userId;
-    const role = (req.auth!.role ?? 'VIEWER') as WorkspaceRole;
-
-    // Load or initialize persistent session memory (scoped strictly to userId + workspaceId!)
-    let session = data.sessionId
-      ? await prisma.voiceSession.findFirst({ where: { id: data.sessionId, workspaceId, userId } })
-      : null;
-    if (!session) {
-      const primary = ctx.configs[0];
-      session = await prisma.voiceSession.create({
-        data: {
-          workspaceId,
-          userId,
-          mode: 'FALLBACK_PIPELINE',
-          assistantMode: data.assistantMode ?? (ctx.workspace.mode === 'DUKAN' ? 'SIMPLE' : 'ADVANCED'),
-          provider: primary?.provider ?? 'deterministic_fallback',
-          model: primary ? (resolveModelForTask(primary, 'text') ?? 'deterministic') : 'deterministic',
-          language: data.language,
-          status: 'ACTIVE',
-        },
-      });
-    }
-
-    const memory: VoiceSessionMemory =
-      session.memoryState && typeof session.memoryState === 'object'
-        ? { ...(session.memoryState as VoiceSessionMemory) }
-        : {};
-
-    // Check Advanced Conversational Chief-of-Staff Intents FIRST (Briefing, Drill-down, Topic Search, Voice-to-Email, Batch Draft, Voice Edit, Multi-Channel!)
-    const commTurn = await this.tryHandleCommunicationIntent({
+    return this.orchestrator.runOrchestratedTurn({
       workspaceId,
-      userId,
-      role,
-      sessionId: session.id,
-      utterance: data.utterance,
-      language: lang.code,
-      memory,
-    });
-
-    if (commTurn) {
-      const arr = Array.isArray(session.transcriptJson) ? [...(session.transcriptJson as object[])] : [];
-      arr.push(
-        { role: 'user', text: data.utterance, at: new Date().toISOString() },
-        {
-          role: 'assistant',
-          text: commTurn.replyText,
-          provider: commTurn.provider,
-          model: commTurn.model,
-          tools: commTurn.toolsExecuted.map((t) => t.toolName),
-          at: new Date().toISOString(),
-        },
-      );
-      await prisma.voiceSession.update({
-        where: { id: session.id },
-        data: {
-          memoryState: commTurn.nextMemory as unknown as Prisma.InputJsonValue,
-          transcriptJson: arr as Prisma.InputJsonValue,
-          turnCount: { increment: 1 },
-        },
-      });
-      return {
-        sessionId: session.id,
-        replyText: commTurn.replyText,
-        mode: commTurn.mode,
-        provider: commTurn.provider,
-        model: commTurn.model,
-        latencyMs: commTurn.latencyMs,
-        toolsExecuted: commTurn.toolsExecuted,
-        proposedActions: [],
-        actionItems: commTurn.actionItems ?? [],
-        visualCards: commTurn.visualCards ?? [],
-        nextActionSuggestions: commTurn.nextActionSuggestions ?? [],
-      };
-    }
-
-    const toolCtx = {
-      workspaceId,
-      userId,
-      role,
-      sessionId: session.id,
-    };
-
-    // 1. Plan tool call(s) via structured LLM output (with reliable deterministic multilingual fallback)
-    const plannedTools = await this.planVoiceTools(data.utterance, ctx.configs, ctx.workspace.aiEnabled, workspaceId);
-
-    // 2. Execute each planned tool safely (read-only runs directly; mutating creates PENDING_CONFIRMATION proposal!)
-    const executed: VoiceToolResult[] = [];
-    for (const call of plannedTools.slice(0, 3)) {
-      try {
-        const res = await this.tools.executeTool(toolCtx, call.name, call.args);
-        executed.push(res);
-      } catch (err) {
-        executed.push({
-          toolName: call.name,
-          kind: 'READ_ONLY',
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
-    // 3. Synthesize natural, grounded spoken reply from tool results
-    const toolFacts = JSON.stringify(
-      executed.map((e) => ({
-        tool: e.toolName,
-        kind: e.kind,
-        ok: e.ok,
-        ...(e.data ? { data: e.data } : {}),
-        ...(e.proposedAction ? { proposedAction: { title: e.proposedAction.title, summary: e.proposedAction.summary, status: 'AWAITING_USER_CONFIRMATION' } } : {}),
-        ...(e.error ? { error: e.error } : {}),
-      })),
-    );
-
-    const aiReply = await this.gateway.completeText({
-      workspaceId,
-      feature: 'voice_assistant_turn',
-      complexity: 'light',
-      taskKind: 'text',
+      workspaceName: ctx.workspace.name,
+      workspaceMode: ctx.workspace.mode,
       workspaceAiEnabled: ctx.workspace.aiEnabled,
+      userId: req.auth!.userId,
+      role: (req.auth!.role ?? 'VIEWER') as WorkspaceRole,
+      rawUtterance: data.utterance,
+      sessionId: data.sessionId,
+      turnId: data.turnId,
+      transcriptConfidence: data.transcriptConfidence,
+      assistantMode: data.assistantMode,
       providerConfigs: ctx.configs,
-      maxTokens: 320,
-      systemPrompt: `You are TAZKO Voice Assistant for "${ctx.workspace.name}" (${ctx.workspace.mode} Mode). Speak naturally and concisely (2-4 short sentences ideal for voice playback) in ${lang.label} (${lang.native}).
-CRITICAL RULES:
-- Use ONLY numbers, names, balances, orders, and messages present in the verified Tool Results JSON.
-- NEVER invent sales figures, customer names, prices, or payments.
-- If a tool created a proposedAction (status AWAITING_USER_CONFIRMATION), clearly read back the exact recipient & message/amount and explicitly ask the user to confirm before sending or saving.
-- If an error or ambiguity occurred, explain it politely and ask for clarification.`,
-      userPrompt: `User said: "${data.utterance}"\n\nVerified Tool Results:\n${toolFacts}`,
     });
-
-    await prisma.aiUsageLog.create({
-      data: {
-        workspaceId,
-        feature: 'voice_assistant_turn',
-        provider: aiReply.provider,
-        model: aiReply.model,
-        mode: aiReply.mode,
-        success: aiReply.mode === 'live',
-        errorCode: aiReply.errorCode ?? null,
-        inputTokens: aiReply.inputTokens,
-        outputTokens: aiReply.outputTokens,
-        estimatedCostUsd: aiReply.estimatedCostUsd,
-        latencyMs: aiReply.latencyMs,
-      },
-    });
-
-    const replyText =
-      aiReply.mode === 'live' && aiReply.data?.trim()
-        ? aiReply.data.trim()
-        : this.buildDeterministicVoiceReply(executed, lang.code);
-
-    // Persist transcript turn if session exists
-    if (data.sessionId) {
-      const existing = await prisma.voiceSession.findFirst({ where: { id: data.sessionId, workspaceId } });
-      if (existing) {
-        const arr = Array.isArray(existing.transcriptJson) ? [...(existing.transcriptJson as object[])] : [];
-        arr.push(
-          { role: 'user', text: data.utterance, at: new Date().toISOString() },
-          {
-            role: 'assistant',
-            text: replyText,
-            provider: aiReply.provider,
-            model: aiReply.model,
-            tools: executed.map((e) => e.toolName),
-            at: new Date().toISOString(),
-          },
-        );
-        await prisma.voiceSession.update({ where: { id: existing.id }, data: { transcriptJson: arr } });
-      }
-    }
-
-    return {
-      sessionId: data.sessionId ?? null,
-      replyText,
-      mode: aiReply.mode,
-      provider: aiReply.provider,
-      model: aiReply.model,
-      latencyMs: aiReply.latencyMs,
-      warning: aiReply.warning,
-      toolsExecuted: executed.map((e) => ({ toolName: e.toolName, kind: e.kind, ok: e.ok, error: e.error })),
-      proposedActions: executed.filter((e) => e.proposedAction).map((e) => e.proposedAction!),
-    };
   }
 
   /**

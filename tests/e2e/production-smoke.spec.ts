@@ -121,6 +121,11 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('global-voice-btn')).toBeVisible();
     await page.getByTestId('global-voice-btn').click();
     await expect(page.getByTestId('voice-assistant-modal')).toBeVisible();
+    await expect(page.getByTestId('voice-active-language-badge')).toContainText(/ROMAN URDU/i);
+    await page.getByTestId('toggle-voice-lang-settings').click();
+    await expect(page.getByTestId('voice-language-settings')).toBeVisible();
+    await page.getByTestId('toggle-voice-diagnostics').click();
+    await expect(page.getByTestId('voice-diagnostics-panel')).toBeVisible();
     await page.getByLabel('Close voice assistant').click();
 
     // Smart Email & DNA (Pro Mode view: Email Threads, Channel-Adaptive Composer, Communication DNA & Action Queue)

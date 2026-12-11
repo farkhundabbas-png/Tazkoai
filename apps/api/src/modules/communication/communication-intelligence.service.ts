@@ -400,6 +400,186 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
   }
 
   /**
+   * Deterministic cross-platform incoming message counts + explicit connection & demo-data status.
+   * Never reports "no emails received" when no email account is connected!
+   * Distinguishes total received messages vs unread conversations vs demo/sandbox data.
+   */
+  async getPlatformCoverageAndCounts(params: {
+    workspaceId: string;
+    userId: string;
+    role?: string;
+    dateFrom?: Date;
+  }) {
+    const since = params.dateFrom ?? new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const [ws, channelConns, allEmailAccounts, inboundMessages] = await Promise.all([
+      this.prisma.workspace.findUnique({ where: { id: params.workspaceId }, select: { isDemoSeeded: true, aiEnabled: true } }),
+      this.prisma.channelConnection.findMany({ where: { workspaceId: params.workspaceId } }),
+      this.prisma.communicationAccount.findMany({
+        where: { workspaceId: params.workspaceId, provider: { in: ['GMAIL', 'OUTLOOK', 'IMAP_SMTP'] } },
+      }),
+      this.prisma.message.findMany({
+        where: { workspaceId: params.workspaceId, direction: 'INBOUND', createdAt: { gte: since } },
+        select: { id: true, provider: true, conversationId: true },
+      }),
+    ]);
+
+    const accessibleEmailAccounts = allEmailAccounts.filter((a) => this.canAccessAccount(a, params.userId, params.role));
+    const accessibleIds = accessibleEmailAccounts.map((a) => a.id);
+
+    const [inboundEmailMessages, unreadConversations, pendingDrafts] = await Promise.all([
+      accessibleIds.length > 0
+        ? this.prisma.emailMessage.findMany({
+            where: {
+              workspaceId: params.workspaceId,
+              accountId: { in: accessibleIds },
+              direction: 'INBOUND',
+              receivedAt: { gte: since },
+            },
+            include: { account: { select: { id: true, provider: true, displayName: true } } },
+          })
+        : Promise.resolve([]),
+      this.prisma.conversation.findMany({
+        where: { workspaceId: params.workspaceId, unreadCount: { gt: 0 }, aiFirewallLocked: false },
+        select: { id: true, primaryChannel: true, unreadCount: true },
+      }),
+      this.prisma.communicationActionItem.count({
+        where: { workspaceId: params.workspaceId, userId: params.userId, status: { in: ['PENDING_REVIEW', 'APPROVED'] } },
+      }),
+    ]);
+
+    const msgCountByProvider: Record<string, number> = {};
+    for (const m of inboundMessages) {
+      const k = String(m.provider);
+      msgCountByProvider[k] = (msgCountByProvider[k] ?? 0) + 1;
+    }
+    const unreadByProvider: Record<string, number> = {};
+    for (const c of unreadConversations) {
+      const k = String(c.primaryChannel);
+      unreadByProvider[k] = (unreadByProvider[k] ?? 0) + c.unreadCount;
+    }
+
+    const emailCountByAccount: Record<string, number> = {};
+    const emailCountByProvider: Record<string, number> = {};
+    for (const em of inboundEmailMessages) {
+      emailCountByAccount[em.accountId] = (emailCountByAccount[em.accountId] ?? 0) + 1;
+      emailCountByProvider[em.account.provider] = (emailCountByProvider[em.account.provider] ?? 0) + 1;
+    }
+
+    const platforms: Array<{
+      platform: string;
+      connectionStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED';
+      incomingMessageCount: number;
+      unreadCount: number;
+      isDemoData: boolean;
+      detail: string;
+    }> = [];
+
+    for (const p of ['WHATSAPP', 'TELEGRAM', 'WEBCHAT', 'MESSENGER', 'INSTAGRAM', 'SMS'] as const) {
+      const conn = channelConns.find((c) => String(c.provider) === p);
+      const count = msgCountByProvider[p] ?? 0;
+      const unread = unreadByProvider[p] ?? 0;
+      const isSandbox = conn?.status === 'SANDBOX_MODE' || Boolean(conn?.sandboxMode);
+      const isLiveConnected = conn?.status === 'CONNECTED' && !isSandbox;
+      const isDemoOnly = (isSandbox || (Boolean(ws?.isDemoSeeded) && count > 0 && !isLiveConnected));
+      const status = isLiveConnected
+        ? 'CONNECTED'
+        : isDemoOnly
+          ? 'DEMO_ONLY'
+          : 'NOT_CONNECTED';
+      platforms.push({
+        platform: p,
+        connectionStatus: status,
+        incomingMessageCount: count,
+        unreadCount: unread,
+        isDemoData: isDemoOnly,
+        detail:
+          status === 'CONNECTED'
+            ? `Connected — ${count} incoming message(s), ${unread} unread`
+            : status === 'DEMO_ONLY'
+              ? `Demo/Sandbox data only — ${count} demo message(s) (live account not connected)`
+              : 'Not connected',
+      });
+    }
+
+    // Email accounts coverage (Gmail, Outlook, IMAP/SMTP)
+    const emailAccountsStatus = accessibleEmailAccounts.map((a) => {
+      const count = emailCountByAccount[a.id] ?? 0;
+      const connStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED' =
+        !a.aiProcessingAllowed
+          ? 'AI_DISABLED'
+          : a.syncStatus === 'ERROR'
+            ? 'SYNC_FAILED'
+            : a.status === 'CONNECTED'
+              ? a.lastSyncedAt
+                ? 'CONNECTED'
+                : 'SYNC_PENDING'
+              : a.status === 'SANDBOX'
+                ? 'DEMO_ONLY'
+                : 'NOT_CONNECTED';
+      return {
+        accountId: a.id,
+        provider: a.provider,
+        displayName: a.displayName,
+        emailAddress: a.emailAddress,
+        ownershipScope: a.ownershipScope,
+        connectionStatus: connStatus,
+        incomingMessageCount: count,
+        lastSyncedAt: a.lastSyncedAt?.toISOString() ?? null,
+        lastError: a.lastError,
+      };
+    });
+
+    for (const ep of ['GMAIL', 'OUTLOOK'] as const) {
+      const matching = emailAccountsStatus.filter((a) => a.provider === ep);
+      if (matching.length === 0) {
+        platforms.push({
+          platform: ep,
+          connectionStatus: 'NOT_CONNECTED',
+          incomingMessageCount: 0,
+          unreadCount: 0,
+          isDemoData: false,
+          detail: `${ep} account not connected`,
+        });
+      } else {
+        const total = matching.reduce((s, a) => s + a.incomingMessageCount, 0);
+        const anySyncFailed = matching.some((a) => a.connectionStatus === 'SYNC_FAILED');
+        const anyConnected = matching.some((a) => a.connectionStatus === 'CONNECTED');
+        const anySyncPending = matching.some((a) => a.connectionStatus === 'SYNC_PENDING');
+        const anyDemo = matching.some((a) => a.connectionStatus === 'DEMO_ONLY');
+        const status = anySyncFailed
+          ? 'SYNC_FAILED'
+          : anyConnected
+            ? 'CONNECTED'
+            : anySyncPending
+              ? 'SYNC_PENDING'
+              : anyDemo
+                ? 'DEMO_ONLY'
+                : 'NOT_CONNECTED';
+        platforms.push({
+          platform: ep,
+          connectionStatus: status,
+          incomingMessageCount: total,
+          unreadCount: total,
+          isDemoData: anyDemo && !anyConnected,
+          detail: `${matching.length} account(s) (${status}) — ${total} incoming email(s)`,
+        });
+      }
+    }
+
+    return {
+      totalIncomingMessages: inboundMessages.length + inboundEmailMessages.length,
+      totalIncomingChatMessages: inboundMessages.length,
+      totalIncomingEmails: inboundEmailMessages.length,
+      totalUnreadMessages: unreadConversations.reduce((s, c) => s + c.unreadCount, 0),
+      pendingDraftsCount: pendingDrafts,
+      hasConnectedEmailAccount: emailAccountsStatus.some((a) => a.connectionStatus === 'CONNECTED' || a.connectionStatus === 'SYNC_PENDING' || a.connectionStatus === 'DEMO_ONLY'),
+      hasAnyConfiguredEmailAccount: emailAccountsStatus.length > 0,
+      emailAccounts: emailAccountsStatus,
+      platforms,
+    };
+  }
+
+  /**
    * Level 1 — Overall Cross-Channel Intelligence Briefing.
    * Respects PRIVATE_USER mailbox privacy, AI Firewall, and returns explainable counts + next-action suggestions!
    */

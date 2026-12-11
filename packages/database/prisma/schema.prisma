@@ -313,6 +313,7 @@ model Workspace {
   recipientProfiles      RecipientProfile[]
   communicationActionItems CommunicationActionItem[]
   dailyBriefingPreferences DailyBriefingPreference[]
+  voiceTurnDiagnostics   VoiceTurnDiagnostic[]
 }
 
 model WorkspaceMembership {
@@ -1109,6 +1110,7 @@ model CommunicationActionItem {
   attachmentsJson       Json      @default("[]")
   missingInfoWarningsJson Json    @default("[]")
   status                String    @default("PENDING_REVIEW") // PENDING_REVIEW | APPROVED | SCHEDULED | SENDING | SENT | FAILED | CANCELLED
+  version               Int       @default(1)
   scheduledFor          DateTime?
   approvalInvalidatedAt DateTime?
   approvedAt            DateTime?
@@ -1150,6 +1152,53 @@ model DailyBriefingPreference {
   workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@unique([workspaceId, userId])
+}
+
+model UserVoicePreference {
+  id                   String   @id @default(cuid())
+  userId               String   @unique
+  spokenLanguage       String   @default("ur")
+  transcriptLanguage   String   @default("ur-Latn")
+  transcriptScript     String   @default("ROMAN_URDU") // ROMAN_URDU | URDU_SCRIPT | ENGLISH | HINDI_SCRIPT | ORIGINAL
+  aiResponseLanguage   String   @default("ur-Latn")
+  aiSpokenLanguage     String   @default("ur")
+  outboundLanguage     String   @default("MATCH_RECIPIENT")
+  autoDetect           Boolean  @default(true)
+  codeSwitchingEnabled Boolean  @default(true)
+  preferredVoice       String   @default("alloy")
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model VoiceTurnDiagnostic {
+  id                   String   @id @default(cuid())
+  workspaceId          String
+  userId               String
+  sessionId            String?
+  turnId               String
+  provider             String
+  model                String
+  rawTranscript        String
+  rawScript            String   @default("LATIN")
+  transcriptConfidence Float?
+  normalizedTranscript String
+  normalizationMs      Int      @default(0)
+  detectedIntent       String
+  resolvedContextJson  Json     @default("{}")
+  selectedToolsJson    Json     @default("[]")
+  toolOutcomeJson      Json     @default("[]")
+  draftId              String?
+  pendingActionId      String?
+  responseSource       String   @default("grounded_orchestrator")
+  totalLatencyMs       Int      @default(0)
+  estimatedCostUsd     Decimal  @default(0.000000) @db.Decimal(12, 6)
+  errorCode            String?
+  createdAt            DateTime @default(now())
+
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, userId, createdAt])
+  @@index([sessionId, createdAt])
 }
 
 model VoiceProposedAction {
