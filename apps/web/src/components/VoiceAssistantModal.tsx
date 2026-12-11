@@ -1,0 +1,978 @@
+'use client';
+
+import { API_URL, apiFetch } from '@/lib/api';
+import { useUiStore, type WorkspaceSummary } from '@/lib/store';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { getLanguageByCode } from '@tazko/shared';
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+type VoiceState =
+  | 'Ready'
+  | 'Connecting'
+  | 'Listening'
+  | 'Thinking'
+  | 'Speaking'
+  | 'Interrupted'
+  | 'Reconnecting'
+  | 'Connection failed'
+  | 'Budget exceeded'
+  | 'AI disabled';
+
+interface ProposedActionItem {
+  id: string;
+  toolName: string;
+  title: string;
+  summary: string;
+  targetChannel: string | null;
+  targetRecipient: string | null;
+  status: string;
+  executionResultJson?: Record<string, unknown> | null;
+}
+
+interface TranscriptEntry {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  provider?: string;
+  model?: string;
+  tools?: string[];
+  at: string;
+}
+
+interface VoiceCapabilitiesResponse {
+  aiEnabled: boolean;
+  budgetExceeded: boolean;
+  workspaceMode: string;
+  realtimeAvailable: boolean;
+  realtimeProvider: string | null;
+  realtimeModel: string | null;
+  ttsAvailable: boolean;
+  ttsProvider: string;
+  ttsModel: string;
+  sttAvailable: boolean;
+  sttProvider: string;
+  llmAvailable: boolean;
+  llmProvider: string;
+  llmModel: string;
+  supportedVoices: string[];
+  availableTools: Array<{ name: string; kind: string; description: string }>;
+  pendingActions: ProposedActionItem[];
+}
+
+export function VoiceAssistantModal({
+  workspace,
+  open,
+  onClose,
+}: {
+  workspace: WorkspaceSummary;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const { language, setLanguage, showToast } = useUiStore();
+  const qc = useQueryClient();
+  const isDukan = workspace.mode === 'DUKAN';
+  const langMeta = getLanguageByCode(language);
+
+  const [voiceState, setVoiceState] = useState<VoiceState>('Ready');
+  const [selectedVoice, setSelectedVoice] = useState('alloy');
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [engineMode, setEngineMode] = useState<'IDLE' | 'REALTIME_WEBRTC' | 'FALLBACK_PIPELINE'>('IDLE');
+  const [activeProviderLabel, setActiveProviderLabel] = useState<string>('');
+  const [muted, setMuted] = useState(false);
+  const [durationSec, setDurationSec] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [textInput, setTextInput] = useState('');
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [proposedActions, setProposedActions] = useState<ProposedActionItem[]>([]);
+  const [resolvingActionId, setResolvingActionId] = useState<string | null>(null);
+
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcRef = useRef<RTCDataChannel | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const analyserIntervalRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const { data: caps } = useQuery({
+    queryKey: ['voice-caps', workspace.id],
+    enabled: open,
+    queryFn: () =>
+      apiFetch<VoiceCapabilitiesResponse>(`/api/v1/workspaces/${workspace.id}/voice/capabilities`, {
+        workspaceId: workspace.id,
+      }),
+  });
+
+  useEffect(() => {
+    if (!caps) return;
+    if (!caps.aiEnabled) setVoiceState('AI disabled');
+    else if (caps.budgetExceeded) setVoiceState('Budget exceeded');
+    else if (voiceState === 'AI disabled' || voiceState === 'Budget exceeded') setVoiceState('Ready');
+    if (caps.pendingActions?.length) {
+      setProposedActions((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const merged = [...prev];
+        for (const a of caps.pendingActions) {
+          if (!existingIds.has(a.id)) merged.push(a);
+        }
+        return merged;
+      });
+    }
+  }, [caps, voiceState]);
+
+  // Session timer
+  useEffect(() => {
+    if (engineMode === 'IDLE') return;
+    const id = window.setInterval(() => setDurationSec((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [engineMode]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+  }, [transcript, proposedActions]);
+
+  const stopSpeaking = useCallback((markInterrupted = true) => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current.currentTime = 0;
+    }
+    if (dcRef.current && dcRef.current.readyState === 'open') {
+      dcRef.current.send(JSON.stringify({ type: 'response.cancel' }));
+    }
+    if (markInterrupted) {
+      setVoiceState('Interrupted');
+    }
+  }, []);
+
+  const cleanupMedia = useCallback(() => {
+    stopSpeaking(false);
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+    if (dcRef.current) {
+      dcRef.current.close();
+      dcRef.current = null;
+    }
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
+    }
+    if (analyserIntervalRef.current) {
+      window.clearInterval(analyserIntervalRef.current);
+      analyserIntervalRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setAudioLevel(0);
+  }, [stopSpeaking]);
+
+  useEffect(() => {
+    if (!open) {
+      cleanupMedia();
+      setEngineMode('IDLE');
+    }
+    return () => cleanupMedia();
+  }, [open, cleanupMedia]);
+
+  function startAudioLevelMeter(stream: MediaStream) {
+    try {
+      const ctx = new AudioContext();
+      audioCtxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const arr = new Uint8Array(analyser.frequencyBinCount);
+      analyserIntervalRef.current = window.setInterval(() => {
+        analyser.getByteFrequencyData(arr);
+        const avg = arr.reduce((s, v) => s + v, 0) / Math.max(1, arr.length);
+        setAudioLevel(Math.min(100, Math.round(avg * 1.4)));
+      }, 100);
+    } catch {
+      // AudioContext unavailable in headless/restricted environment
+    }
+  }
+
+  async function speakReply(text: string) {
+    setVoiceState('Speaking');
+    try {
+      const tts = await apiFetch<{ mode: string; mimeType?: string; audioBase64?: string }>(
+        `/api/v1/workspaces/${workspace.id}/voice/tts`,
+        { method: 'POST', workspaceId: workspace.id, body: { text, voice: selectedVoice } },
+      );
+      if (tts.mode === 'live' && tts.audioBase64) {
+        const audio = new Audio(`data:${tts.mimeType ?? 'audio/mpeg'};base64,${tts.audioBase64}`);
+        ttsAudioRef.current = audio;
+        audio.onended = () => setVoiceState(engineMode !== 'IDLE' ? 'Ready' : 'Ready');
+        audio.onerror = () => setVoiceState('Ready');
+        await audio.play();
+        return;
+      }
+    } catch {
+      // Fall through cleanly to browser SpeechSynthesis
+    }
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = language === 'urdu_script' || language === 'ur' ? 'ur-PK' : language === 'ar' ? 'ar-SA' : 'en-US';
+      utter.rate = 1.0;
+      utter.onend = () => setVoiceState('Ready');
+      utter.onerror = () => setVoiceState('Ready');
+      window.speechSynthesis.speak(utter);
+    } else {
+      setVoiceState('Ready');
+    }
+  }
+
+  async function submitUtterance(rawText: string, activeSessionId?: string | null) {
+    const clean = rawText.trim();
+    if (!clean) return;
+    stopSpeaking(false);
+    setErrorBanner(null);
+    setVoiceState('Thinking');
+    setTranscript((prev) => [
+      ...prev,
+      { id: `u_${Date.now()}`, role: 'user', text: clean, at: new Date().toISOString() },
+    ]);
+
+    try {
+      const res = await apiFetch<{
+        replyText: string;
+        provider: string;
+        model: string;
+        mode: string;
+        toolsExecuted: Array<{ toolName: string; kind: string; ok: boolean; error?: string }>;
+        proposedActions: ProposedActionItem[];
+        warning?: string;
+      }>(`/api/v1/workspaces/${workspace.id}/voice/turn`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { utterance: clean, sessionId: activeSessionId ?? sessionId ?? undefined, language },
+      });
+
+      setActiveProviderLabel(`${res.provider} / ${res.model}`);
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: `a_${Date.now()}`,
+          role: 'assistant',
+          text: res.replyText,
+          provider: res.provider,
+          model: res.model,
+          tools: res.toolsExecuted.map((t) => t.toolName),
+          at: new Date().toISOString(),
+        },
+      ]);
+      if (res.proposedActions?.length) {
+        setProposedActions((prev) => [...res.proposedActions, ...prev]);
+      }
+      void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
+      await speakReply(res.replyText);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice turn failed';
+      setErrorBanner(msg);
+      setVoiceState(msg.toLowerCase().includes('budget') ? 'Budget exceeded' : msg.toLowerCase().includes('firewall') ? 'AI disabled' : 'Connection failed');
+    }
+  }
+
+  async function startVoiceConversation() {
+    if (!caps?.aiEnabled) {
+      setVoiceState('AI disabled');
+      return;
+    }
+    if (caps.budgetExceeded) {
+      setVoiceState('Budget exceeded');
+      return;
+    }
+    setErrorBanner(null);
+    setVoiceState('Connecting');
+    setDurationSec(0);
+
+    try {
+      const session = await apiFetch<{
+        sessionId: string;
+        mode: 'REALTIME_WEBRTC' | 'FALLBACK_PIPELINE';
+        provider: string;
+        model: string;
+        voice: string;
+        ephemeralToken?: string;
+        callsUrl?: string;
+        realtimeFallbackReason?: string;
+      }>(`/api/v1/workspaces/${workspace.id}/voice/realtime-session`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { language, voice: selectedVoice, preferRealtime: true },
+      });
+
+      setSessionId(session.sessionId);
+      setActiveProviderLabel(`${session.provider} / ${session.model}`);
+
+      // Engine 1: True Azure OpenAI / OpenAI GA WebRTC Realtime Speech-to-Speech
+      if (session.mode === 'REALTIME_WEBRTC' && session.ephemeralToken && session.callsUrl) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          localStreamRef.current = stream;
+          startAudioLevelMeter(stream);
+
+          const pc = new RTCPeerConnection();
+          pcRef.current = pc;
+          stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+
+          pc.ontrack = (ev) => {
+            if (remoteAudioRef.current) {
+              remoteAudioRef.current.srcObject = ev.streams[0] ?? null;
+              void remoteAudioRef.current.play().catch(() => {});
+            }
+          };
+
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'disconnected') setVoiceState('Reconnecting');
+            if (pc.connectionState === 'failed') {
+              setVoiceState('Connection failed');
+              setErrorBanner('WebRTC Realtime connection dropped. You can reconnect or use text/mic fallback.');
+            }
+          };
+
+          const dc = pc.createDataChannel('oai-events');
+          dcRef.current = dc;
+          dc.onmessage = async (event) => {
+            try {
+              const msg = JSON.parse(String(event.data)) as {
+                type?: string;
+                transcript?: string;
+                name?: string;
+                call_id?: string;
+                arguments?: string;
+              };
+              if (msg.type === 'input_audio_buffer.speech_started') {
+                setVoiceState('Listening');
+              } else if (msg.type === 'response.audio.delta') {
+                setVoiceState('Speaking');
+              } else if (msg.type === 'response.done') {
+                setVoiceState('Listening');
+              } else if (msg.type === 'conversation.item.input_audio_transcription.completed' && msg.transcript) {
+                setTranscript((prev) => [...prev, { id: `u_${Date.now()}`, role: 'user', text: msg.transcript!, at: new Date().toISOString() }]);
+              } else if (msg.type === 'response.audio_transcript.done' && msg.transcript) {
+                setTranscript((prev) => [
+                  ...prev,
+                  { id: `a_${Date.now()}`, role: 'assistant', text: msg.transcript!, provider: session.provider, model: session.model, at: new Date().toISOString() },
+                ]);
+              } else if (msg.type === 'response.function_call_arguments.done' && msg.name && msg.call_id) {
+                setVoiceState('Thinking');
+                const parsedArgs = msg.arguments ? (JSON.parse(msg.arguments) as Record<string, unknown>) : {};
+                const toolResp = await apiFetch<{ result: { ok: boolean; data?: unknown; proposedAction?: ProposedActionItem; error?: string } }>(
+                  `/api/v1/workspaces/${workspace.id}/voice/tools/execute`,
+                  { method: 'POST', workspaceId: workspace.id, body: { toolName: msg.name, arguments: parsedArgs, sessionId: session.sessionId } },
+                );
+                if (toolResp.result.proposedAction) {
+                  setProposedActions((prev) => [toolResp.result.proposedAction!, ...prev]);
+                }
+                dc.send(
+                  JSON.stringify({
+                    type: 'conversation.item.create',
+                    item: { type: 'function_call_output', call_id: msg.call_id, output: JSON.stringify(toolResp.result) },
+                  }),
+                );
+                dc.send(JSON.stringify({ type: 'response.create' }));
+              }
+            } catch {
+              // ignore non-JSON events
+            }
+          };
+
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          const sdpResp = await fetch(session.callsUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${session.ephemeralToken}`,
+              'Content-Type': 'application/sdp',
+            },
+            body: offer.sdp,
+          });
+          if (!sdpResp.ok) throw new Error(`Realtime WebRTC handshake HTTP ${sdpResp.status}`);
+          const answerSdp = await sdpResp.text();
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+          setEngineMode('REALTIME_WEBRTC');
+          setVoiceState('Listening');
+          setTranscript((prev) => [
+            ...prev,
+            {
+              id: `s_${Date.now()}`,
+              role: 'system',
+              text: `Connected live via ${session.provider} WebRTC Realtime (${session.model}). Speak naturally — you can interrupt anytime.`,
+              at: new Date().toISOString(),
+            },
+          ]);
+          return;
+        } catch (webrtcErr) {
+          cleanupMedia();
+          setErrorBanner(
+            `WebRTC Realtime unavailable (${webrtcErr instanceof Error ? webrtcErr.message : 'mic permission denied'}). Switched to Live Voice Fallback Pipeline.`,
+          );
+        }
+      }
+
+      // Engine 2: Universal Live Voice Fallback Pipeline (STT + Business-Aware LLM + TTS / SpeechSynthesis)
+      setEngineMode('FALLBACK_PIPELINE');
+      setVoiceState('Ready');
+      setTranscript((prev) => [
+        ...prev,
+        {
+          id: `s_${Date.now()}`,
+          role: 'system',
+          text: isDukan
+            ? `AI Voice Ready (${session.provider}/${session.model}). Mic dabaa kar bolein ya neeche likhein.`
+            : `Connected via Live Voice Pipeline (${session.provider}/${session.model}). ${session.realtimeFallbackReason ?? ''}`,
+          at: new Date().toISOString(),
+        },
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start voice session';
+      setErrorBanner(msg);
+      setVoiceState('Connection failed');
+    }
+  }
+
+  async function toggleFallbackMicCapture() {
+    if (voiceState === 'Speaking') {
+      stopSpeaking(true);
+    }
+
+    // Stop active recording if currently listening
+    if (voiceState === 'Listening') {
+      if (speechRecRef.current) {
+        speechRecRef.current.stop();
+        speechRecRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setVoiceState('Thinking');
+      return;
+    }
+
+    // Prefer native browser SpeechRecognition for instant low-latency VAD if available, else MediaRecorder -> server STT!
+    const SpeechRecCtor =
+      typeof window !== 'undefined'
+        ? ((window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown }).SpeechRecognition ||
+            (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition)
+        : undefined;
+
+    if (SpeechRecCtor) {
+      try {
+        const rec = new SpeechRecCtor() as {
+          lang: string;
+          interimResults: boolean;
+          continuous: boolean;
+          onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+          onerror: (e: { error: string }) => void;
+          onend: () => void;
+          start: () => void;
+          stop: () => void;
+        };
+        rec.lang = language === 'urdu_script' || language === 'ur' ? 'ur-PK' : language === 'ar' ? 'ar-SA' : 'en-US';
+        rec.interimResults = false;
+        rec.continuous = false;
+        rec.onresult = (e) => {
+          const text = e.results[0]?.[0]?.transcript;
+          if (text) void submitUtterance(text);
+          else setVoiceState('Ready');
+        };
+        rec.onerror = (e) => {
+          setErrorBanner(`Microphone/Speech note: ${e.error}. You can also type below.`);
+          setVoiceState('Ready');
+        };
+        rec.onend = () => {
+          speechRecRef.current = null;
+        };
+        speechRecRef.current = rec;
+        setVoiceState('Listening');
+        rec.start();
+        return;
+      } catch {
+        // fall through to MediaRecorder
+      }
+    }
+
+    // MediaRecorder -> Server-side Gemini/Azure Whisper STT
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      localStreamRef.current = stream;
+      startAudioLevelMeter(stream);
+      audioChunksRef.current = [];
+      const mr = new MediaRecorder(stream);
+      mediaRecorderRef.current = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      mr.onstop = async () => {
+        const blob = new Blob(audioChunksRef.current, { type: mr.mimeType || 'audio/webm' });
+        stream.getTracks().forEach((t) => t.stop());
+        if (blob.size < 200) {
+          setVoiceState('Ready');
+          return;
+        }
+        setVoiceState('Thinking');
+        try {
+          const form = new FormData();
+          form.append('file', blob, 'voice-input.webm');
+          const token = window.localStorage.getItem('tazko_token');
+          const resp = await fetch(`${API_URL}/api/v1/workspaces/${workspace.id}/voice/transcribe`, {
+            method: 'POST',
+            headers: { 'x-workspace-id': workspace.id, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+            credentials: 'include',
+            body: form,
+          });
+          const json = (await resp.json()) as { transcript?: string; warning?: string };
+          if (json.transcript?.trim()) {
+            await submitUtterance(json.transcript);
+          } else {
+            setErrorBanner(json.warning ?? 'Could not hear speech clearly — please try again or type below.');
+            setVoiceState('Ready');
+          }
+        } catch (err) {
+          setErrorBanner(err instanceof Error ? err.message : 'Transcription failed');
+          setVoiceState('Connection failed');
+        }
+      };
+      setVoiceState('Listening');
+      mr.start();
+    } catch {
+      setErrorBanner('Microphone permission denied or unavailable. Use the text input below to talk with TAZKO.');
+      setVoiceState('Ready');
+    }
+  }
+
+  function toggleMute() {
+    const next = !muted;
+    setMuted(next);
+    if (localStreamRef.current) {
+      localStreamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = !next;
+      });
+    }
+  }
+
+  async function endConversation() {
+    cleanupMedia();
+    if (sessionId) {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/voice/sessions/${sessionId}/end`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { durationSec },
+      }).catch(() => {});
+    }
+    setEngineMode('IDLE');
+    setSessionId(null);
+    setDurationSec(0);
+    setVoiceState('Ready');
+  }
+
+  async function resolveProposedAction(actionId: string, decision: 'confirm' | 'cancel') {
+    setResolvingActionId(actionId);
+    try {
+      if (decision === 'confirm') {
+        const res = await apiFetch<{ ok: boolean; action: ProposedActionItem; result: { detail?: string; error?: string } }>(
+          `/api/v1/workspaces/${workspace.id}/voice/actions/${actionId}/confirm`,
+          { method: 'POST', workspaceId: workspace.id },
+        );
+        setProposedActions((prev) => prev.map((a) => (a.id === actionId ? res.action : a)));
+        const report = res.result?.detail ?? res.result?.error ?? (res.ok ? 'Action executed!' : 'Action failed');
+        setTranscript((prev) => [
+          ...prev,
+          { id: `act_${Date.now()}`, role: 'assistant', text: `${res.ok ? '✅' : '⚠️'} ${report}`, at: new Date().toISOString() },
+        ]);
+        showToast(report);
+        void qc.invalidateQueries({ queryKey: ['conversations', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['orders', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['khata', workspace.id] });
+      } else {
+        await apiFetch(`/api/v1/workspaces/${workspace.id}/voice/actions/${actionId}/cancel`, {
+          method: 'POST',
+          workspaceId: workspace.id,
+        });
+        setProposedActions((prev) => prev.map((a) => (a.id === actionId ? { ...a, status: 'CANCELLED' } : a)));
+        showToast('Proposed action cancelled — nothing was sent or changed.');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action update failed');
+    } finally {
+      setResolvingActionId(null);
+    }
+  }
+
+  if (!open) return null;
+
+  const mins = String(Math.floor(durationSec / 60)).padStart(2, '0');
+  const secs = String(durationSec % 60).padStart(2, '0');
+
+  const stateBadgeStyle =
+    voiceState === 'Listening'
+      ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      : voiceState === 'Speaking'
+        ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+        : voiceState === 'Thinking' || voiceState === 'Connecting' || voiceState === 'Reconnecting'
+          ? 'bg-amber-100 text-amber-900 border-amber-300'
+          : voiceState === 'Connection failed' || voiceState === 'Budget exceeded' || voiceState === 'AI disabled'
+            ? 'bg-rose-100 text-rose-800 border-rose-300'
+            : 'bg-slate-100 text-slate-800 border-slate-300';
+
+  const quickPrompts = isDukan
+    ? [
+        'Aaj ki sales aur total udhaar kitna hai?',
+        'Rate list prices check karo',
+        'Bilal ko WhatsApp pe bolo ke order ready hai',
+        'Tariq ka khata balance check karo',
+      ]
+    : [
+        'Give me today business summary',
+        'Which customers are awaiting a reply?',
+        'Bilal ko WhatsApp pe bolo ke order ready hai',
+        'What is our DHA free delivery policy?',
+      ];
+
+  return (
+    <div
+      data-testid="voice-assistant-modal"
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-2 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        dir={langMeta.rtl ? 'rtl' : 'ltr'}
+        className="w-full max-w-2xl max-h-[92vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
+        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <audio ref={remoteAudioRef} autoPlay className="hidden" />
+
+        {/* Header */}
+        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="font-extrabold text-base" style={{ fontFamily: 'var(--font-display)' }}>
+                🎙️ {isDukan ? 'TAZKO Bol Kar Madad (Voice AI)' : 'TAZKO Voice Assistant'}
+              </h2>
+              <span data-testid="voice-state-badge" className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border whitespace-nowrap ${stateBadgeStyle}`}>
+                {voiceState}
+              </span>
+              {engineMode !== 'IDLE' && (
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-black/5">
+                  ⏱ {mins}:{secs}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
+              <span>
+                Provider:{' '}
+                <strong>
+                  {activeProviderLabel || (caps?.realtimeAvailable ? `${caps.realtimeProvider} Realtime (${caps.realtimeModel})` : `${caps?.llmProvider ?? 'Checking'} (${caps?.llmModel ?? '...'})`)}
+                </strong>
+              </span>
+              <span>•</span>
+              <span>{engineMode === 'REALTIME_WEBRTC' ? 'WebRTC Speech-to-Speech' : 'Business-Aware Voice Pipeline'}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Voice assistant language"
+              className="px-2 py-1 text-xs tazko-input"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+            >
+              <option value="ur">PK Roman Urdu</option>
+              <option value="urdu_script">PK اردو</option>
+              <option value="en">US English</option>
+              <option value="ar">AE العربية</option>
+            </select>
+            <select
+              aria-label="Voice style"
+              className="px-2 py-1 text-xs tazko-input"
+              value={selectedVoice}
+              onChange={(e) => setSelectedVoice(e.target.value)}
+            >
+              {(caps?.supportedVoices ?? ['alloy', 'coral', 'echo', 'sage', 'shimmer', 'verse']).map((v) => (
+                <option key={v} value={v}>
+                  🔊 {v}
+                </option>
+              ))}
+            </select>
+            <button type="button" onClick={onClose} className="px-2 py-1 text-sm font-bold" aria-label="Close voice assistant">
+              ✕
+            </button>
+          </div>
+        </div>
+
+        {/* Animated Listening / Speaking Visualizer + Controls */}
+        <div className="p-4 border-b flex flex-col items-center gap-3" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
+          <div className="relative flex items-center justify-center">
+            <div
+              className={`w-20 h-20 rounded-full flex items-center justify-center text-white text-2xl shadow-lg transition-transform ${
+                voiceState === 'Listening'
+                  ? 'bg-emerald-600 ring-8 ring-emerald-300/60 scale-105'
+                  : voiceState === 'Speaking'
+                    ? 'bg-indigo-600 ring-8 ring-indigo-300/60 scale-105'
+                    : voiceState === 'Thinking' || voiceState === 'Connecting'
+                      ? 'bg-amber-500 ring-4 ring-amber-200'
+                      : isDukan
+                        ? 'bg-emerald-600'
+                        : 'bg-indigo-600'
+              }`}
+              style={{ transform: audioLevel > 10 ? `scale(${1 + Math.min(0.18, audioLevel / 450)})` : undefined }}
+            >
+              {voiceState === 'Listening' ? '🎙️' : voiceState === 'Speaking' ? '🔊' : voiceState === 'Thinking' ? '✨' : '🎤'}
+            </div>
+          </div>
+
+          {/* Animated Waveform Bars */}
+          <div className="flex items-end justify-center gap-1 h-6" aria-hidden="true">
+            {[16, 28, 42, 60, 48, 34, 56, 40, 24, 18].map((base, idx) => {
+              const active = voiceState === 'Listening' || voiceState === 'Speaking';
+              const h = active ? Math.max(20, ((base + audioLevel + idx * 9) % 100)) : 20;
+              return (
+                <span
+                  key={idx}
+                  className={`w-1.5 rounded-full transition-all duration-150 ${
+                    voiceState === 'Listening' ? 'bg-emerald-500' : voiceState === 'Speaking' ? 'bg-indigo-500' : 'bg-slate-300'
+                  }`}
+                  style={{ height: `${Math.round((h / 100) * 24)}px` }}
+                />
+              );
+            })}
+          </div>
+
+          {/* Primary Voice Action Controls */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {engineMode === 'IDLE' ? (
+              <button
+                type="button"
+                data-testid="start-voice-btn"
+                disabled={voiceState === 'AI disabled' || voiceState === 'Budget exceeded' || voiceState === 'Connecting'}
+                onClick={startVoiceConversation}
+                className={`px-4 py-2 rounded-xl text-xs font-bold text-white whitespace-nowrap disabled:opacity-50 ${
+                  isDukan ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
+              >
+                {voiceState === 'Connecting'
+                  ? 'Connecting...'
+                  : caps?.realtimeAvailable
+                    ? '🎙️ Start Realtime Voice'
+                    : isDukan
+                      ? '🎙️ Baat Shuru Karein'
+                      : '🎙️ Start Voice Session'}
+              </button>
+            ) : (
+              <>
+                {engineMode === 'FALLBACK_PIPELINE' && (
+                  <button
+                    type="button"
+                    onClick={toggleFallbackMicCapture}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold text-white whitespace-nowrap ${
+                      voiceState === 'Listening' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
+                  >
+                    {voiceState === 'Listening' ? '⏹ Stop Listening' : '🎙️ Hold / Tap to Speak'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  className="px-3 py-2 rounded-xl text-xs font-bold border whitespace-nowrap"
+                  style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-surface)' }}
+                >
+                  {muted ? '🔇 Unmute' : '🔊 Mute'}
+                </button>
+                {voiceState === 'Speaking' && (
+                  <button
+                    type="button"
+                    onClick={() => stopSpeaking(true)}
+                    className="px-3 py-2 rounded-xl text-xs font-bold bg-amber-500 text-white whitespace-nowrap"
+                  >
+                    ✋ Interrupt
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={endConversation}
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-rose-600 text-white hover:bg-rose-700 whitespace-nowrap"
+                >
+                  ⏹ End Conversation
+                </button>
+              </>
+            )}
+          </div>
+
+          {errorBanner && (
+            <div className="w-full p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between gap-2">
+              <span>⚠️ {errorBanner}</span>
+              <button type="button" onClick={startVoiceConversation} className="px-2 py-1 rounded bg-rose-600 text-white font-bold whitespace-nowrap">
+                ↻ Reconnect
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Transcript + Safe Confirmation Action Cards */}
+        <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 min-h-[220px]">
+          {transcript.length === 0 && (
+            <div className="space-y-3 text-center py-4">
+              <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                {isDukan
+                  ? 'Aap sales, udhaar khata, rate list pooch sakte hain ya WhatsApp message tayyar karwa sakte hain (bina aapki ijazat koi message send nahi hoga).'
+                  : 'Ask about live orders, sales, Khata balances, unread chats, Knowledge Base policies, or prepare confirmed WhatsApp/Telegram actions.'}
+              </div>
+              <div className="flex flex-wrap justify-center gap-1.5">
+                {quickPrompts.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => void submitUtterance(p)}
+                    className="px-3 py-1.5 rounded-full text-xs font-semibold border hover:border-indigo-400 transition"
+                    style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}
+                  >
+                    💬 {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {transcript.map((item) => (
+            <div key={item.id} className={`flex flex-col ${item.role === 'user' ? 'items-end' : 'items-start'}`}>
+              <div
+                className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm border ${
+                  item.role === 'user'
+                    ? 'bg-indigo-600 text-white border-transparent'
+                    : item.role === 'system'
+                      ? 'bg-amber-50 text-amber-950 border-amber-200 text-xs'
+                      : ''
+                }`}
+                style={item.role === 'assistant' ? { background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' } : undefined}
+              >
+                <div className="whitespace-pre-wrap leading-relaxed">{item.text}</div>
+                {(item.model || (item.tools && item.tools.length > 0)) && (
+                  <div className="mt-1.5 pt-1 border-t border-black/10 text-[10px] opacity-75 flex flex-wrap gap-1.5 font-mono">
+                    {item.model && <span>{item.provider}/{item.model}</span>}
+                    {item.tools?.map((t) => (
+                      <span key={t} className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                        🔧 {t}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {/* Explicit Human-Approval Confirmation Cards (Outbound & Mutating Actions) */}
+          {proposedActions.map((act) => (
+            <div
+              key={act.id}
+              data-testid={`voice-action-${act.id}`}
+              className={`p-3.5 rounded-2xl border-2 space-y-2 text-xs ${
+                act.status === 'PENDING_CONFIRMATION'
+                  ? 'border-amber-400 bg-amber-50/80 text-amber-950'
+                  : act.status === 'EXECUTED'
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                    : 'border-slate-300 bg-slate-100 text-slate-700'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-extrabold text-sm">🛡️ {act.title}</div>
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-white/80 border">
+                  {act.status}
+                </span>
+              </div>
+              <div className="whitespace-pre-wrap leading-snug">{act.summary}</div>
+              {act.status === 'PENDING_CONFIRMATION' ? (
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-testid="confirm-voice-action-btn"
+                    disabled={resolvingActionId === act.id}
+                    onClick={() => resolveProposedAction(act.id, 'confirm')}
+                    className="px-3.5 py-1.5 rounded-xl font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {resolvingActionId === act.id ? 'Executing...' : '✓ Confirm & Execute'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolvingActionId === act.id}
+                    onClick={() => resolveProposedAction(act.id, 'cancel')}
+                    className="px-3 py-1.5 rounded-xl font-bold border bg-white text-slate-800 whitespace-nowrap"
+                  >
+                    ✕ Cancel
+                  </button>
+                </div>
+              ) : (
+                act.executionResultJson && (
+                  <div className="text-[11px] font-semibold">
+                    Result: {String((act.executionResultJson as { detail?: string; error?: string }).detail ?? (act.executionResultJson as { error?: string }).error ?? act.status)}
+                  </div>
+                )
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Text Input Fallback Bar */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!textInput.trim()) return;
+            const q = textInput;
+            setTextInput('');
+            void submitUtterance(q);
+          }}
+          className="p-3 border-t flex gap-2"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <input
+            data-testid="voice-text-input"
+            className="flex-1 px-3 py-2 text-xs sm:text-sm tazko-input"
+            value={textInput}
+            onChange={(e) => setTextInput(e.target.value)}
+            placeholder={
+              isDukan
+                ? 'Yahan likhein ya mic use karein (e.g. "Bilal ko WhatsApp pe bolo ke order ready hai")'
+                : 'Type fallback or speak (e.g. "Ali ko WhatsApp pe bolo ke order ready hai")'
+            }
+          />
+          <button
+            type="submit"
+            disabled={!textInput.trim() || voiceState === 'Thinking' || voiceState === 'AI disabled' || voiceState === 'Budget exceeded'}
+            className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
+          >
+            Send
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -7,6 +7,7 @@ import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
+import { VoiceAssistantModal } from './VoiceAssistantModal';
 import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
 import { InboxView } from './views/InboxView';
 import {
@@ -62,6 +63,7 @@ export function TazkoShell() {
   } | null>(null);
   const [langSearch, setLangSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
 
   useEffect(() => {
@@ -337,6 +339,18 @@ export function TazkoShell() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="global-voice-btn"
+              aria-label="Open TAZKO Voice Assistant"
+              onClick={() => setVoiceOpen(true)}
+              className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-bold text-white shadow-xs whitespace-nowrap transition ${
+                isDukan ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-indigo-600 hover:bg-indigo-700'
+              }`}
+            >
+              <span aria-hidden="true">🎙️</span>
+              <span className="hidden md:inline">{isDukan ? 'Bol Kar Madad' : 'Voice AI'}</span>
+            </button>
             <AiHealthIndicator workspace={activeWorkspace} />
             <button
               type="button"
@@ -526,6 +540,9 @@ export function TazkoShell() {
           </div>
         </div>
       )}
+
+      {/* Global Voice Assistant Modal (Azure Realtime WebRTC + Live Fallback Pipeline) */}
+      <VoiceAssistantModal workspace={activeWorkspace} open={voiceOpen} onClose={() => setVoiceOpen(false)} />
 
       {/* Toast */}
       {toastMessage && (

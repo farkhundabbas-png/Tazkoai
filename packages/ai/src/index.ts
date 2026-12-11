@@ -5,7 +5,15 @@ import { z } from 'zod';
 
 export type AiProviderName = 'gemini' | 'openai' | 'anthropic' | 'azure_openai' | 'openai_compatible' | 'local';
 export type AiTaskComplexity = 'light' | 'heavy';
-export type AiCapabilityName = 'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings';
+export type AiCapabilityName =
+  | 'text'
+  | 'structuredJson'
+  | 'translation'
+  | 'vision'
+  | 'audio'
+  | 'embeddings'
+  | 'tts'
+  | 'realtime';
 export type AiTaskKind =
   | 'text'
   | 'summary'
@@ -20,7 +28,9 @@ export type AiTaskKind =
   | 'ocr'
   | 'audio'
   | 'transcription'
-  | 'embeddings';
+  | 'embeddings'
+  | 'tts'
+  | 'realtime';
 
 export type AiFallbackPolicy = 'MANUAL' | 'APPROVED_LIST' | 'SAME_PROVIDER_BUDGET' | 'CROSS_PROVIDER_EXPLICIT';
 export type AiCapabilityStatus =
@@ -40,13 +50,18 @@ export interface ProviderCapabilities {
   supportsVision: boolean;
   supportsEmbeddings: boolean;
   supportsStructuredJson: boolean;
+  supportsTts: boolean;
+  supportsRealtime: boolean;
   supportsModelDiscovery: boolean;
   requiresBaseUrl?: boolean;
   recommendedLightModel: string;
   recommendedHeavyModel: string;
   recommendedEmbeddingModel: string | null;
   recommendedEmbeddingDims: number | null;
+  recommendedTtsModel: string | null;
+  recommendedRealtimeModel: string | null;
   supportedEmbeddingDims: number[];
+  defaultApiVersion?: string;
   officialDocsUrl: string;
 }
 
@@ -57,6 +72,8 @@ export const AI_CAPABILITY_NAMES: AiCapabilityName[] = [
   'vision',
   'audio',
   'embeddings',
+  'tts',
+  'realtime',
 ];
 
 export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabilities> = {
@@ -67,11 +84,15 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: true,
     supportsEmbeddings: true,
     supportsStructuredJson: true,
+    supportsTts: false,
+    supportsRealtime: false,
     supportsModelDiscovery: true,
     recommendedLightModel: 'gemini-3.5-flash-lite',
     recommendedHeavyModel: 'gemini-3.5-flash',
     recommendedEmbeddingModel: 'gemini-embedding-001',
     recommendedEmbeddingDims: 768,
+    recommendedTtsModel: null,
+    recommendedRealtimeModel: null,
     supportedEmbeddingDims: [768, 1536, 3072],
     officialDocsUrl: 'https://ai.google.dev/api/models',
   },
@@ -82,11 +103,15 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: true,
     supportsEmbeddings: true,
     supportsStructuredJson: true,
+    supportsTts: true,
+    supportsRealtime: true,
     supportsModelDiscovery: true,
     recommendedLightModel: 'gpt-4.1-mini',
     recommendedHeavyModel: 'gpt-4.1',
     recommendedEmbeddingModel: 'text-embedding-3-small',
     recommendedEmbeddingDims: 1536,
+    recommendedTtsModel: 'gpt-4o-mini-tts',
+    recommendedRealtimeModel: 'gpt-realtime',
     supportedEmbeddingDims: [768, 1536],
     officialDocsUrl: 'https://platform.openai.com/docs/models',
   },
@@ -97,11 +122,15 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: true,
     supportsEmbeddings: false,
     supportsStructuredJson: true,
+    supportsTts: false,
+    supportsRealtime: false,
     supportsModelDiscovery: true,
     recommendedLightModel: 'claude-3-5-haiku-latest',
     recommendedHeavyModel: 'claude-sonnet-4-20250514',
     recommendedEmbeddingModel: null,
     recommendedEmbeddingDims: null,
+    recommendedTtsModel: null,
+    recommendedRealtimeModel: null,
     supportedEmbeddingDims: [],
     officialDocsUrl: 'https://docs.anthropic.com/en/docs/about-claude/models/overview',
   },
@@ -112,13 +141,18 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: true,
     supportsEmbeddings: true,
     supportsStructuredJson: true,
-    supportsModelDiscovery: false,
+    supportsTts: true,
+    supportsRealtime: true,
+    supportsModelDiscovery: true,
     requiresBaseUrl: true,
     recommendedLightModel: 'gpt-4o-mini',
     recommendedHeavyModel: 'gpt-4o',
     recommendedEmbeddingModel: 'text-embedding-3-small',
     recommendedEmbeddingDims: 1536,
+    recommendedTtsModel: 'tts-1',
+    recommendedRealtimeModel: 'gpt-realtime',
     supportedEmbeddingDims: [768, 1536],
+    defaultApiVersion: '2024-10-21',
     officialDocsUrl: 'https://learn.microsoft.com/en-us/azure/ai-services/openai/concepts/models',
   },
   openai_compatible: {
@@ -128,12 +162,16 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: true,
     supportsEmbeddings: true,
     supportsStructuredJson: true,
+    supportsTts: false,
+    supportsRealtime: false,
     supportsModelDiscovery: true,
     requiresBaseUrl: true,
     recommendedLightModel: 'llama-3.3-70b-versatile',
     recommendedHeavyModel: 'llama-3.3-70b-versatile',
     recommendedEmbeddingModel: 'text-embedding-3-small',
     recommendedEmbeddingDims: 1536,
+    recommendedTtsModel: null,
+    recommendedRealtimeModel: null,
     supportedEmbeddingDims: [768, 1536],
     officialDocsUrl: 'https://platform.openai.com/docs/api-reference',
   },
@@ -144,12 +182,16 @@ export const AI_PROVIDER_CAPABILITIES: Record<AiProviderName, ProviderCapabiliti
     supportsVision: false,
     supportsEmbeddings: true,
     supportsStructuredJson: true,
+    supportsTts: false,
+    supportsRealtime: false,
     supportsModelDiscovery: true,
     requiresBaseUrl: true,
     recommendedLightModel: 'qwen2.5:7b',
     recommendedHeavyModel: 'qwen2.5:14b',
     recommendedEmbeddingModel: 'nomic-embed-text',
     recommendedEmbeddingDims: 768,
+    recommendedTtsModel: null,
+    recommendedRealtimeModel: null,
     supportedEmbeddingDims: [768],
     officialDocsUrl: 'https://github.com/ollama/ollama/blob/main/docs/openai.md',
   },
@@ -159,6 +201,12 @@ export interface AiProviderConfig {
   provider: AiProviderName;
   apiKey?: string;
   baseUrl?: string;
+  region?: string | null;
+  apiVersion?: string | null;
+  authMethod?: 'API_KEY' | 'ENTRA_ID';
+  entraTenantId?: string | null;
+  entraClientId?: string | null;
+  entraClientSecret?: string | null;
   lightModel: string;
   heavyModel: string;
   structuredModel?: string | null;
@@ -167,6 +215,9 @@ export interface AiProviderConfig {
   audioModel?: string | null;
   embeddingModel?: string | null;
   embeddingDims?: number | null;
+  ttsModel?: string | null;
+  ttsVoice?: string | null;
+  realtimeModel?: string | null;
   fallbackPolicy?: AiFallbackPolicy;
   approvedFallbackModels?: string[];
 }
@@ -411,13 +462,21 @@ export function resolveModelForTask(cfg: AiProviderConfig, task: AiTaskKind): st
       const m = cfg.embeddingModel?.trim() || caps.recommendedEmbeddingModel;
       return m ? normalizeModelId(m) : null;
     }
+    case 'tts': {
+      const m = cfg.ttsModel?.trim() || caps.recommendedTtsModel;
+      return m ? normalizeModelId(m) : null;
+    }
+    case 'realtime': {
+      const m = cfg.realtimeModel?.trim() || caps.recommendedRealtimeModel;
+      return m ? normalizeModelId(m) : null;
+    }
     case 'vision':
     case 'ocr':
       return normalizeModelId(cfg.visionModel?.trim() || cfg.heavyModel || cfg.lightModel);
     case 'audio':
     case 'transcription':
-      if (cfg.provider === 'openai' && !cfg.audioModel?.trim()) {
-        return 'whisper-1';
+      if ((cfg.provider === 'openai' || cfg.provider === 'azure_openai') && !cfg.audioModel?.trim()) {
+        return cfg.provider === 'azure_openai' ? 'whisper' : 'whisper-1';
       }
       return normalizeModelId(cfg.audioModel?.trim() || cfg.heavyModel || cfg.lightModel);
     case 'structuredJson':
@@ -705,6 +764,8 @@ function classifyGeminiModel(m: {
     vision: isMultimodalGemini,
     audio: isMultimodalGemini || isTranscribeOnly,
     embeddings: isEmbed,
+    tts: isTts,
+    realtime: false,
   };
 
   const recommendedFor: AiCapabilityName[] = [];
@@ -735,29 +796,33 @@ function classifyOpenAiLikeModel(idRaw: string, provider: AiProviderName): Disco
   const id = normalizeModelId(idRaw);
   const lower = id.toLowerCase();
   const isEmbed = lower.includes('embed');
-  const isAudio = lower.includes('whisper') || lower.includes('transcribe') || lower.includes('audio');
-  const isImageOnly = lower.includes('dall-e') || lower.includes('gpt-image') || lower.includes('tts-');
-  const isChat = !isEmbed && !isImageOnly && !lower.startsWith('whisper') && !lower.includes('moderation');
+  const isTts = lower.includes('tts') || lower.includes('speech');
+  const isRealtime = lower.includes('realtime');
+  const isAudio = lower.includes('whisper') || lower.includes('transcribe') || (lower.includes('audio') && !isTts && !isRealtime);
+  const isImageOnly = lower.includes('dall-e') || lower.includes('gpt-image');
+  const isChat = !isEmbed && !isImageOnly && !isTts && !isRealtime && !lower.startsWith('whisper') && !lower.includes('moderation');
   const supportsVision = isChat && (lower.includes('gpt-4') || lower.includes('gpt-5') || lower.includes('o1') || lower.includes('o3') || lower.includes('o4') || lower.includes('vision') || lower.includes('vl'));
   const costTier: 'economy' | 'standard' | 'premium' =
     lower.includes('mini') || lower.includes('nano') || lower.includes('small') || isEmbed
       ? 'economy'
-      : lower.includes('o1') || lower.includes('o3') || lower.includes('pro') || lower.includes('large')
+      : lower.includes('o1') || lower.includes('o3') || lower.includes('pro') || lower.includes('large') || isRealtime
         ? 'premium'
         : 'standard';
 
   const recommendedFor: AiCapabilityName[] = [];
   if (isEmbed && (lower.includes('3-small') || lower.includes('nomic'))) recommendedFor.push('embeddings');
+  if (isTts) recommendedFor.push('tts');
+  if (isRealtime) recommendedFor.push('realtime');
   if (lower === 'gpt-4.1-mini' || lower === 'gpt-4o-mini') recommendedFor.push('text', 'structuredJson', 'translation');
   if (lower === 'gpt-4.1' || lower === 'gpt-4o') recommendedFor.push('vision');
-  if (lower === 'whisper-1' || lower.includes('gpt-4o-mini-transcribe')) recommendedFor.push('audio');
+  if (lower === 'whisper-1' || lower === 'whisper' || lower.includes('transcribe')) recommendedFor.push('audio');
 
   return {
     id,
     displayName: id,
     description: `${AI_PROVIDER_CAPABILITIES[provider].displayName} model`,
     provider,
-    supportedMethods: isEmbed ? ['embeddings'] : isAudio ? ['audio/transcriptions'] : ['chat/completions'],
+    supportedMethods: isEmbed ? ['embeddings'] : isRealtime ? ['realtime'] : isTts ? ['audio/speech'] : isAudio ? ['audio/transcriptions'] : ['chat/completions'],
     capabilities: {
       text: isChat,
       structuredJson: isChat,
@@ -765,6 +830,8 @@ function classifyOpenAiLikeModel(idRaw: string, provider: AiProviderName): Disco
       vision: supportsVision,
       audio: isAudio,
       embeddings: isEmbed,
+      tts: isTts,
+      realtime: isRealtime,
     },
     recommendedFor,
     status: 'AVAILABLE',
@@ -781,7 +848,7 @@ function getFallbackRegistryModels(provider: AiProviderName): DiscoveredModel[] 
         description: 'Fast economy Claude model for drafts, translation, and structured extraction.',
         provider: 'anthropic',
         supportedMethods: ['messages'],
-        capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false },
+        capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false, tts: false, realtime: false },
         recommendedFor: ['text', 'structuredJson', 'translation'],
         status: 'AVAILABLE',
         costTier: 'economy',
@@ -792,7 +859,7 @@ function getFallbackRegistryModels(provider: AiProviderName): DiscoveredModel[] 
         description: 'Balanced reasoning and vision model.',
         provider: 'anthropic',
         supportedMethods: ['messages'],
-        capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false },
+        capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false, tts: false, realtime: false },
         recommendedFor: ['vision'],
         status: 'AVAILABLE',
         costTier: 'standard',
@@ -806,6 +873,9 @@ function getFallbackRegistryModels(provider: AiProviderName): DiscoveredModel[] 
       ? [classifyOpenAiLikeModel(caps.recommendedHeavyModel, provider)]
       : []),
     ...(caps.recommendedEmbeddingModel ? [classifyOpenAiLikeModel(caps.recommendedEmbeddingModel, provider)] : []),
+    ...(caps.recommendedTtsModel ? [classifyOpenAiLikeModel(caps.recommendedTtsModel, provider)] : []),
+    ...(caps.recommendedRealtimeModel ? [classifyOpenAiLikeModel(caps.recommendedRealtimeModel, provider)] : []),
+    ...(provider === 'azure_openai' ? [classifyOpenAiLikeModel('whisper', provider)] : []),
   ];
   return list;
 }
@@ -816,11 +886,73 @@ function getFallbackRegistryModels(provider: AiProviderName): DiscoveredModel[] 
 
 export class AiGateway {
   private readonly translationCache = new Map<string, string>();
+  private readonly entraTokenCache = new Map<string, { token: string; expiresAt: number }>();
 
   /**
-   * Provider-specific live dynamic model discovery (paginated for Gemini, official Models API for OpenAI/Anthropic/Local).
+   * Resolves official Microsoft Azure OpenAI authentication headers:
+   * - API_KEY: `api-key: <key>` (or `Authorization: Bearer <key>` on /openai/v1/realtime/client_secrets)
+   * - ENTRA_ID: `Authorization: Bearer <entra_token>` (either direct bearer token or client_credentials OAuth2 exchange)
    */
-  async discoverModels(cfg: Pick<AiProviderConfig, 'provider' | 'apiKey' | 'baseUrl'>): Promise<{
+  private async resolveAzureAuthHeaders(
+    cfg: Pick<AiProviderConfig, 'apiKey' | 'authMethod' | 'entraTenantId' | 'entraClientId' | 'entraClientSecret'>,
+    preferBearer = false,
+  ): Promise<Record<string, string>> {
+    if (cfg.authMethod === 'ENTRA_ID') {
+      if (cfg.entraTenantId && cfg.entraClientId && cfg.entraClientSecret) {
+        const cacheKey = `${cfg.entraTenantId}:${cfg.entraClientId}`;
+        const cached = this.entraTokenCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now() + 60_000) {
+          return { Authorization: `Bearer ${cached.token}` };
+        }
+        const tokenResp = await fetch(
+          `https://login.microsoftonline.com/${encodeURIComponent(cfg.entraTenantId)}/oauth2/v2.0/token`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: cfg.entraClientId,
+              client_secret: cfg.entraClientSecret,
+              scope: 'https://cognitiveservices.azure.com/.default',
+              grant_type: 'client_credentials',
+            }).toString(),
+            signal: AbortSignal.timeout(12000),
+          },
+        );
+        const tokenJson = (await tokenResp.json().catch(() => ({}))) as {
+          access_token?: string;
+          expires_in?: number;
+          error_description?: string;
+        };
+        if (!tokenResp.ok || !tokenJson.access_token) {
+          throw Object.assign(
+            new Error(sanitizeProviderError(tokenJson.error_description ?? `Entra ID OAuth2 HTTP ${tokenResp.status}`)),
+            { httpStatus: tokenResp.status },
+          );
+        }
+        this.entraTokenCache.set(cacheKey, {
+          token: tokenJson.access_token,
+          expiresAt: Date.now() + Math.max(120, (tokenJson.expires_in ?? 3600) - 120) * 1000,
+        });
+        return { Authorization: `Bearer ${tokenJson.access_token}` };
+      }
+      if (cfg.apiKey) {
+        return { Authorization: `Bearer ${cfg.apiKey}` };
+      }
+      throw Object.assign(new Error('Microsoft Entra ID credentials or bearer token required'), { httpStatus: 401 });
+    }
+
+    if (!cfg.apiKey) {
+      throw Object.assign(new Error('Azure OpenAI API key is required'), { httpStatus: 401 });
+    }
+    return preferBearer ? { Authorization: `Bearer ${cfg.apiKey}` } : { 'api-key': cfg.apiKey };
+  }
+
+  /**
+   * Provider-specific live dynamic model discovery (paginated for Gemini, official Models API for OpenAI/Anthropic/Azure/Local).
+   */
+  async discoverModels(
+    cfg: Pick<AiProviderConfig, 'provider' | 'apiKey' | 'baseUrl' | 'apiVersion' | 'authMethod' | 'entraTenantId' | 'entraClientId' | 'entraClientSecret'>,
+  ): Promise<{
     ok: boolean;
     provider: AiProviderName;
     models: DiscoveredModel[];
@@ -902,7 +1034,7 @@ export class AiGateway {
           description: 'Anthropic Claude model',
           provider: 'anthropic',
           supportedMethods: ['messages'],
-          capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false },
+          capabilities: { text: true, structuredJson: true, translation: true, vision: true, audio: false, embeddings: false, tts: false, realtime: false },
           recommendedFor: m.id.includes('haiku') ? ['text', 'structuredJson', 'translation'] : ['vision'],
           status: 'AVAILABLE',
           costTier: m.id.includes('haiku') ? 'economy' : m.id.includes('opus') ? 'premium' : 'standard',
@@ -939,7 +1071,50 @@ export class AiGateway {
         return { ok: true, provider: cfg.provider, models, source: 'live_api', discoveredAt: now };
       }
 
-      // Azure OpenAI deployments are user-named; return documented capability registry
+      // Azure OpenAI: attempt data-plane deployment listing (/openai/v1/models or /openai/deployments),
+      // falling back cleanly to validated manual deployment guidance when resource RBAC restricts listing.
+      if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
+        const base = cfg.baseUrl.replace(/\/$/, '');
+        const authHeaders = await this.resolveAzureAuthHeaders(cfg);
+        const urlsToTry = [
+          `${base}/openai/deployments?api-version=2023-05-15`,
+          `${base}/openai/v1/models`,
+        ];
+        for (const listUrl of urlsToTry) {
+          try {
+            const resp = await fetch(listUrl, { method: 'GET', headers: authHeaders, signal: AbortSignal.timeout(12000) });
+            if (!resp.ok) continue;
+            const json = (await resp.json().catch(() => ({}))) as {
+              data?: Array<{ id?: string; model?: string; status?: string }>;
+            };
+            const rows = (json.data ?? []).filter((d) => d.id);
+            if (rows.length > 0) {
+              const discovered = rows.map((d) => {
+                const classified = classifyOpenAiLikeModel(d.model ?? d.id!, 'azure_openai');
+                return {
+                  ...classified,
+                  id: d.id!,
+                  displayName: d.model && d.model !== d.id ? `${d.id} (${d.model})` : d.id!,
+                  description: `Azure OpenAI Deployment${d.model ? ` — model ${d.model}` : ''}`,
+                };
+              });
+              return { ok: true, provider: 'azure_openai', models: discovered, source: 'live_api', discoveredAt: now };
+            }
+          } catch {
+            // Try next Azure discovery path
+          }
+        }
+        return {
+          ok: true,
+          provider: 'azure_openai',
+          models: getFallbackRegistryModels('azure_openai'),
+          source: 'documented_registry',
+          discoveredAt: now,
+          error:
+            'Azure data-plane deployment listing is restricted on this resource; enter your exact Azure deployment names manually (they can differ from base model IDs).',
+        };
+      }
+
       return {
         ok: true,
         provider: cfg.provider,
@@ -1015,9 +1190,19 @@ export class AiGateway {
     if (capability === 'embeddings' && !caps.supportsEmbeddings) {
       return { capability, status: 'UNSUPPORTED', testedModel: null, latencyMs: 0, detail: `${caps.displayName} does not provide an Embeddings API` };
     }
+    if (capability === 'tts' && !caps.supportsTts) {
+      return { capability, status: 'UNSUPPORTED', testedModel: null, latencyMs: 0, detail: `${caps.displayName} does not expose a dedicated TTS endpoint here` };
+    }
+    if (capability === 'realtime' && !caps.supportsRealtime) {
+      return { capability, status: 'UNSUPPORTED', testedModel: null, latencyMs: 0, detail: `${caps.displayName} does not support Realtime WebRTC speech-to-speech` };
+    }
 
-    if (!cfg.apiKey && cfg.provider !== 'local') {
-      return { capability, status: 'NOT_CONFIGURED', testedModel: null, latencyMs: 0, detail: 'API key required for live verification' };
+    const hasCreds = Boolean(cfg.apiKey || cfg.provider === 'local' || (cfg.authMethod === 'ENTRA_ID' && cfg.entraTenantId && cfg.entraClientId && cfg.entraClientSecret));
+    if (!hasCreds) {
+      return { capability, status: 'NOT_CONFIGURED', testedModel: null, latencyMs: 0, detail: 'Credentials required for live verification' };
+    }
+    if (cfg.provider === 'azure_openai' && !cfg.baseUrl?.trim()) {
+      return { capability, status: 'NOT_CONFIGURED', testedModel: null, latencyMs: 0, detail: 'Azure OpenAI resource endpoint (https://<resource>.openai.azure.com) is required' };
     }
 
     const urlCheck = validateAiEndpointUrl(cfg.provider, cfg.baseUrl);
@@ -1185,6 +1370,46 @@ export class AiGateway {
           outputTokens: res.outputTokens,
           estimatedCostUsd: res.estimatedCostUsd,
           metadata: { detectedLanguage: res.data.detectedLanguage, summary: res.data.summary.slice(0, 100) },
+        };
+      }
+
+      if (capability === 'tts') {
+        const ttsRes = await this.synthesizeSpeech({
+          workspaceId: 'cap-test',
+          text: 'TAZKO voice check.',
+          voice: cfg.ttsVoice ?? 'alloy',
+          providerConfigs: [cfg],
+        });
+        if (!ttsRes.ok || ttsRes.mode !== 'live' || !ttsRes.audioBuffer || ttsRes.audioBuffer.length < 100) {
+          throw Object.assign(new Error(ttsRes.errorMessage ?? 'Live TTS synthesis failed'), { httpStatus: ttsRes.httpStatus });
+        }
+        return {
+          capability: 'tts',
+          status: 'PASSED',
+          testedModel: ttsRes.model,
+          latencyMs: ttsRes.latencyMs,
+          detail: `Live TTS verified on ${ttsRes.model} (${ttsRes.audioBuffer.length} audio bytes, ${ttsRes.mimeType})`,
+          metadata: { bytes: ttsRes.audioBuffer.length, mimeType: ttsRes.mimeType, voice: cfg.ttsVoice ?? 'alloy' },
+        };
+      }
+
+      if (capability === 'realtime') {
+        const rt = await this.createRealtimeSession({
+          workspaceId: 'cap-test',
+          instructions: 'TAZKO realtime voice verification session.',
+          voice: cfg.ttsVoice ?? 'alloy',
+          providerConfigs: [cfg],
+        });
+        if (!rt.ok || !rt.ephemeralToken) {
+          throw Object.assign(new Error(rt.errorMessage ?? 'Realtime ephemeral session creation failed'), { httpStatus: rt.httpStatus });
+        }
+        return {
+          capability: 'realtime',
+          status: 'PASSED',
+          testedModel: rt.model,
+          latencyMs: rt.latencyMs,
+          detail: `Live Realtime WebRTC session broker verified on ${rt.model} (ephemeral token issued)`,
+          metadata: { callsUrl: rt.callsUrl, expiresAt: rt.expiresAt, voice: rt.voice },
         };
       }
 
@@ -1384,15 +1609,21 @@ export class AiGateway {
           lastErrorCode = classifyModelError(resp.status, lastError).code;
         } else if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
           const base = cfg.baseUrl.replace(/\/$/, '');
+          const apiVersion = cfg.apiVersion || AI_PROVIDER_CAPABILITIES.azure_openai.defaultApiVersion || '2024-10-21';
+          const authHeaders = await this.resolveAzureAuthHeaders(cfg);
+          const payload: Record<string, unknown> = { input: params.text.slice(0, 6000) };
+          if (desiredDims && model.includes('embedding-3')) {
+            payload.dimensions = desiredDims;
+          }
           const resp = await fetch(
-            `${base}/openai/deployments/${encodeURIComponent(model)}/embeddings?api-version=2024-06-01`,
+            `${base}/openai/deployments/${encodeURIComponent(model)}/embeddings?api-version=${encodeURIComponent(apiVersion)}`,
             {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                'api-key': cfg.apiKey ?? '',
+                ...authHeaders,
               },
-              body: JSON.stringify({ input: params.text.slice(0, 6000) }),
+              body: JSON.stringify(payload),
               signal: AbortSignal.timeout(15000),
             },
           );
@@ -1573,6 +1804,38 @@ export class AiGateway {
           }
           lastHttpStatus = resp.status;
           lastError = sanitizeProviderError(json.error?.message ?? `OpenAI audio HTTP ${resp.status}`);
+        } else if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
+          const base = cfg.baseUrl.replace(/\/$/, '');
+          const apiVersion = cfg.apiVersion || AI_PROVIDER_CAPABILITIES.azure_openai.defaultApiVersion || '2024-10-21';
+          const authHeaders = await this.resolveAzureAuthHeaders(cfg);
+          const form = new FormData();
+          form.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: params.mimeType }), params.fileName || 'audio.wav');
+          const resp = await fetch(
+            `${base}/openai/deployments/${encodeURIComponent(model)}/audio/transcriptions?api-version=${encodeURIComponent(apiVersion)}`,
+            {
+              method: 'POST',
+              headers: authHeaders,
+              body: form,
+              signal: AbortSignal.timeout(30000),
+            },
+          );
+          const json = (await resp.json().catch(() => ({}))) as { text?: string; error?: { message?: string } };
+          if (resp.ok && typeof json.text === 'string') {
+            return {
+              ok: true,
+              mode: 'live',
+              provider: 'azure_openai',
+              model,
+              data: { transcript: json.text, detectedLanguage: params.hintLanguage ?? 'ur', summary: json.text.slice(0, 140) },
+              rawText: json.text,
+              inputTokens: 200,
+              outputTokens: Math.ceil(json.text.length / 4),
+              estimatedCostUsd: 0.001,
+              latencyMs: Date.now() - started,
+            };
+          }
+          lastHttpStatus = resp.status;
+          lastError = sanitizeProviderError(json.error?.message ?? `Azure OpenAI audio HTTP ${resp.status}`);
         }
       } catch (err) {
         lastError = sanitizeProviderError(err);
@@ -1750,6 +2013,70 @@ export class AiGateway {
               ok: true,
               mode: 'live',
               provider: cfg.provider,
+              model,
+              data: {
+                extractedText: parsed.extractedText ?? '',
+                ...(parsed.paymentInfo
+                  ? { paymentInfo: { ...parsed.paymentInfo, verificationStatus: 'EXTRACTED_UNVERIFIED' as const } }
+                  : {}),
+                extractedLines: parsed.extractedLines,
+              },
+              rawText: raw,
+              inputTokens: inTok,
+              outputTokens: outTok,
+              estimatedCostUsd: estimateCostUsd(model, inTok, outTok),
+              latencyMs: Date.now() - started,
+            };
+          }
+        } else if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
+          const base = cfg.baseUrl.replace(/\/$/, '');
+          const apiVersion = cfg.apiVersion || AI_PROVIDER_CAPABILITIES.azure_openai.defaultApiVersion || '2024-10-21';
+          const authHeaders = await this.resolveAzureAuthHeaders(cfg);
+          const dataUri = `data:${params.mimeType};base64,${params.imageBuffer.toString('base64')}`;
+          const resp = await fetch(
+            `${base}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=${encodeURIComponent(apiVersion)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({
+                max_tokens: 512,
+                messages: [
+                  {
+                    role: 'user',
+                    content: [
+                      { type: 'text', text: promptByPurpose[params.purpose] },
+                      { type: 'image_url', image_url: { url: dataUri } },
+                    ],
+                  },
+                ],
+              }),
+              signal: AbortSignal.timeout(30000),
+            },
+          );
+          const json = (await resp.json().catch(() => ({}))) as {
+            choices?: Array<{ message?: { content?: string } }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+            error?: { message?: string };
+          };
+          if (!resp.ok) {
+            lastHttpStatus = resp.status;
+            lastError = sanitizeProviderError(json.error?.message ?? `Azure OpenAI vision HTTP ${resp.status}`);
+            continue;
+          }
+          const raw = json.choices?.[0]?.message?.content ?? '';
+          const match = raw.match(/\{[\s\S]*\}/);
+          if (match) {
+            const parsed = JSON.parse(match[0]) as {
+              extractedText?: string;
+              paymentInfo?: { amount?: string; referenceId?: string; senderName?: string; provider?: string };
+              extractedLines?: Array<{ name: string; unit?: string; price?: string }>;
+            };
+            const inTok = json.usage?.prompt_tokens ?? 500;
+            const outTok = json.usage?.completion_tokens ?? 150;
+            return {
+              ok: true,
+              mode: 'live',
+              provider: 'azure_openai',
               model,
               data: {
                 extractedText: parsed.extractedText ?? '',
@@ -2143,13 +2470,15 @@ export class AiGateway {
 
     if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
       const base = cfg.baseUrl.replace(/\/$/, '');
+      const apiVersion = cfg.apiVersion || AI_PROVIDER_CAPABILITIES.azure_openai.defaultApiVersion || '2024-10-21';
+      const authHeaders = await this.resolveAzureAuthHeaders(cfg);
       const resp = await fetch(
-        `${base}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=2024-06-01`,
+        `${base}/openai/deployments/${encodeURIComponent(model)}/chat/completions?api-version=${encodeURIComponent(apiVersion)}`,
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'api-key': cfg.apiKey ?? '',
+            ...authHeaders,
           },
           body: JSON.stringify({
             max_tokens: req.maxTokens ?? 1024,
@@ -2214,6 +2543,242 @@ export class AiGateway {
       text,
       inputTokens: json.usage?.prompt_tokens ?? 0,
       outputTokens: json.usage?.completion_tokens ?? 0,
+    };
+  }
+
+  /**
+   * Text-to-Speech synthesis (Azure OpenAI /audio/speech or OpenAI /v1/audio/speech).
+   */
+  async synthesizeSpeech(params: {
+    workspaceId: string;
+    text: string;
+    voice?: string;
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<{
+    ok: boolean;
+    mode: 'live' | 'browser_fallback';
+    provider: string;
+    model: string;
+    mimeType: string;
+    audioBuffer?: Buffer;
+    latencyMs: number;
+    httpStatus?: number;
+    errorMessage?: string;
+  }> {
+    const started = Date.now();
+    if (params.aiFirewallLocked || params.workspaceAiEnabled === false) {
+      throw new AiFirewallBlockedError();
+    }
+
+    let lastError = 'No TTS-capable AI provider configured (using browser speech fallback)';
+    let lastHttpStatus: number | undefined;
+
+    for (const cfg of params.providerConfigs) {
+      const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+      if (!caps.supportsTts) continue;
+      const model = resolveModelForTask(cfg, 'tts');
+      if (!model) continue;
+      const voice = params.voice || cfg.ttsVoice || 'alloy';
+
+      try {
+        if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
+          const base = cfg.baseUrl.replace(/\/$/, '');
+          const apiVersion = cfg.apiVersion || AI_PROVIDER_CAPABILITIES.azure_openai.defaultApiVersion || '2024-10-21';
+          const authHeaders = await this.resolveAzureAuthHeaders(cfg);
+          const resp = await fetch(
+            `${base}/openai/deployments/${encodeURIComponent(model)}/audio/speech?api-version=${encodeURIComponent(apiVersion)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({ model, input: params.text.slice(0, 2000), voice, response_format: 'mp3' }),
+              signal: AbortSignal.timeout(25000),
+            },
+          );
+          if (resp.ok) {
+            const arr = Buffer.from(await resp.arrayBuffer());
+            if (arr.length > 0) {
+              return {
+                ok: true,
+                mode: 'live',
+                provider: 'azure_openai',
+                model,
+                mimeType: resp.headers.get('content-type') || 'audio/mpeg',
+                audioBuffer: arr,
+                latencyMs: Date.now() - started,
+              };
+            }
+          }
+          lastHttpStatus = resp.status;
+          const errBody = await resp.text().catch(() => '');
+          lastError = sanitizeProviderError(errBody || `Azure OpenAI TTS HTTP ${resp.status}`);
+        } else if (cfg.provider === 'openai' && cfg.apiKey) {
+          const resp = await fetch('https://api.openai.com/v1/audio/speech', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+            body: JSON.stringify({ model, input: params.text.slice(0, 2000), voice, response_format: 'mp3' }),
+            signal: AbortSignal.timeout(25000),
+          });
+          if (resp.ok) {
+            const arr = Buffer.from(await resp.arrayBuffer());
+            if (arr.length > 0) {
+              return {
+                ok: true,
+                mode: 'live',
+                provider: 'openai',
+                model,
+                mimeType: resp.headers.get('content-type') || 'audio/mpeg',
+                audioBuffer: arr,
+                latencyMs: Date.now() - started,
+              };
+            }
+          }
+          lastHttpStatus = resp.status;
+          const errBody = await resp.text().catch(() => '');
+          lastError = sanitizeProviderError(errBody || `OpenAI TTS HTTP ${resp.status}`);
+        }
+      } catch (err) {
+        lastError = sanitizeProviderError(err);
+      }
+    }
+
+    return {
+      ok: false,
+      mode: 'browser_fallback',
+      provider: 'browser_speech_synthesis',
+      model: 'web-speech-api',
+      mimeType: 'audio/mpeg',
+      latencyMs: Date.now() - started,
+      httpStatus: lastHttpStatus,
+      errorMessage: lastError,
+    };
+  }
+
+  /**
+   * Mints a short-lived ephemeral client secret for WebRTC Realtime speech-to-speech.
+   * Uses official Azure OpenAI GA path: POST {endpoint}/openai/v1/realtime/client_secrets
+   * NEVER exposes long-lived Azure API keys or Entra credentials to the browser!
+   */
+  async createRealtimeSession(params: {
+    workspaceId: string;
+    instructions: string;
+    voice?: string;
+    tools?: Array<Record<string, unknown>>;
+    aiFirewallLocked?: boolean;
+    workspaceAiEnabled?: boolean;
+    providerConfigs: AiProviderConfig[];
+  }): Promise<{
+    ok: boolean;
+    provider: string;
+    model: string;
+    voice: string;
+    ephemeralToken?: string;
+    callsUrl?: string;
+    expiresAt?: number;
+    latencyMs: number;
+    httpStatus?: number;
+    errorMessage?: string;
+  }> {
+    const started = Date.now();
+    if (params.aiFirewallLocked || params.workspaceAiEnabled === false) {
+      throw new AiFirewallBlockedError();
+    }
+
+    let lastError = 'No Realtime speech-to-speech provider configured';
+    let lastHttpStatus: number | undefined;
+
+    for (const cfg of params.providerConfigs) {
+      const caps = AI_PROVIDER_CAPABILITIES[cfg.provider];
+      if (!caps.supportsRealtime) continue;
+      const model = resolveModelForTask(cfg, 'realtime');
+      if (!model) continue;
+      const voice = params.voice || cfg.ttsVoice || 'alloy';
+
+      try {
+        if (cfg.provider === 'azure_openai' && cfg.baseUrl) {
+          const base = cfg.baseUrl.replace(/\/$/, '');
+          const authHeaders = await this.resolveAzureAuthHeaders(cfg, true);
+          const resp = await fetch(`${base}/openai/v1/realtime/client_secrets`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              session: {
+                type: 'realtime',
+                model,
+                instructions: params.instructions,
+                audio: { output: { voice } },
+                ...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
+              },
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+          const json = (await resp.json().catch(() => ({}))) as {
+            value?: string;
+            client_secret?: { value?: string; expires_at?: number };
+            expires_at?: number;
+            error?: { message?: string };
+          };
+          const token = json.value ?? json.client_secret?.value;
+          if (resp.ok && token) {
+            return {
+              ok: true,
+              provider: 'azure_openai',
+              model,
+              voice,
+              ephemeralToken: token,
+              callsUrl: `${base}/openai/v1/realtime/calls`,
+              expiresAt: json.expires_at ?? json.client_secret?.expires_at,
+              latencyMs: Date.now() - started,
+            };
+          }
+          lastHttpStatus = resp.status;
+          lastError = sanitizeProviderError(json.error?.message ?? `Azure Realtime HTTP ${resp.status}`);
+        } else if (cfg.provider === 'openai' && cfg.apiKey) {
+          const resp = await fetch('https://api.openai.com/v1/realtime/sessions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+            body: JSON.stringify({
+              model,
+              voice,
+              instructions: params.instructions,
+              ...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+          const json = (await resp.json().catch(() => ({}))) as {
+            client_secret?: { value?: string; expires_at?: number };
+            error?: { message?: string };
+          };
+          const token = json.client_secret?.value;
+          if (resp.ok && token) {
+            return {
+              ok: true,
+              provider: 'openai',
+              model,
+              voice,
+              ephemeralToken: token,
+              callsUrl: `https://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`,
+              expiresAt: json.client_secret?.expires_at,
+              latencyMs: Date.now() - started,
+            };
+          }
+          lastHttpStatus = resp.status;
+          lastError = sanitizeProviderError(json.error?.message ?? `OpenAI Realtime HTTP ${resp.status}`);
+        }
+      } catch (err) {
+        lastError = sanitizeProviderError(err);
+      }
+    }
+
+    return {
+      ok: false,
+      provider: 'none',
+      model: 'realtime-unavailable',
+      voice: params.voice ?? 'alloy',
+      latencyMs: Date.now() - started,
+      httpStatus: lastHttpStatus,
+      errorMessage: lastError,
     };
   }
 }

@@ -13,6 +13,8 @@ import { HealthController } from './modules/health/health.controller.js';
 import { InboxController } from './modules/inbox/inbox.controller.js';
 import { KhataController } from './modules/khata/khata.controller.js';
 import { StorageController } from './modules/storage/storage.controller.js';
+import { VoiceToolsService } from './modules/voice/voice-tools.service.js';
+import { VoiceController } from './modules/voice/voice.controller.js';
 import { WorkspacesController } from './modules/workspaces/workspaces.controller.js';
 
 @Module({
@@ -26,11 +28,13 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     CommerceController,
     KhataController,
     StorageController,
+    VoiceController,
     AdminController,
   ],
   providers: [
     RealtimeService,
     StorageService,
+    VoiceToolsService,
     { provide: APP_GUARD, useClass: TazkoAuthGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },
   ],

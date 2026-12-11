@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import {
   AI_CAPABILITY_NAMES,
@@ -12,6 +12,7 @@ import {
   resolveModelForTask,
   sanitizeProviderError,
   suggestModelAlternatives,
+  validateAiEndpointUrl,
   type AiCapabilityName,
   type AiFallbackPolicy,
   type AiProviderConfig,
@@ -22,7 +23,7 @@ import {
 } from '@tazko/ai';
 import { matchOrderTextToRateList } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
-import { decryptSecret, hashToken, safeFetchExternalText, validateSafeExternalUrlWithDns } from '@tazko/security';
+import { decryptSecret, encryptSecret, hashToken, safeFetchExternalText, validateSafeExternalUrlWithDns } from '@tazko/security';
 import { getLanguageByCode, getPlanEntitlements } from '@tazko/shared';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
@@ -342,7 +343,11 @@ export class AiController {
             ? providerCaps.supportsAudio
             : cap === 'embeddings'
               ? providerCaps.supportsEmbeddings
-              : true;
+              : cap === 'tts'
+                ? providerCaps.supportsTts
+                : cap === 'realtime'
+                  ? providerCaps.supportsRealtime
+                  : true;
 
       const configuredModel = resolveModelForTask(ctx.primaryConfig, cap);
       const row = rowMap.get(cap);
@@ -685,6 +690,365 @@ export class AiController {
   }
 
   // ============================================================================
+  // Multi-Provider Saved Profiles (Preserves Gemini alongside Azure OpenAI, OpenAI, Anthropic, Local)
+  // ============================================================================
+
+  @RequirePermission('ai:use')
+  @Get('profiles')
+  async listProviderProfiles(@Param('workspaceId') workspaceId: string) {
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+
+    // Seamlessly backfill existing workspace primary key into AiProviderProfile if not yet present
+    if (ws.aiEncryptedApiKey) {
+      const existing = await prisma.aiProviderProfile.findUnique({
+        where: { workspaceId_provider: { workspaceId, provider: ws.aiProvider } },
+      });
+      if (!existing) {
+        let key = '';
+        try {
+          key = decryptSecret(ws.aiEncryptedApiKey, ENC_KEY());
+        } catch {
+          key = '';
+        }
+        if (key) {
+          const caps = AI_PROVIDER_CAPABILITIES[ws.aiProvider as AiProviderName] ?? AI_PROVIDER_CAPABILITIES.gemini;
+          await prisma.aiProviderProfile.create({
+            data: {
+              workspaceId,
+              provider: ws.aiProvider,
+              displayName: caps.displayName,
+              enabled: true,
+              isPrimary: true,
+              endpoint: ws.aiBaseUrl,
+              region: ws.aiRegion,
+              apiVersion: ws.aiApiVersion ?? caps.defaultApiVersion,
+              authMethod: ws.aiAuthMethod ?? 'API_KEY',
+              encryptedCredentials: encryptSecret(JSON.stringify({ apiKey: key }), ENC_KEY()),
+              credentialFingerprint: ws.aiCredentialFingerprint ?? hashToken(key).slice(0, 12),
+              lightModel: ws.aiLightModel,
+              heavyModel: ws.aiHeavyModel,
+              structuredModel: ws.aiStructuredModel,
+              translationModel: ws.aiTranslationModel,
+              visionModel: ws.aiVisionModel,
+              audioModel: ws.aiAudioModel,
+              embeddingModel: ws.aiEmbeddingModel ?? caps.recommendedEmbeddingModel,
+              embeddingDims: ws.aiEmbeddingDims,
+              ttsModel: ws.aiTtsModel ?? caps.recommendedTtsModel,
+              ttsVoice: ws.aiTtsVoice ?? 'alloy',
+              realtimeModel: ws.aiRealtimeModel ?? caps.recommendedRealtimeModel,
+              dailyBudgetUsd: ws.aiDailyBudgetUsd,
+              monthlyBudgetUsd: ws.aiMonthlyBudgetUsd,
+              lastValidatedAt: ws.aiLastValidatedAt,
+            },
+          });
+        }
+      }
+    }
+
+    const profiles = await prisma.aiProviderProfile.findMany({
+      where: { workspaceId },
+      orderBy: [{ isPrimary: 'desc' }, { provider: 'asc' }],
+    });
+
+    return {
+      primaryProvider: ws.aiProvider,
+      profiles: profiles.map(({ encryptedCredentials, ...p }) => ({
+        ...p,
+        hasCredentials: Boolean(encryptedCredentials),
+        dailyBudgetUsd: p.dailyBudgetUsd.toString(),
+        monthlyBudgetUsd: p.monthlyBudgetUsd.toString(),
+      })),
+    };
+  }
+
+  @RequirePermission('ai:configure')
+  @Put('profiles/:provider')
+  async upsertProviderProfile(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const provider = z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']).parse(providerRaw);
+    const data = z
+      .object({
+        displayName: z.string().min(2).max(120).optional(),
+        enabled: z.boolean().optional(),
+        setAsPrimary: z.boolean().optional(),
+        isApprovedFallback: z.boolean().optional(),
+        endpoint: z.string().max(300).nullable().optional(),
+        region: z.string().max(80).nullable().optional(),
+        apiVersion: z.string().max(60).nullable().optional(),
+        authMethod: z.enum(['API_KEY', 'ENTRA_ID']).optional(),
+        apiKey: z.string().min(4).max(300).optional(),
+        bearerToken: z.string().min(10).max(4000).optional(),
+        entraTenantId: z.string().max(120).optional(),
+        entraClientId: z.string().max(120).optional(),
+        entraClientSecret: z.string().max(400).optional(),
+        removeCredentials: z.boolean().optional(),
+        lightModel: z.string().max(120).nullable().optional(),
+        heavyModel: z.string().max(120).nullable().optional(),
+        structuredModel: z.string().max(120).nullable().optional(),
+        translationModel: z.string().max(120).nullable().optional(),
+        visionModel: z.string().max(120).nullable().optional(),
+        audioModel: z.string().max(120).nullable().optional(),
+        embeddingModel: z.string().max(120).nullable().optional(),
+        embeddingDims: z.number().int().min(64).max(3072).optional(),
+        ttsModel: z.string().max(120).nullable().optional(),
+        ttsVoice: z.string().max(40).nullable().optional(),
+        realtimeModel: z.string().max(120).nullable().optional(),
+        dailyBudgetUsd: z.number().min(0).max(10000).optional(),
+        monthlyBudgetUsd: z.number().min(0).max(100000).optional(),
+      })
+      .parse(body ?? {});
+
+    const caps = AI_PROVIDER_CAPABILITIES[provider];
+    const existing = await prisma.aiProviderProfile.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider } },
+    });
+
+    const nextEndpoint = data.endpoint !== undefined ? (data.endpoint?.trim() || null) : (existing?.endpoint ?? null);
+    const urlCheck = validateAiEndpointUrl(provider, nextEndpoint);
+    if (!urlCheck.ok) {
+      throw new BadRequestException(urlCheck.error ?? 'Invalid endpoint URL');
+    }
+
+    let nextEncryptedCreds = existing?.encryptedCredentials ?? null;
+    let nextFingerprint = existing?.credentialFingerprint ?? null;
+    let rawKeyForPrimary: string | undefined;
+
+    if (data.removeCredentials) {
+      nextEncryptedCreds = null;
+      nextFingerprint = null;
+    } else if (data.apiKey || data.bearerToken || data.entraClientSecret) {
+      const payload: Record<string, string> = {};
+      if (data.apiKey) payload.apiKey = data.apiKey.trim();
+      if (data.bearerToken) payload.bearerToken = data.bearerToken.trim();
+      if (data.entraTenantId) payload.entraTenantId = data.entraTenantId.trim();
+      if (data.entraClientId) payload.entraClientId = data.entraClientId.trim();
+      if (data.entraClientSecret) payload.entraClientSecret = data.entraClientSecret.trim();
+      nextEncryptedCreds = encryptSecret(JSON.stringify(payload), ENC_KEY());
+      const fpSource = data.apiKey ?? data.bearerToken ?? data.entraClientSecret ?? 'configured';
+      nextFingerprint = hashToken(fpSource).slice(0, 12);
+      rawKeyForPrimary = data.apiKey?.trim() ?? data.bearerToken?.trim();
+    } else if (nextEncryptedCreds) {
+      try {
+        const parsed = JSON.parse(decryptSecret(nextEncryptedCreds, ENC_KEY())) as Record<string, string>;
+        rawKeyForPrimary = parsed.apiKey ?? parsed.bearerToken;
+      } catch {
+        rawKeyForPrimary = undefined;
+      }
+    }
+
+    const saved = await prisma.aiProviderProfile.upsert({
+      where: { workspaceId_provider: { workspaceId, provider } },
+      create: {
+        workspaceId,
+        provider,
+        displayName: data.displayName ?? caps.displayName,
+        enabled: data.enabled ?? true,
+        isPrimary: Boolean(data.setAsPrimary),
+        isApprovedFallback: Boolean(data.isApprovedFallback),
+        endpoint: nextEndpoint,
+        region: data.region ?? null,
+        apiVersion: data.apiVersion ?? caps.defaultApiVersion ?? null,
+        authMethod: data.authMethod ?? 'API_KEY',
+        encryptedCredentials: nextEncryptedCreds,
+        credentialFingerprint: nextFingerprint,
+        lightModel: data.lightModel ?? caps.recommendedLightModel,
+        heavyModel: data.heavyModel ?? caps.recommendedHeavyModel,
+        structuredModel: data.structuredModel ?? null,
+        translationModel: data.translationModel ?? null,
+        visionModel: data.visionModel ?? null,
+        audioModel: data.audioModel ?? null,
+        embeddingModel: data.embeddingModel ?? caps.recommendedEmbeddingModel,
+        embeddingDims: data.embeddingDims ?? caps.recommendedEmbeddingDims ?? 768,
+        ttsModel: data.ttsModel ?? caps.recommendedTtsModel,
+        ttsVoice: data.ttsVoice ?? 'alloy',
+        realtimeModel: data.realtimeModel ?? caps.recommendedRealtimeModel,
+        dailyBudgetUsd: data.dailyBudgetUsd ?? 2,
+        monthlyBudgetUsd: data.monthlyBudgetUsd ?? 50,
+      },
+      update: {
+        ...(data.displayName !== undefined ? { displayName: data.displayName } : {}),
+        ...(data.enabled !== undefined ? { enabled: data.enabled } : {}),
+        ...(data.setAsPrimary !== undefined ? { isPrimary: data.setAsPrimary } : {}),
+        ...(data.isApprovedFallback !== undefined ? { isApprovedFallback: data.isApprovedFallback } : {}),
+        endpoint: nextEndpoint,
+        ...(data.region !== undefined ? { region: data.region } : {}),
+        ...(data.apiVersion !== undefined ? { apiVersion: data.apiVersion } : {}),
+        ...(data.authMethod !== undefined ? { authMethod: data.authMethod } : {}),
+        encryptedCredentials: nextEncryptedCreds,
+        credentialFingerprint: nextFingerprint,
+        ...(data.lightModel !== undefined ? { lightModel: data.lightModel } : {}),
+        ...(data.heavyModel !== undefined ? { heavyModel: data.heavyModel } : {}),
+        ...(data.structuredModel !== undefined ? { structuredModel: data.structuredModel } : {}),
+        ...(data.translationModel !== undefined ? { translationModel: data.translationModel } : {}),
+        ...(data.visionModel !== undefined ? { visionModel: data.visionModel } : {}),
+        ...(data.audioModel !== undefined ? { audioModel: data.audioModel } : {}),
+        ...(data.embeddingModel !== undefined ? { embeddingModel: data.embeddingModel } : {}),
+        ...(data.embeddingDims !== undefined ? { embeddingDims: data.embeddingDims } : {}),
+        ...(data.ttsModel !== undefined ? { ttsModel: data.ttsModel } : {}),
+        ...(data.ttsVoice !== undefined ? { ttsVoice: data.ttsVoice } : {}),
+        ...(data.realtimeModel !== undefined ? { realtimeModel: data.realtimeModel } : {}),
+        ...(data.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: data.dailyBudgetUsd } : {}),
+        ...(data.monthlyBudgetUsd !== undefined ? { monthlyBudgetUsd: data.monthlyBudgetUsd } : {}),
+        configVersion: { increment: 1 },
+      },
+    });
+
+    // If explicitly set as primary provider, sync Workspace active routing fields WITHOUT deleting other saved profiles!
+    if (data.setAsPrimary) {
+      await prisma.$transaction([
+        prisma.aiProviderProfile.updateMany({
+          where: { workspaceId, provider: { not: provider } },
+          data: { isPrimary: false },
+        }),
+        prisma.workspace.update({
+          where: { id: workspaceId },
+          data: {
+            aiProvider: provider,
+            aiBaseUrl: saved.endpoint,
+            aiRegion: saved.region,
+            aiApiVersion: saved.apiVersion,
+            aiAuthMethod: saved.authMethod,
+            aiLightModel: saved.lightModel ?? caps.recommendedLightModel,
+            aiHeavyModel: saved.heavyModel ?? caps.recommendedHeavyModel,
+            aiStructuredModel: saved.structuredModel,
+            aiTranslationModel: saved.translationModel,
+            aiVisionModel: saved.visionModel,
+            aiAudioModel: saved.audioModel,
+            aiEmbeddingModel: saved.embeddingModel,
+            aiEmbeddingDims: saved.embeddingDims,
+            aiTtsModel: saved.ttsModel,
+            aiTtsVoice: saved.ttsVoice,
+            aiRealtimeModel: saved.realtimeModel,
+            ...(rawKeyForPrimary ? { aiEncryptedApiKey: encryptSecret(rawKeyForPrimary, ENC_KEY()) } : {}),
+            aiCredentialFingerprint: saved.credentialFingerprint,
+            aiConfigVersion: { increment: 1 },
+          },
+        }),
+        prisma.aiCapabilityHealth.updateMany({
+          where: { workspaceId },
+          data: { status: 'STALE', detail: `Switched primary provider to ${caps.displayName} — re-verify` },
+        }),
+      ]);
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        workspaceId,
+        userId: req.auth!.userId,
+        action: 'ai_profile.saved',
+        resource: 'AiProviderProfile',
+        resourceId: saved.id,
+        details: { provider, setAsPrimary: Boolean(data.setAsPrimary), isApprovedFallback: Boolean(saved.isApprovedFallback) },
+      },
+    });
+
+    const { encryptedCredentials: _ec, ...safeProfile } = saved;
+    return {
+      profile: {
+        ...safeProfile,
+        hasCredentials: Boolean(_ec),
+        dailyBudgetUsd: safeProfile.dailyBudgetUsd.toString(),
+        monthlyBudgetUsd: safeProfile.monthlyBudgetUsd.toString(),
+      },
+    };
+  }
+
+  @RequirePermission('ai:configure')
+  @Delete('profiles/:provider')
+  async disconnectProviderProfile(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') provider: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const existing = await prisma.aiProviderProfile.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider } },
+    });
+    if (!existing) return { ok: true };
+    if (existing.isPrimary) {
+      throw new BadRequestException('Cannot delete the active primary provider profile; switch primary provider first or remove credentials.');
+    }
+    await prisma.aiProviderProfile.delete({ where: { id: existing.id } });
+    await prisma.auditLog.create({
+      data: { workspaceId, userId: req.auth!.userId, action: 'ai_profile.disconnected', resource: 'AiProviderProfile', details: { provider } },
+    });
+    return { ok: true };
+  }
+
+  @RequirePermission('ai:configure')
+  @Post('profiles/:provider/test-capabilities')
+  async testProfileCapabilities(
+    @Param('workspaceId') workspaceId: string,
+    @Param('provider') providerRaw: string,
+    @Body() body: unknown,
+  ) {
+    const provider = z.enum(['gemini', 'openai', 'anthropic', 'azure_openai', 'openai_compatible', 'local']).parse(providerRaw);
+    const parsed = z
+      .object({
+        capability: z.enum(['text', 'structuredJson', 'translation', 'vision', 'audio', 'embeddings', 'tts', 'realtime']).optional(),
+      })
+      .parse(body ?? {});
+
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    if (!ws.aiEnabled) throw new ForbiddenException('Workspace AI Firewall is active');
+
+    const profile = await prisma.aiProviderProfile.findUnique({
+      where: { workspaceId_provider: { workspaceId, provider } },
+    });
+    const caps = AI_PROVIDER_CAPABILITIES[provider];
+    let creds: Record<string, string> = {};
+    if (profile?.encryptedCredentials) {
+      try {
+        creds = JSON.parse(decryptSecret(profile.encryptedCredentials, ENC_KEY())) as Record<string, string>;
+      } catch {
+        creds = {};
+      }
+    } else if (ws.aiProvider === provider && ws.aiEncryptedApiKey) {
+      creds = { apiKey: decryptSecret(ws.aiEncryptedApiKey, ENC_KEY()) };
+    }
+
+    const cfg: AiProviderConfig = {
+      provider,
+      apiKey: creds.apiKey || creds.bearerToken,
+      baseUrl: profile?.endpoint ?? (ws.aiProvider === provider ? ws.aiBaseUrl ?? undefined : undefined),
+      region: profile?.region,
+      apiVersion: profile?.apiVersion ?? caps.defaultApiVersion,
+      authMethod: (profile?.authMethod as 'API_KEY' | 'ENTRA_ID') || 'API_KEY',
+      entraTenantId: creds.entraTenantId,
+      entraClientId: creds.entraClientId,
+      entraClientSecret: creds.entraClientSecret,
+      lightModel: profile?.lightModel ?? (ws.aiProvider === provider ? ws.aiLightModel : caps.recommendedLightModel),
+      heavyModel: profile?.heavyModel ?? (ws.aiProvider === provider ? ws.aiHeavyModel : caps.recommendedHeavyModel),
+      structuredModel: profile?.structuredModel,
+      translationModel: profile?.translationModel,
+      visionModel: profile?.visionModel,
+      audioModel: profile?.audioModel,
+      embeddingModel: profile?.embeddingModel ?? caps.recommendedEmbeddingModel,
+      embeddingDims: profile?.embeddingDims ?? caps.recommendedEmbeddingDims ?? 768,
+      ttsModel: profile?.ttsModel ?? caps.recommendedTtsModel,
+      ttsVoice: profile?.ttsVoice ?? 'alloy',
+      realtimeModel: profile?.realtimeModel ?? caps.recommendedRealtimeModel,
+    };
+
+    const suite = await this.gateway.runCapabilitySuite(cfg, {
+      capabilities: parsed.capability ? [parsed.capability] : undefined,
+    });
+
+    const anyPassed = Object.values(suite.results).some((r) => r.status === 'PASSED');
+    if (profile && anyPassed) {
+      await prisma.aiProviderProfile.update({ where: { id: profile.id }, data: { lastValidatedAt: new Date() } });
+    }
+    if (ws.aiProvider === provider) {
+      await this.persistCapabilityResults(workspaceId, provider, ws.aiConfigVersion, profile?.credentialFingerprint ?? ws.aiCredentialFingerprint, suite.results);
+    }
+
+    return { ...suite, health: await this.buildHealthSnapshot(workspaceId) };
+  }
+
+  // ============================================================================
   // Persistent AI Health, Dynamic Model Discovery & Model Lifecycle APIs
   // ============================================================================
 
@@ -839,6 +1203,8 @@ export class AiController {
       vision: 'aiVisionModel',
       audio: 'aiAudioModel',
       embeddings: 'aiEmbeddingModel',
+      tts: 'aiTtsModel',
+      realtime: 'aiRealtimeModel',
     };
     const field = fieldByCap[data.capability];
     const previousModel = (ws as Record<string, unknown>)[field] as string | null;
@@ -940,7 +1306,9 @@ export class AiController {
         audioModel: z.string().nullable().optional(),
         embeddingModel: z.string().nullable().optional(),
         embeddingDims: z.number().int().min(64).max(3072).optional(),
-        capability: z.enum(['text', 'structuredJson', 'translation', 'vision', 'audio', 'embeddings']).optional(),
+        ttsModel: z.string().nullable().optional(),
+        realtimeModel: z.string().nullable().optional(),
+        capability: z.enum(['text', 'structuredJson', 'translation', 'vision', 'audio', 'embeddings', 'tts', 'realtime']).optional(),
         retryFailedOnly: z.boolean().optional(),
       })
       .parse(body ?? {});
@@ -970,6 +1338,9 @@ export class AiController {
       audioModel: parsed.audioModel !== undefined ? parsed.audioModel : ctx.primaryConfig.audioModel,
       embeddingModel: parsed.embeddingModel !== undefined ? parsed.embeddingModel : (ctx.primaryConfig.embeddingModel ?? providerCaps.recommendedEmbeddingModel),
       embeddingDims: parsed.embeddingDims ?? ctx.primaryConfig.embeddingDims ?? providerCaps.recommendedEmbeddingDims ?? 768,
+      ttsModel: parsed.ttsModel !== undefined ? parsed.ttsModel : (ws.aiTtsModel ?? providerCaps.recommendedTtsModel),
+      ttsVoice: ws.aiTtsVoice ?? 'alloy',
+      realtimeModel: parsed.realtimeModel !== undefined ? parsed.realtimeModel : (ws.aiRealtimeModel ?? providerCaps.recommendedRealtimeModel),
     };
 
     // Determine which capabilities to run

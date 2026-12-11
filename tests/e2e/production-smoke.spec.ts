@@ -112,14 +112,21 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByRole('button', { name: /🩺 Test/i }).first().click();
     await expect(page.getByText(/Channel Diagnostics/i)).toBeVisible();
 
-    // Global Header AI Health Indicator & Popover
+    // Global Header AI Health Indicator & Popover + Global Voice Assistant Modal
     await expect(page.getByTestId('ai-health-indicator')).toBeVisible();
     await page.getByTestId('ai-health-indicator').click();
     await expect(page.getByTestId('ai-health-popover')).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // Settings: Redesigned 6-Capability Live AI Cards, Model Discovery & SaaS Plan Limits
+    await expect(page.getByTestId('global-voice-btn')).toBeVisible();
+    await page.getByTestId('global-voice-btn').click();
+    await expect(page.getByTestId('voice-assistant-modal')).toBeVisible();
+    await page.getByLabel('Close voice assistant').click();
+
+    // Settings: Multi-Provider Azure OpenAI Panel + 6-Capability Live AI Cards & SaaS Plan Limits
     await page.getByRole('button', { name: /Settings & AI/i }).click();
+    await expect(page.getByTestId('multi-provider-profiles-card')).toBeVisible();
+    await expect(page.getByTestId('provider-profile-azure_openai')).toBeVisible();
     await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
     await expect(page.getByTestId('cap-card-embeddings')).toBeVisible();
     await page.getByRole('button', { name: /Test All Capabilities/i }).click();

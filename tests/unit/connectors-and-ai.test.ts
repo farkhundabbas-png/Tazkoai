@@ -177,4 +177,30 @@ describe('@tazko/connectors, @tazko/ai & @tazko/shared', () => {
     expect(wav.subarray(8, 12).toString('ascii')).toBe('WAVE');
     expect(wav.length).toBeGreaterThan(1000);
   });
+
+  it('supports Azure OpenAI 8-capability routing (TTS + Realtime) and reports NOT_CONFIGURED honestly when missing endpoint/credentials', async () => {
+    expect(AI_PROVIDER_CAPABILITIES.azure_openai.supportsTts).toBe(true);
+    expect(AI_PROVIDER_CAPABILITIES.azure_openai.supportsRealtime).toBe(true);
+    expect(AI_PROVIDER_CAPABILITIES.gemini.supportsRealtime).toBe(false);
+
+    const azureCfg = {
+      provider: 'azure_openai' as const,
+      baseUrl: 'https://my-tazko.openai.azure.com',
+      apiVersion: '2024-10-21',
+      lightModel: 'my-mini-deploy',
+      heavyModel: 'my-4o-deploy',
+      audioModel: 'my-whisper-deploy',
+      embeddingModel: 'my-embed-deploy',
+      ttsModel: 'my-tts-deploy',
+      realtimeModel: 'my-realtime-deploy',
+    };
+    expect(resolveModelForTask(azureCfg, 'tts')).toBe('my-tts-deploy');
+    expect(resolveModelForTask(azureCfg, 'realtime')).toBe('my-realtime-deploy');
+    expect(resolveModelForTask(azureCfg, 'audio')).toBe('my-whisper-deploy');
+    expect(resolveModelForTask({ provider: 'gemini', lightModel: 'gemini-3.5-flash-lite', heavyModel: 'gemini-3.5-flash' }, 'realtime')).toBeNull();
+
+    const gateway = new AiGateway();
+    const res = await gateway.testSingleCapability(azureCfg, 'realtime');
+    expect(res.status).toBe('NOT_CONFIGURED');
+  });
 });

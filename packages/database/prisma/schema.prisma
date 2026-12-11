@@ -257,6 +257,12 @@ model Workspace {
   aiAudioModel              String?
   aiEmbeddingModel          String?              @default("gemini-embedding-001")
   aiEmbeddingDims           Int                  @default(768)
+  aiTtsModel                String?
+  aiTtsVoice                String?              @default("alloy")
+  aiRealtimeModel           String?
+  aiApiVersion              String?
+  aiRegion                  String?
+  aiAuthMethod              String?              @default("API_KEY")
   aiFallbackPolicy          String               @default("MANUAL") // MANUAL | APPROVED_LIST | SAME_PROVIDER_BUDGET | CROSS_PROVIDER_EXPLICIT
   aiApprovedFallbackModels  Json                 @default("[]")
   aiConfigVersion           Int                  @default(1)
@@ -296,6 +302,9 @@ model Workspace {
   aiCapabilityHealths    AiCapabilityHealth[]
   aiModelCaches          AiModelDiscoveryCache[]
   aiModelChangeLogs      AiModelChangeLog[]
+  aiProviderProfiles     AiProviderProfile[]
+  voiceSessions          VoiceSession[]
+  voiceProposedActions   VoiceProposedAction[]
 }
 
 model WorkspaceMembership {
@@ -801,6 +810,84 @@ model AiModelChangeLog {
 
   workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   @@index([workspaceId, createdAt])
+}
+
+model AiProviderProfile {
+  id                    String    @id @default(cuid())
+  workspaceId           String
+  provider              String    // gemini | azure_openai | openai | anthropic | openai_compatible | local
+  displayName           String
+  enabled               Boolean   @default(true)
+  isPrimary             Boolean   @default(false)
+  isApprovedFallback    Boolean   @default(false)
+  endpoint              String?
+  region                String?
+  apiVersion            String?
+  authMethod            String    @default("API_KEY") // API_KEY | ENTRA_ID
+  encryptedCredentials  String?
+  credentialFingerprint String?
+  lightModel            String?
+  heavyModel            String?
+  structuredModel       String?
+  translationModel      String?
+  visionModel           String?
+  audioModel            String?
+  embeddingModel        String?
+  embeddingDims         Int       @default(768)
+  ttsModel              String?
+  ttsVoice              String?   @default("alloy")
+  realtimeModel         String?
+  dailyBudgetUsd        Decimal   @default(2.00) @db.Decimal(10, 4)
+  monthlyBudgetUsd      Decimal   @default(50.00) @db.Decimal(10, 4)
+  configVersion         Int       @default(1)
+  lastValidatedAt       DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  workspace             Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider])
+  @@index([workspaceId])
+}
+
+model VoiceSession {
+  id             String    @id @default(cuid())
+  workspaceId    String
+  userId         String
+  mode           String    @default("FALLBACK_PIPELINE") // REALTIME_WEBRTC | FALLBACK_PIPELINE
+  provider       String
+  model          String
+  language       String    @default("ur")
+  voice          String    @default("alloy")
+  status         String    @default("ACTIVE") // ACTIVE | ENDED | FAILED
+  transcriptJson Json      @default("[]")
+  durationSec    Int       @default(0)
+  startedAt      DateTime  @default(now())
+  endedAt        DateTime?
+
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, startedAt])
+}
+
+model VoiceProposedAction {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  sessionId           String?
+  userId              String
+  toolName            String
+  title               String
+  summary             String
+  targetChannel       String?
+  targetCustomerId    String?
+  targetRecipient     String?
+  payloadJson         Json
+  status              String    @default("PENDING_CONFIRMATION") // PENDING_CONFIRMATION | EXECUTED | FAILED | CANCELLED
+  executionResultJson Json?
+  createdAt           DateTime  @default(now())
+  resolvedAt          DateTime?
+
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@index([workspaceId, status, createdAt])
 }
 
 // ============================================================================

@@ -6,7 +6,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 
 export interface AiCapabilityHealthItem {
-  capability: 'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings';
+  capability: 'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings' | 'tts' | 'realtime';
   supported: boolean;
   configuredModel: string | null;
   testedModel: string | null;
@@ -102,6 +102,8 @@ const CAP_SHORT_LABEL: Record<string, string> = {
   vision: 'Vision',
   audio: 'Audio',
   embeddings: 'Embed',
+  tts: 'TTS',
+  realtime: 'Realtime',
 };
 
 function getStatusVisual(health: AiHealthSnapshot | undefined) {
@@ -334,7 +336,7 @@ export function AiHealthIndicator({ workspace }: { workspace: WorkspaceSummary }
               Capability Verification ({health.passedCount}/{health.totalSupported})
             </div>
             <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-              {health.capabilities.map((c) => {
+              {health.capabilities.filter((c) => c.supported).map((c) => {
                 const pill =
                   c.status === 'PASSED'
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'

@@ -468,7 +468,7 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     });
     expect(healthA.statusCode).toBe(200);
     expect(healthA.json().overallStatus).toBe('AI_NOT_CONFIGURED');
-    expect(healthA.json().capabilities).toHaveLength(6);
+    expect(healthA.json().capabilities).toHaveLength(8);
 
     // Tenant B MUST be rejected from reading Tenant A's AI health (403)
     const crossTenantHealth = await app.inject({
@@ -543,5 +543,98 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
       headers: { authorization: `Bearer ${tokenA}` },
       payload: { aiEnabled: true },
     });
+
+    // 8. Multi-Provider Saved Profiles (Azure OpenAI alongside Gemini without overwriting) + Tenant Isolation
+    const saveAzure = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/workspaces/${wsA}/ai/profiles/azure_openai`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: {
+        endpoint: 'https://tazko-test-resource.openai.azure.com',
+        region: 'eastus2',
+        apiVersion: '2024-10-21',
+        authMethod: 'API_KEY',
+        lightModel: 'gpt-4o-mini-deploy',
+        heavyModel: 'gpt-4o-deploy',
+        ttsModel: 'tts-1-deploy',
+        realtimeModel: 'gpt-realtime-deploy',
+        setAsPrimary: false,
+      },
+    });
+    expect(saveAzure.statusCode).toBe(200);
+    expect(saveAzure.json().profile.provider).toBe('azure_openai');
+    expect(saveAzure.json().profile.isPrimary).toBe(false);
+
+    const listProfiles = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/profiles`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(listProfiles.statusCode).toBe(200);
+    expect(listProfiles.json().primaryProvider).toBe('gemini');
+    expect(listProfiles.json().profiles.some((p: { provider: string }) => p.provider === 'azure_openai')).toBe(true);
+
+    // Cross-tenant profile access rejected with 403
+    const crossProfiles = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/ai/profiles`,
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(crossProfiles.statusCode).toBe(403);
+
+    // 9. Voice Assistant Business Tool Registry (24 tools) + Safe Confirmation Flow + Ambiguity Protection
+    const voiceCaps = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsA}/voice/capabilities`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(voiceCaps.statusCode).toBe(200);
+    expect(voiceCaps.json().availableTools.length).toBe(24);
+
+    // Ambiguous "Ali" (Ali Khan + Ali Raza exist) MUST fail cleanly without proposing wrong recipient!
+    const ambigTool = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/tools/execute`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { toolName: 'prepare_whatsapp_message', arguments: { customerQuery: 'Ali', message: 'Order ready' } },
+    });
+    expect(ambigTool.statusCode).toBe(201);
+    expect(ambigTool.json().result.ok).toBe(false);
+    expect(ambigTool.json().result.error).toContain('Ambiguous customer');
+
+    // Exact customer creates PENDING_CONFIRMATION proposal; cross-tenant confirm blocked (403); owner confirm executes idempotently!
+    const exactTool = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/tools/execute`,
+      headers: { authorization: `Bearer ${tokenA}` },
+      payload: { toolName: 'prepare_whatsapp_message', arguments: { customerQuery: 'Ali Khan', message: 'Your order is ready' } },
+    });
+    expect(exactTool.statusCode).toBe(201);
+    expect(exactTool.json().result.ok).toBe(true);
+    const actionId = exactTool.json().result.proposedAction.id as string;
+    expect(exactTool.json().result.proposedAction.status).toBe('PENDING_CONFIRMATION');
+
+    const crossConfirm = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/actions/${actionId}/confirm`,
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    expect(crossConfirm.statusCode).toBe(403);
+
+    const ownerConfirm = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/actions/${actionId}/confirm`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(ownerConfirm.statusCode).toBe(201);
+    expect(ownerConfirm.json().action.status).toBe('EXECUTED');
+    expect(ownerConfirm.json().idempotentReplay).toBe(false);
+
+    const replayConfirm = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsA}/voice/actions/${actionId}/confirm`,
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    expect(replayConfirm.json().idempotentReplay).toBe(true);
   });
 });

@@ -1,13 +1,14 @@
 'use client';
 
 import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
+import { AzureMultiProviderPanel } from './AzureMultiProviderPanel';
 import { apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 type ProviderId = 'gemini' | 'openai' | 'anthropic' | 'azure_openai' | 'openai_compatible' | 'local';
-type CapabilityKey = 'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings';
+type CapabilityKey = 'text' | 'structuredJson' | 'translation' | 'vision' | 'audio' | 'embeddings' | 'tts' | 'realtime';
 
 interface DiscoveredModel {
   id: string;
@@ -74,6 +75,8 @@ const CAP_META: Record<CapabilityKey, { label: string; icon: string; desc: strin
   vision: { label: 'Vision & OCR', icon: '🖼️', desc: 'Receipt, rate-list & Khata scan' },
   audio: { label: 'Audio Transcription', icon: '🎙️', desc: 'Voice notes & voice-to-order' },
   embeddings: { label: 'Semantic Embeddings', icon: '🧬', desc: 'Knowledge Base vector RAG' },
+  tts: { label: 'Text-to-Speech (TTS)', icon: '🔊', desc: 'Natural spoken voice replies' },
+  realtime: { label: 'Realtime Voice (WebRTC)', icon: '⚡', desc: 'Live speech-to-speech assistant' },
 };
 
 function SearchableModelSelect({
@@ -526,6 +529,9 @@ export function AiSettingsView({ workspace }: { workspace: WorkspaceSummary }) {
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
+      {/* Multi-Provider Saved Profiles & Azure OpenAI Configuration */}
+      <AzureMultiProviderPanel workspace={workspace} />
+
       {/* Main Configuration Form */}
       <form onSubmit={saveSettings} className="tazko-card p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -893,7 +899,7 @@ export function AiSettingsView({ workspace }: { workspace: WorkspaceSummary }) {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          {capabilitiesList.map((c) => {
+          {capabilitiesList.filter((c) => c.supported || c.capability === 'embeddings').map((c) => {
             const meta = CAP_META[c.capability];
             const isTesting = testingCap === 'all' || testingCap === c.capability || (testingCap === 'failed' && c.status === 'FAILED');
             const badgeStyle =
