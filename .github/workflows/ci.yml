@@ -67,7 +67,15 @@ jobs:
           fi
 
       - name: Install Playwright Chromium
-        run: pnpm exec playwright install --with-deps chromium
+        run: |
+          for attempt in 1 2 3; do
+            if pnpm exec playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "Playwright install attempt $attempt failed, retrying in 5s..."
+            sleep 5
+          done
+          exit 1
 
       - name: Start API, Worker & Web and run automated Playwright E2E suite
         run: |
