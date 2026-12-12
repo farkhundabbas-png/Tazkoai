@@ -110,13 +110,28 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
     queryKey: ['conversation', workspace.id, selectedConversationId],
     enabled: Boolean(selectedConversationId),
     queryFn: () =>
-      apiFetch<{ conversation: ConversationListItem & { messages: MessageItem[] } }>(
+      apiFetch<{
+        conversation: ConversationListItem & { messages: MessageItem[] };
+        executionHistory?: Array<{
+          actionId: string;
+          channel: string;
+          status: string;
+          deliveryStatus: string | null;
+          executionMode: string;
+          externallyDelivered: boolean;
+          body: string;
+          version: number;
+          errorMessage: string | null;
+          executedAt: string;
+        }>;
+      }>(
         `/api/v1/workspaces/${workspace.id}/conversations/${selectedConversationId}`,
         { workspaceId: workspace.id },
       ),
   });
 
   const activeConv = detailData?.conversation;
+  const executionHistory = detailData?.executionHistory ?? [];
   const slashParsed = parseSlashCommand(
     composerText,
     conversations.map((c) => c.customer.name),
@@ -575,6 +590,35 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                   </div>
                 );
               })}
+
+              {/* Durable Execution History Projection (SANDBOX_SIMULATED, FAILED, and Unsent Drafts) */}
+              {executionHistory
+                .filter((ex) => ex.executionMode !== 'LIVE')
+                .map((ex) => (
+                  <div key={ex.actionId} className="flex flex-col items-end">
+                    <div
+                      className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm shadow-xs border ${
+                        ex.executionMode === 'SANDBOX_SIMULATED'
+                          ? 'bg-amber-50 border-amber-300 text-amber-950'
+                          : ex.executionMode === 'FAILED'
+                            ? 'bg-rose-50 border-rose-300 text-rose-950'
+                            : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                      }`}
+                    >
+                      <div className="text-[10px] font-bold opacity-85 mb-1">
+                        {ex.executionMode === 'SANDBOX_SIMULATED'
+                          ? `🧪 ${ex.channel} • SANDBOX SIMULATED (Test mode only — NOT sent externally)`
+                          : ex.executionMode === 'FAILED'
+                            ? `⚠️ ${ex.channel} • FAILED (${ex.errorMessage ?? 'Delivery failed'})`
+                            : `📝 ${ex.channel} • UNSENT DRAFT (v${ex.version})`}
+                      </div>
+                      <div className="whitespace-pre-wrap">{ex.body}</div>
+                    </div>
+                    <span className="text-[10px] mt-0.5 px-1" style={{ color: 'var(--text-muted)' }}>
+                      {new Date(ex.executedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {ex.status}
+                    </span>
+                  </div>
+                ))}
             </div>
 
             {/* Composer */}

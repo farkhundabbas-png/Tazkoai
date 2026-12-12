@@ -116,7 +116,55 @@ export class InboxController {
       await prisma.conversation.update({ where: { id: conversation.id }, data: { unreadCount: 0 } });
     }
 
-    return { conversation };
+    // Project durable canonical execution history (including SANDBOX_SIMULATED & FAILED actions)
+    // alongside live messages so Unified Inbox always matches Voice & Action Queue!
+    const rawExecutions = await prisma.communicationActionItem.findMany({
+      where: {
+        workspaceId,
+        status: { in: ['SANDBOX_SIMULATED', 'SENT', 'FAILED', 'PENDING_REVIEW', 'APPROVED'] },
+        OR: [
+          { sourceConversationId: conversation.id },
+          ...(conversation.customer?.phone ? [{ recipientAddress: conversation.customer.phone }] : []),
+        ],
+      },
+      orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+      take: 20,
+      select: {
+        id: true,
+        channel: true,
+        recipientName: true,
+        bodyPlain: true,
+        status: true,
+        deliveryStatus: true,
+        version: true,
+        errorMessage: true,
+        executedAt: true,
+        updatedAt: true,
+      },
+    });
+
+    const executionHistory = rawExecutions.map((ex) => ({
+      actionId: ex.id,
+      channel: ex.channel,
+      recipientName: ex.recipientName,
+      status: ex.status,
+      deliveryStatus: ex.deliveryStatus,
+      executionMode:
+        ex.status === 'SANDBOX_SIMULATED'
+          ? 'SANDBOX_SIMULATED'
+          : ex.status === 'SENT'
+            ? 'LIVE'
+            : ex.status === 'FAILED'
+              ? 'FAILED'
+              : 'DRAFT',
+      externallyDelivered: ex.status === 'SENT',
+      body: ex.bodyPlain,
+      version: ex.version,
+      errorMessage: ex.errorMessage,
+      executedAt: (ex.executedAt ?? ex.updatedAt).toISOString(),
+    }));
+
+    return { conversation, executionHistory };
   }
 
   @RequirePermission('inbox:reply')

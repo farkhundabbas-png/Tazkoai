@@ -562,6 +562,21 @@ export function VoiceAssistantModal({
       setNextSuggestions(res.nextActionSuggestions ?? []);
       void qc.invalidateQueries({ queryKey: ['ai-usage', workspace.id] });
       void qc.invalidateQueries({ queryKey: ['comm-actions', workspace.id] });
+      if (
+        res.toolsExecuted.some(
+          (t) =>
+            t.toolName === 'execute_scoped_voice_approval' ||
+            t.toolName.startsWith('draft_') ||
+            t.toolName.includes('cancel') ||
+            t.toolName.includes('edit'),
+        )
+      ) {
+        void qc.invalidateQueries({ queryKey: ['conversations', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['conversation', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['briefing', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['today', workspace.id] });
+        void qc.invalidateQueries({ queryKey: ['voice-caps', workspace.id] });
+      }
       if (diagOpen) void loadDiagnostics();
 
       if (!turnTrackerRef.current.canSpeak(turnId)) {
@@ -1492,7 +1507,10 @@ export function VoiceAssistantModal({
                     >
                       <div className="flex items-center justify-between gap-1">
                         <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold text-[10px]">
-                          {card.channel}{card.accountLabel ? ` · ${card.accountLabel}` : ''}
+                          {card.channel}
+                          {card.accountLabel && card.accountLabel.toUpperCase() !== card.channel.toUpperCase()
+                            ? ` · ${card.accountLabel}`
+                            : ''}
                         </span>
                         {card.priority && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px]">
@@ -1603,6 +1621,13 @@ export function VoiceAssistantModal({
                           body: { expectedVersion: act.version ?? 1 },
                         });
                         setCommActionItems((prev) => prev.map((x) => (x.id === act.id ? exec.action : x)));
+                        setActiveChallenge(null);
+                        void qc.invalidateQueries({ queryKey: ['conversations', workspace.id] });
+                        void qc.invalidateQueries({ queryKey: ['conversation', workspace.id] });
+                        void qc.invalidateQueries({ queryKey: ['briefing', workspace.id] });
+                        void qc.invalidateQueries({ queryKey: ['today', workspace.id] });
+                        void qc.invalidateQueries({ queryKey: ['comm-actions', workspace.id] });
+                        void qc.invalidateQueries({ queryKey: ['voice-caps', workspace.id] });
                         showToast(
                           exec.deliveryMode === 'SANDBOX_SIMULATED'
                             ? 'Simulated in SANDBOX_MODE only — live channel not connected, NO external message sent.'

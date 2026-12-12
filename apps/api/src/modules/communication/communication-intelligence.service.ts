@@ -444,6 +444,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       unreadConversations,
       savedDraftsCount,
       pendingApprovalsCount,
+      simulatedExecutionsToday,
+      failedExecutionsToday,
     ] = await Promise.all([
       this.prisma.message.findMany({
         where: { workspaceId: params.workspaceId, direction: 'INBOUND', createdAt: { gte: since } },
@@ -488,6 +490,24 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       this.prisma.communicationActionItem.count({
         where: { workspaceId: params.workspaceId, userId: params.userId, status: 'APPROVED' },
       }),
+      this.prisma.communicationActionItem.findMany({
+        where: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: 'SANDBOX_SIMULATED',
+          executedAt: { gte: startOfToday },
+        },
+        select: { id: true, channel: true, recipientName: true, bodyPlain: true, executedAt: true },
+        orderBy: { executedAt: 'desc' },
+      }),
+      this.prisma.communicationActionItem.count({
+        where: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: 'FAILED',
+          updatedAt: { gte: startOfToday },
+        },
+      }),
     ]);
 
     const msgCountByProvider: Record<string, number> = {};
@@ -520,20 +540,28 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
 
     const platforms: Array<{
       platform: string;
-      connectionStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED';
+      connectionStatus: 'CONNECTED' | 'NOT_CONNECTED' | 'DEMO_ONLY' | 'SYNC_PENDING' | 'SYNC_FAILED' | 'AI_DISABLED' | 'RESTRICTED';
       incomingMessageCount: number;
       incomingTodayCount: number;
       outgoingTodayCount: number;
+      simulatedTodayCount: number;
       unreadCount: number;
       isDemoData: boolean;
       detail: string;
     }> = [];
+
+    const simTodayByProvider: Record<string, number> = {};
+    for (const s of simulatedExecutionsToday) {
+      const k = s.channel.toUpperCase();
+      simTodayByProvider[k] = (simTodayByProvider[k] ?? 0) + 1;
+    }
 
     for (const p of ['WHATSAPP', 'TELEGRAM', 'WEBCHAT', 'MESSENGER', 'INSTAGRAM', 'SMS'] as const) {
       const conn = channelConns.find((c) => String(c.provider) === p);
       const count = msgCountByProvider[p] ?? 0;
       const todayIn = todayInByProvider[p] ?? 0;
       const todayOut = todayOutByProvider[p] ?? 0;
+      const simToday = simTodayByProvider[p] ?? 0;
       const unread = unreadByProvider[p] ?? 0;
       const isSandbox = conn?.status === 'SANDBOX_MODE' || Boolean(conn?.sandboxMode);
       const isLiveConnected = conn?.status === 'CONNECTED' && !isSandbox;
@@ -545,15 +573,33 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         incomingMessageCount: count,
         incomingTodayCount: todayIn,
         outgoingTodayCount: todayOut,
+        simulatedTodayCount: simToday,
         unreadCount: unread,
         isDemoData: isDemoOnly,
         detail:
           status === 'CONNECTED'
-            ? `Connected — ${todayIn} incoming today (${count} in last 7d), ${unread} unread`
+            ? `Connected — ${todayIn} incoming today (${count} last 7 days), ${unread} unread`
             : status === 'DEMO_ONLY'
-              ? `Demo/test data only — ${todayIn} incoming today (${count} in last 7d), live account not connected`
+              ? `Test/Demo mode — ${todayIn} incoming today (${count} last 7 days), ${simToday} simulated today (live account not connected)`
               : 'Not connected',
       });
+    }
+
+    for (const rp of ['LINKEDIN', 'X_DM'] as const) {
+      const conn = channelConns.find((c) => String(c.provider) === rp);
+      if (conn?.status === 'APPROVAL_REQUIRED') {
+        platforms.push({
+          platform: rp,
+          connectionStatus: 'RESTRICTED',
+          incomingMessageCount: 0,
+          incomingTodayCount: 0,
+          outgoingTodayCount: 0,
+          simulatedTodayCount: 0,
+          unreadCount: 0,
+          isDemoData: false,
+          detail: `${rp} requires provider API approval (restricted)`,
+        });
+      }
     }
 
     const emailAccountsStatus = accessibleEmailAccounts.map((a) => {
@@ -592,6 +638,7 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
           incomingMessageCount: 0,
           incomingTodayCount: 0,
           outgoingTodayCount: 0,
+          simulatedTodayCount: 0,
           unreadCount: 0,
           isDemoData: false,
           detail: `${ep} account not connected`,
@@ -617,6 +664,7 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
           incomingMessageCount: total,
           incomingTodayCount: inboundEmailsToday,
           outgoingTodayCount: 0,
+          simulatedTodayCount: simTodayByProvider[ep] ?? 0,
           unreadCount: total,
           isDemoData: anyDemo && !anyConnected,
           detail: `${matching.length} account(s) (${status}) — ${total} incoming email(s)`,
@@ -628,6 +676,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       timezone,
       incomingMessagesToday: inboundMessagesToday.length + inboundEmailsToday,
       outgoingMessagesToday: outgoingMessagesToday.length,
+      simulatedExecutionsToday: simulatedExecutionsToday.length,
+      failedExecutionsToday,
       totalIncomingMessages: inboundMessagesWindow.length + inboundEmailMessages.length,
       totalIncomingChatMessages: inboundMessagesWindow.length,
       totalIncomingEmails: inboundEmailMessages.length,
@@ -638,11 +688,57 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       connectedChannels: platforms.filter((p) => p.connectionStatus === 'CONNECTED').map((p) => p.platform),
       demoOnlyChannels: platforms.filter((p) => p.connectionStatus === 'DEMO_ONLY').map((p) => p.platform),
       disconnectedChannels: platforms.filter((p) => p.connectionStatus === 'NOT_CONNECTED').map((p) => p.platform),
+      restrictedChannels: platforms.filter((p) => p.connectionStatus === 'RESTRICTED').map((p) => p.platform),
       syncFailedAccounts: emailAccountsStatus.filter((a) => a.connectionStatus === 'SYNC_FAILED').map((a) => a.displayName),
       hasConnectedEmailAccount: emailAccountsStatus.some((a) => a.connectionStatus === 'CONNECTED' || a.connectionStatus === 'SYNC_PENDING' || a.connectionStatus === 'DEMO_ONLY'),
       hasAnyConfiguredEmailAccount: emailAccountsStatus.length > 0,
       emailAccounts: emailAccountsStatus,
       platforms,
+    };
+  }
+
+  /**
+   * Durable Execution History processed today (in user timezone) across ALL channels.
+   * Distinguishes LIVE sent, SANDBOX_SIMULATED, and FAILED executions!
+   */
+  async getProcessedExecutionsToday(params: { workspaceId: string; userId: string }) {
+    const briefingPref = await this.prisma.dailyBriefingPreference.findUnique({
+      where: { workspaceId_userId: { workspaceId: params.workspaceId, userId: params.userId } },
+      select: { timezone: true },
+    });
+    const timezone = briefingPref?.timezone || 'Asia/Karachi';
+    const startOfToday = this.computeStartOfTodayInTimezone(timezone);
+    const rows = await this.prisma.communicationActionItem.findMany({
+      where: {
+        workspaceId: params.workspaceId,
+        userId: params.userId,
+        status: { in: ['SENT', 'SANDBOX_SIMULATED', 'FAILED'] },
+        OR: [{ executedAt: { gte: startOfToday } }, { updatedAt: { gte: startOfToday } }],
+      },
+      orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+      take: 20,
+    });
+    return {
+      timezone,
+      total: rows.length,
+      liveSentCount: rows.filter((r) => r.status === 'SENT').length,
+      sandboxSimulatedCount: rows.filter((r) => r.status === 'SANDBOX_SIMULATED').length,
+      failedCount: rows.filter((r) => r.status === 'FAILED').length,
+      executions: rows.map((r) => ({
+        actionId: r.id,
+        channel: r.channel,
+        recipientName: r.recipientName,
+        recipientAddress: r.recipientAddress,
+        subject: r.subject,
+        body: r.bodyPlain,
+        version: r.version,
+        status: r.status,
+        deliveryStatus: r.deliveryStatus,
+        executionMode: r.status === 'SANDBOX_SIMULATED' ? ('SANDBOX_SIMULATED' as const) : r.status === 'SENT' ? ('LIVE' as const) : ('FAILED' as const),
+        externallyDelivered: r.status === 'SENT',
+        errorMessage: r.errorMessage,
+        executedAt: (r.executedAt ?? r.updatedAt).toISOString(),
+      })),
     };
   }
 
@@ -672,11 +768,14 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
   }
 
   /**
-   * Independent Direction-Aware Conversation Inspector.
+   * Independent Direction-Aware Conversation & Canonical Execution-History Inspector.
+   * Works uniformly across ALL channels (WhatsApp, Telegram, Email, Messenger, Instagram, SMS, Webchat).
    * Strictly separates:
-   * - Latest INBOUND customer message ("Zainab ka kya message aaya tha?")
-   * - Latest OUTBOUND reply ("Maine Zainab ko kya reply diya tha?") + simulated vs live status
-   * - Latest saved CommunicationActionItem draft ("Zainab wala draft kya tha?")
+   * - Latest INBOUND customer message ("Bilal ka kya message aaya tha?")
+   * - Latest ACTUAL live outgoing message
+   * - Latest SANDBOX_SIMULATED outgoing execution (from durable CommunicationActionItem!)
+   * - Latest FAILED execution
+   * - Latest saved unsent draft ("Bilal wala draft kya tha?")
    * - Internal notes count (NEVER mixed into incoming or outgoing!)
    */
   async getConversationDirectionalView(params: {
@@ -704,7 +803,19 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
 
     if (!conv) return null;
 
-    const [inboundMsgs, outboundMsgs, notesCount, latestDraft, conn] = await Promise.all([
+    const cleanCustName = (conv.customer?.name ?? '').replace(/\s*\[DEMO\]/i, '').trim();
+    const firstToken = cleanCustName.split(/\s+/)[0] ?? '';
+    const actionMatchOr: Prisma.CommunicationActionItemWhereInput[] = [{ sourceConversationId: conv.id }];
+    if (cleanCustName.length >= 3) {
+      actionMatchOr.push({ recipientName: { contains: cleanCustName, mode: 'insensitive' } });
+    } else if (firstToken.length >= 3) {
+      actionMatchOr.push({ recipientName: { contains: firstToken, mode: 'insensitive' } });
+    }
+    if (conv.customer?.phone) {
+      actionMatchOr.push({ recipientAddress: conv.customer.phone });
+    }
+
+    const [inboundMsgs, outboundMsgs, notesCount, latestDraft, executedActions, conn] = await Promise.all([
       this.prisma.message.findMany({
         where: { conversationId: conv.id, workspaceId: params.workspaceId, direction: 'INBOUND' },
         orderBy: { createdAt: 'desc' },
@@ -723,12 +834,19 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
           workspaceId: params.workspaceId,
           userId: params.userId,
           status: { in: ['PENDING_REVIEW', 'APPROVED'] },
-          OR: [
-            { sourceConversationId: conv.id },
-            ...(conv.customer?.name ? [{ recipientName: { contains: conv.customer.name.replace(/\s*\[DEMO\]/i, '').trim(), mode: 'insensitive' as const } }] : []),
-          ],
+          OR: actionMatchOr,
         },
         orderBy: { updatedAt: 'desc' },
+      }),
+      this.prisma.communicationActionItem.findMany({
+        where: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: { in: ['SENT', 'SANDBOX_SIMULATED', 'FAILED'] },
+          OR: actionMatchOr,
+        },
+        orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+        take: 10,
       }),
       this.prisma.channelConnection.findFirst({
         where: { workspaceId: params.workspaceId, provider: conv.primaryChannel as never },
@@ -736,23 +854,171 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     ]);
 
     const latestInbound = inboundMsgs[0] ?? null;
-    const latestOutbound = outboundMsgs[0] ?? null;
+    const latestMsgOutbound = outboundMsgs[0] ?? null;
+    const channelIsLive = conn?.status === 'CONNECTED' && !conn.sandboxMode;
     const channelIsSandbox = conn?.status === 'SANDBOX_MODE' || Boolean(conn?.sandboxMode) || !conn;
-    const hasUnansweredIncoming = Boolean(
-      latestInbound && (!latestOutbound || latestInbound.createdAt.getTime() > latestOutbound.createdAt.getTime()),
-    );
 
-    const history = [...inboundMsgs.slice(0, 4), ...outboundMsgs.slice(0, 4)]
-      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-      .slice(-6)
-      .map((m) => ({
+    // Separate canonical execution history by mode (LIVE vs SANDBOX_SIMULATED vs FAILED)
+    const latestLiveAction = executedActions.find((a) => a.status === 'SENT') ?? null;
+    const latestSimulatedAction = executedActions.find((a) => a.status === 'SANDBOX_SIMULATED') ?? null;
+    const latestFailedAction = executedActions.find((a) => a.status === 'FAILED') ?? null;
+
+    // Latest ACTUAL live outgoing (either live SENT action OR live Message.OUTBOUND when channel is live)
+    const liveCandidates: Array<{
+      id: string;
+      actionId?: string;
+      version?: number;
+      body: string;
+      deliveryStatus: string;
+      executionMode: 'LIVE';
+      externallyDelivered: true;
+      createdAt: string;
+      atMs: number;
+    }> = [];
+    if (latestLiveAction) {
+      const ts = latestLiveAction.executedAt ?? latestLiveAction.updatedAt;
+      liveCandidates.push({
+        id: latestLiveAction.id,
+        actionId: latestLiveAction.id,
+        version: latestLiveAction.version,
+        body: latestLiveAction.bodyPlain,
+        deliveryStatus: latestLiveAction.deliveryStatus ?? 'SENT',
+        executionMode: 'LIVE',
+        externallyDelivered: true,
+        createdAt: ts.toISOString(),
+        atMs: ts.getTime(),
+      });
+    }
+    if (latestMsgOutbound && channelIsLive) {
+      liveCandidates.push({
+        id: latestMsgOutbound.id,
+        body: latestMsgOutbound.body,
+        deliveryStatus: latestMsgOutbound.deliveryStatus,
+        executionMode: 'LIVE',
+        externallyDelivered: true,
+        createdAt: latestMsgOutbound.createdAt.toISOString(),
+        atMs: latestMsgOutbound.createdAt.getTime(),
+      });
+    }
+    liveCandidates.sort((a, b) => b.atMs - a.atMs);
+    const latestActualOutgoing = liveCandidates[0] ?? null;
+
+    // Latest SANDBOX_SIMULATED outgoing (either durable SANDBOX_SIMULATED action OR legacy sandbox Message.OUTBOUND)
+    const simCandidates: Array<{
+      id: string;
+      actionId?: string;
+      version?: number;
+      body: string;
+      deliveryStatus: string;
+      executionMode: 'SANDBOX_SIMULATED';
+      externallyDelivered: false;
+      createdAt: string;
+      atMs: number;
+    }> = [];
+    if (latestSimulatedAction) {
+      const ts = latestSimulatedAction.executedAt ?? latestSimulatedAction.updatedAt;
+      simCandidates.push({
+        id: latestSimulatedAction.id,
+        actionId: latestSimulatedAction.id,
+        version: latestSimulatedAction.version,
+        body: latestSimulatedAction.bodyPlain,
+        deliveryStatus: 'SANDBOX_SIMULATED',
+        executionMode: 'SANDBOX_SIMULATED',
+        externallyDelivered: false,
+        createdAt: ts.toISOString(),
+        atMs: ts.getTime(),
+      });
+    }
+    if (latestMsgOutbound && !channelIsLive) {
+      simCandidates.push({
+        id: latestMsgOutbound.id,
+        body: latestMsgOutbound.body,
+        deliveryStatus: 'SANDBOX_SIMULATED',
+        executionMode: 'SANDBOX_SIMULATED',
+        externallyDelivered: false,
+        createdAt: latestMsgOutbound.createdAt.toISOString(),
+        atMs: latestMsgOutbound.createdAt.getTime(),
+      });
+    }
+    simCandidates.sort((a, b) => b.atMs - a.atMs);
+    const latestSimulatedOutgoing = simCandidates[0] ?? null;
+
+    // Most recent completed outgoing communication across LIVE + SANDBOX_SIMULATED
+    const latestOutgoingEntry =
+      latestActualOutgoing && latestSimulatedOutgoing
+        ? latestActualOutgoing.atMs >= latestSimulatedOutgoing.atMs
+          ? latestActualOutgoing
+          : latestSimulatedOutgoing
+        : (latestActualOutgoing ?? latestSimulatedOutgoing ?? null);
+
+    const latestIncomingMs = latestInbound?.createdAt.getTime() ?? 0;
+    const hasLiveReplyAfterIncoming = Boolean(latestActualOutgoing && latestActualOutgoing.atMs >= latestIncomingMs);
+    const hasSimulatedReplyAfterIncoming = Boolean(
+      latestSimulatedOutgoing && latestSimulatedOutgoing.atMs >= latestIncomingMs,
+    );
+    const hasUnansweredIncoming = Boolean(
+      latestInbound && !hasLiveReplyAfterIncoming && !hasSimulatedReplyAfterIncoming,
+    );
+    const realExternalReplyStillOutstanding = Boolean(latestInbound && !hasLiveReplyAfterIncoming);
+
+    // Unified chronological history (incoming + live outgoing + durable sandbox simulations)
+    const timeline: Array<{
+      id: string;
+      direction: 'INCOMING' | 'OUTGOING';
+      body: string;
+      deliveryStatus: string;
+      executionMode: 'INCOMING' | 'LIVE' | 'SANDBOX_SIMULATED';
+      isSimulated: boolean;
+      externallyDelivered: boolean;
+      createdAt: string;
+      atMs: number;
+    }> = [];
+    for (const m of inboundMsgs.slice(0, 4)) {
+      timeline.push({
         id: m.id,
-        direction: m.direction === 'INBOUND' ? ('INCOMING' as const) : ('OUTGOING' as const),
+        direction: 'INCOMING',
         body: m.body,
         deliveryStatus: m.deliveryStatus,
-        isSimulated: m.direction === 'OUTBOUND' && channelIsSandbox,
+        executionMode: 'INCOMING',
+        isSimulated: false,
+        externallyDelivered: true,
         createdAt: m.createdAt.toISOString(),
-      }));
+        atMs: m.createdAt.getTime(),
+      });
+    }
+    for (const m of outboundMsgs.slice(0, 4)) {
+      timeline.push({
+        id: m.id,
+        direction: 'OUTGOING',
+        body: m.body,
+        deliveryStatus: channelIsLive ? m.deliveryStatus : 'SANDBOX_SIMULATED',
+        executionMode: channelIsLive ? 'LIVE' : 'SANDBOX_SIMULATED',
+        isSimulated: !channelIsLive,
+        externallyDelivered: channelIsLive,
+        createdAt: m.createdAt.toISOString(),
+        atMs: m.createdAt.getTime(),
+      });
+    }
+    for (const a of executedActions.filter((x) => x.status === 'SANDBOX_SIMULATED' || x.status === 'SENT').slice(0, 4)) {
+      const ts = a.executedAt ?? a.updatedAt;
+      // Avoid duplicating if already represented by a live Message row with identical body within 5s
+      if (timeline.some((t) => t.direction === 'OUTGOING' && t.body === a.bodyPlain && Math.abs(t.atMs - ts.getTime()) < 5000)) {
+        continue;
+      }
+      timeline.push({
+        id: a.id,
+        direction: 'OUTGOING',
+        body: a.bodyPlain,
+        deliveryStatus: a.deliveryStatus ?? a.status,
+        executionMode: a.status === 'SANDBOX_SIMULATED' ? 'SANDBOX_SIMULATED' : 'LIVE',
+        isSimulated: a.status === 'SANDBOX_SIMULATED',
+        externallyDelivered: a.status === 'SENT',
+        createdAt: ts.toISOString(),
+        atMs: ts.getTime(),
+      });
+    }
+    timeline.sort((a, b) => a.atMs - b.atMs);
+    const history = timeline.slice(-8).map(({ atMs: _atMs, ...rest }) => rest);
 
     return {
       conversationId: conv.id,
@@ -760,20 +1026,55 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       customerName: conv.customer?.name ?? 'Customer',
       customerPhone: conv.customer?.phone ?? null,
       channel: String(conv.primaryChannel),
-      channelMode: conn?.status === 'CONNECTED' && !conn.sandboxMode ? 'LIVE' : channelIsSandbox ? 'SANDBOX_ONLY' : 'NOT_CONNECTED',
+      channelMode: channelIsLive ? 'LIVE' : channelIsSandbox ? 'SANDBOX_ONLY' : 'NOT_CONNECTED',
       latestIncoming: latestInbound
         ? { id: latestInbound.id, body: latestInbound.body, createdAt: latestInbound.createdAt.toISOString() }
         : null,
-      latestOutgoing: latestOutbound
+      latestOutgoing: latestOutgoingEntry
         ? {
-            id: latestOutbound.id,
-            body: latestOutbound.body,
-            deliveryStatus: latestOutbound.deliveryStatus,
-            isSimulated: channelIsSandbox,
-            createdAt: latestOutbound.createdAt.toISOString(),
+            id: latestOutgoingEntry.id,
+            actionId: latestOutgoingEntry.actionId,
+            version: latestOutgoingEntry.version,
+            body: latestOutgoingEntry.body,
+            deliveryStatus: latestOutgoingEntry.deliveryStatus,
+            executionMode: latestOutgoingEntry.executionMode,
+            isSimulated: latestOutgoingEntry.executionMode === 'SANDBOX_SIMULATED',
+            externallyDelivered: latestOutgoingEntry.externallyDelivered,
+            createdAt: latestOutgoingEntry.createdAt,
           }
         : null,
+      latestActualOutgoing: latestActualOutgoing
+        ? {
+            id: latestActualOutgoing.id,
+            body: latestActualOutgoing.body,
+            deliveryStatus: latestActualOutgoing.deliveryStatus,
+            externallyDelivered: true,
+            createdAt: latestActualOutgoing.createdAt,
+          }
+        : null,
+      latestSimulatedOutgoing: latestSimulatedOutgoing
+        ? {
+            id: latestSimulatedOutgoing.id,
+            actionId: latestSimulatedOutgoing.actionId,
+            version: latestSimulatedOutgoing.version,
+            body: latestSimulatedOutgoing.body,
+            deliveryStatus: 'SANDBOX_SIMULATED',
+            externallyDelivered: false,
+            createdAt: latestSimulatedOutgoing.createdAt,
+          }
+        : null,
+      latestFailedExecution: latestFailedAction
+        ? {
+            actionId: latestFailedAction.id,
+            body: latestFailedAction.bodyPlain,
+            errorMessage: latestFailedAction.errorMessage,
+            updatedAt: latestFailedAction.updatedAt.toISOString(),
+          }
+        : null,
+      hasLiveReplyAfterIncoming,
+      hasSimulatedReplyAfterIncoming,
       hasUnansweredIncoming,
+      realExternalReplyStillOutstanding,
       latestSavedDraft: latestDraft
         ? {
             id: latestDraft.id,
@@ -804,7 +1105,7 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     const since = params.dateFrom ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
     const until = params.dateTo ?? new Date();
 
-    const [emailThreads, conversations, commitments, pendingActions, pendingOrders] = await Promise.all([
+    const [emailThreads, conversations, commitments, pendingActions, pendingOrders, recentExecutedActions] = await Promise.all([
       accessibleAccountIds.length > 0
         ? this.prisma.emailThread.findMany({
             where: {
@@ -847,6 +1148,15 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       this.prisma.order.count({
         where: { workspaceId: params.workspaceId, status: { in: ['DRAFT', 'PENDING_CONFIRMATION', 'CONFIRMED', 'PREPARING'] } },
       }),
+      this.prisma.communicationActionItem.findMany({
+        where: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: { in: ['SENT', 'SANDBOX_SIMULATED'] },
+        },
+        orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+        take: 60,
+      }),
     ]);
 
     // Platform-wise and account-wise deterministic breakdown
@@ -866,6 +1176,8 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
       priority: string;
       priorityReason: string;
       needsReply: boolean;
+      simulatedReplyCompleted?: boolean;
+      externalDeliveryPending?: boolean;
       unread: boolean;
       deadlines: string[];
       timestamp: string;
@@ -912,15 +1224,32 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
 
     for (const c of conversations) {
       const pKey = String(c.primaryChannel);
+      const lastMsg = c.messages[0];
+      const lastInboundMs = lastMsg?.createdAt.getTime() ?? 0;
+      const cleanNameLower = (c.customer?.name ?? '').replace(/\s*\[DEMO\]/i, '').trim().toLowerCase();
+      const matchingExecs = recentExecutedActions.filter((a) => {
+        if (a.sourceConversationId && a.sourceConversationId === c.id) return true;
+        if (c.customer?.phone && a.recipientAddress === c.customer.phone) return true;
+        if (cleanNameLower.length >= 3 && a.recipientName.toLowerCase().includes(cleanNameLower)) return true;
+        return false;
+      });
+      const liveReplyCompleted = matchingExecs.some(
+        (a) => a.status === 'SENT' && (a.executedAt ?? a.updatedAt).getTime() >= lastInboundMs,
+      );
+      const simulatedReplyCompleted = matchingExecs.some(
+        (a) => a.status === 'SANDBOX_SIMULATED' && (a.executedAt ?? a.updatedAt).getTime() >= lastInboundMs,
+      );
+      const needsReply = c.unreadCount > 0 && !liveReplyCompleted && !simulatedReplyCompleted;
+      const externalDeliveryPending = Boolean(lastMsg && !liveReplyCompleted);
+
       const cStats = (platformBreakdown[pKey] ??= { total: 0, unread: 0, important: 0, needsReply: 0 });
       cStats.total += 1;
       if (c.unreadCount > 0) cStats.unread += 1;
       const isUrgentConv = c.priority === 'URGENT' || c.priority === 'HIGH';
-      const isUrg = isUrgentConv || c.unreadCount > 0;
+      const isUrg = isUrgentConv || needsReply;
       if (isUrg) cStats.important += 1;
-      if (c.unreadCount > 0) cStats.needsReply += 1;
+      if (needsReply) cStats.needsReply += 1;
 
-      const lastMsg = c.messages[0];
       items.push({
         index: items.length + 1,
         kind: 'conversation',
@@ -930,9 +1259,17 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
         sender: c.customer?.name ?? 'Customer',
         subjectOrTitle: `${c.customer?.name ?? 'Customer'} (${pKey})`,
         preview: lastMsg?.body?.slice(0, 200) ?? '',
-        priority: isUrgentConv ? 'URGENT' : c.unreadCount > 0 ? 'IMPORTANT' : 'ROUTINE',
-        priorityReason: isUrgentConv ? 'Marked urgent conversation' : c.unreadCount > 0 ? `${c.unreadCount} unread customer message(s)` : 'Active chat',
-        needsReply: c.unreadCount > 0,
+        priority: isUrgentConv ? 'URGENT' : needsReply ? 'IMPORTANT' : 'ROUTINE',
+        priorityReason: simulatedReplyCompleted && !liveReplyCompleted
+          ? 'Simulated reply completed in test mode (real external delivery still pending)'
+          : isUrgentConv
+            ? 'Marked urgent conversation'
+            : needsReply
+              ? `${c.unreadCount} unread customer message(s)`
+              : 'Active chat',
+        needsReply,
+        simulatedReplyCompleted,
+        externalDeliveryPending,
         unread: c.unreadCount > 0,
         deadlines: [],
         timestamp: c.lastMessageAt.toISOString(),
@@ -1432,53 +1769,106 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     }
 
     if (isSandboxOnly) {
-      // HONEST SANDBOX SIMULATION: NEVER mark as externally SENT!
-      // Do NOT record a fake externally SENT outbound message; store clearly labeled SANDBOX_SIMULATED on the action item!
-      const simulated = await this.prisma.communicationActionItem.update({
-        where: { id: item.id },
-        data: {
-          status: 'SANDBOX_SIMULATED',
-          deliveryStatus: 'SANDBOX_SIMULATED',
-          executedAt: new Date(),
-          providerResultJson: {
-            sandbox: true,
-            externallyDelivered: false,
-            note: `${item.channel} is in SANDBOX_MODE — simulated locally only; NO external message was delivered.`,
-          } as Prisma.InputJsonValue,
-          errorMessage: null,
-        },
-      });
+      // HONEST DURABLE SANDBOX EXECUTION (transactional across ActionItem + Conversation unread sync + AuditLog):
+      // NEVER inserts a fake externally SENT Message row, while keeping full durable execution history queryable!
+      const executedAt = new Date();
+      const [simulated] = await this.prisma.$transaction([
+        this.prisma.communicationActionItem.update({
+          where: { id: item.id },
+          data: {
+            status: 'SANDBOX_SIMULATED',
+            deliveryStatus: 'SANDBOX_SIMULATED',
+            executedAt,
+            providerResultJson: {
+              executionMode: 'SANDBOX_SIMULATED',
+              sandbox: true,
+              externallyDelivered: false,
+              note: `${item.channel} is in SANDBOX_MODE — simulated locally only; NO external message was delivered.`,
+            } as Prisma.InputJsonValue,
+            errorMessage: null,
+          },
+        }),
+        ...(item.sourceConversationId
+          ? [
+              this.prisma.conversation.update({
+                where: { id: item.sourceConversationId },
+                data: { unreadCount: 0 },
+              }),
+            ]
+          : []),
+        this.prisma.auditLog.create({
+          data: {
+            workspaceId: params.workspaceId,
+            userId: params.userId,
+            action: 'communication.action.sandbox_simulated',
+            resource: 'CommunicationActionItem',
+            resourceId: item.id,
+            details: {
+              channel: item.channel,
+              recipientName: item.recipientName,
+              sourceConversationId: item.sourceConversationId,
+              version: item.version,
+              externallyDelivered: false,
+            },
+          },
+        }),
+      ]);
       return { ok: true, deliveryMode: 'SANDBOX_SIMULATED' as const, action: simulated };
     }
 
-    // LIVE CONNECTED channel execution
-    if (item.sourceConversationId) {
-      await this.prisma.message.create({
+    // LIVE CONNECTED channel execution (atomic transaction)
+    const executedAt = new Date();
+    const [sent] = await this.prisma.$transaction([
+      this.prisma.communicationActionItem.update({
+        where: { id: item.id },
+        data: {
+          status: 'SENT',
+          deliveryStatus: 'SENT',
+          executedAt,
+          providerResultJson: {
+            executionMode: 'LIVE',
+            sandbox: false,
+            externallyDelivered: true,
+          } as Prisma.InputJsonValue,
+          errorMessage: null,
+        },
+      }),
+      ...(item.sourceConversationId
+        ? [
+            this.prisma.message.create({
+              data: {
+                workspaceId: params.workspaceId,
+                conversationId: item.sourceConversationId,
+                provider: item.channel as never,
+                direction: 'OUTBOUND',
+                senderUserId: params.userId,
+                body: item.bodyPlain,
+                deliveryStatus: 'SENT',
+              },
+            }),
+            this.prisma.conversation.update({
+              where: { id: item.sourceConversationId },
+              data: { lastMessageAt: executedAt, unreadCount: 0 },
+            }),
+          ]
+        : []),
+      this.prisma.auditLog.create({
         data: {
           workspaceId: params.workspaceId,
-          conversationId: item.sourceConversationId,
-          provider: item.channel as never,
-          direction: 'OUTBOUND',
-          senderUserId: params.userId,
-          body: item.bodyPlain,
-          deliveryStatus: 'SENT',
+          userId: params.userId,
+          action: 'communication.action.sent',
+          resource: 'CommunicationActionItem',
+          resourceId: item.id,
+          details: {
+            channel: item.channel,
+            recipientName: item.recipientName,
+            sourceConversationId: item.sourceConversationId,
+            version: item.version,
+            externallyDelivered: true,
+          },
         },
-      });
-      await this.prisma.conversation.update({
-        where: { id: item.sourceConversationId },
-        data: { lastMessageAt: new Date(), unreadCount: 0 },
-      });
-    }
-    const sent = await this.prisma.communicationActionItem.update({
-      where: { id: item.id },
-      data: {
-        status: 'SENT',
-        deliveryStatus: 'SENT',
-        executedAt: new Date(),
-        providerResultJson: { sandbox: false, externallyDelivered: true } as Prisma.InputJsonValue,
-        errorMessage: null,
-      },
-    });
+      }),
+    ]);
     return { ok: true, deliveryMode: 'LIVE' as const, action: sent };
   }
 }

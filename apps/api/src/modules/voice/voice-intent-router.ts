@@ -32,6 +32,7 @@ export type VoiceIntent =
   | 'CONTACT_SEARCH'
   | 'MESSAGE_DETAILS'
   | 'EMAIL_THREAD_DETAILS'
+  | 'PROCESSED_EXECUTIONS_TODAY'
   | 'DRAFT_REPLY'
   | 'BATCH_DRAFTING'
   | 'DRAFT_LISTING'
@@ -295,7 +296,31 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
     };
   }
 
-  // 15. Drill-Down
+  // 14b. Processed Executions Today ("Which messages were processed today?", "Aaj kon se messages process hue?", "Read my last processed message")
+  if (
+    /\b(processed today|messages process hue|aaj.*process|last processed message|aaj kaun ?se messages bheje|aaj kon ?se messages bheje|what was my last reply|mera aakhri reply)\b/i.test(
+      lower,
+    )
+  ) {
+    return { intent: 'PROCESSED_EXECUTIONS_TODAY', confidence: 0.96 };
+  }
+
+  // 15. Drill-Down / Named Outgoing or Incoming Inspection
+  const namedSentOrReceived =
+    text.match(/^([A-Za-z][A-Za-z\s]{1,24}?)\s+ko\s+(?:kya\s+message\s+kiya|kya\s+reply\s+(?:diya|kiya)|asli\s+\w+\s+par\s+message\s+mila|message\s+mila|kya\s+bheja)/i) ??
+    text.match(/(?:what\s+message\s+did\s+i\s+send\s+to|did\s+([A-Za-z][A-Za-z\s]{1,24}?)\s+receive|last\s+reply\s+to)\s*([A-Za-z][A-Za-z\s]{1,24})?/i) ??
+    text.match(/^([A-Za-z][A-Za-z\s]{1,24}?)\s+(?:ka|ki)\s+(?:kya\s+message|aakhri\s+message)/i);
+  if (namedSentOrReceived) {
+    const rec = (namedSentOrReceived[1] || namedSentOrReceived[2] || '').trim();
+    if (rec.length >= 2) {
+      return {
+        intent: 'MESSAGE_DETAILS',
+        confidence: 0.96,
+        extracted: { ordinalIndex: 0, recipientQuery: rec },
+      };
+    }
+  }
+
   if (
     (/\b(pehli|first one|first email|doosri|second one|second email|teesri|third|detail mein|tell me more|parh kar sunao|read the|full thread)\b/i.test(lower) &&
       ctx.hasBriefingItems) ||

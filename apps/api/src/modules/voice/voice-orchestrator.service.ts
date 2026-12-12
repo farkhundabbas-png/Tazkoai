@@ -150,6 +150,7 @@ const ALLOWED_LLM_TOOL_NAMES = [
   'get_email_availability',
   'search_communications',
   'get_message_details',
+  'get_processed_today',
   'prepare_reply_draft',
   'prepare_batch_drafts',
   'list_pending_drafts',
@@ -318,7 +319,8 @@ function buildAuthoritativeVoiceSystemPrompt(prefs: UserVoicePreferencesDto, rep
     '- get_channel_briefing: Messages on a specific platform/account. Args: { "channel": "WHATSAPP"|"TELEGRAM"|"EMAIL"|"GMAIL"|"OUTLOOK"|"INSTAGRAM"|"MESSENGER"|"WEBCHAT", "accountQuery"?: "company"|"personal"|"sales" }.',
     '- get_email_availability: Check connected/disconnected email accounts ("Koi email aayi hai?", "What about my emails?"). Args: { "channel"?: "EMAIL"|"GMAIL"|"OUTLOOK" }.',
     '- search_communications: Search messages/emails by topic or project. Args: { "query": "..." }.',
-    '- get_message_details: Inspect a specific person\'s or briefing item\'s message. Args: { "recipientName"?: "...", "ordinalIndex"?: 0|1|2, "directionView"?: "INCOMING"|"OUTGOING"|"DRAFT"|"HISTORY" }.',
+    '- get_message_details: Inspect a specific person\'s or briefing item\'s message (incoming, outgoing/processed/simulated, draft, or history). Use directionView="OUTGOING" for "Bilal ko kya message kiya hai?", "Did Bilal receive the message?", "What did I send to Bilal?". Args: { "recipientName"?: "...", "ordinalIndex"?: 0|1|2, "directionView"?: "INCOMING"|"OUTGOING"|"DRAFT"|"HISTORY" }.',
+    '- get_processed_today: List messages processed/sent/simulated today ("Which messages were processed today?", "Read my last processed message", "Aaj kaunse messages process hue?"). Args: {}.',
     '- prepare_reply_draft: Draft a reply to active/named contact. Args: { "recipientName"?: "...", "channel"?: "WHATSAPP"|"EMAIL"|"TELEGRAM", "messageContent"?: "...", "outboundLanguage"?: "en"|"ur-Latn"|"urdu_script" }.',
     '- prepare_batch_drafts: Draft replies for multiple items or multi-channel email+WhatsApp. Args: { "instruction"?: "..." }.',
     '- list_pending_drafts: List saved pending drafts. Args: { "filter"?: "ALL"|"WHATSAPP"|"EMAIL", "recipientName"?: "..." }.',
@@ -351,7 +353,7 @@ function mapToolToIntent(toolName: AllowedLlmToolName, label?: string): VoiceInt
     'TRANSCRIPT_PREFERENCE', 'WHY_HINDI_DIAGNOSTIC', 'HELP', 'OVERALL_COMMUNICATION_BRIEFING',
     'CHANNEL_BRIEFING', 'ACCOUNT_BRIEFING', 'RECEIVED_MESSAGE_COUNT', 'UNREAD_MESSAGE_COUNT',
     'IMPORTANT_COMMUNICATIONS', 'PENDING_REPLIES', 'EMAIL_AVAILABILITY', 'TOPIC_SEARCH',
-    'CONTACT_SEARCH', 'MESSAGE_DETAILS', 'EMAIL_THREAD_DETAILS', 'DRAFT_REPLY', 'BATCH_DRAFTING',
+    'CONTACT_SEARCH', 'MESSAGE_DETAILS', 'EMAIL_THREAD_DETAILS', 'PROCESSED_EXECUTIONS_TODAY', 'DRAFT_REPLY', 'BATCH_DRAFTING',
     'DRAFT_LISTING', 'DRAFT_EDITING', 'DRAFT_REVIEW', 'VISUAL_APPROVAL_REQUIRED',
     'ACTION_CANCELLATION', 'BUSINESS_SUMMARY', 'ORDERS', 'CUSTOMERS', 'CREDIT_LEDGER',
     'PAYMENTS', 'RATE_LIST', 'KNOWLEDGE_BASE', 'CLARIFICATION_REQUIRED',
@@ -363,6 +365,7 @@ function mapToolToIntent(toolName: AllowedLlmToolName, label?: string): VoiceInt
     case 'get_overall_briefing': return 'OVERALL_COMMUNICATION_BRIEFING';
     case 'get_channel_briefing': return 'CHANNEL_BRIEFING';
     case 'get_email_availability': return 'EMAIL_AVAILABILITY';
+    case 'get_processed_today': return 'PROCESSED_EXECUTIONS_TODAY';
     case 'search_communications': return 'TOPIC_SEARCH';
     case 'get_message_details': return 'MESSAGE_DETAILS';
     case 'prepare_reply_draft': return 'DRAFT_REPLY';
@@ -770,8 +773,52 @@ export class VoiceOrchestratorService {
           pendingActionId = execRes.action.id;
           actionItems = [execRes.action as unknown as Record<string, unknown>];
           nextMemory.awaitingConfirmationActionId = null;
+          nextMemory.activeChannel = execRes.action.channel;
+          nextMemory.activeRecipient = {
+            name: execRes.action.recipientName,
+            address: execRes.action.recipientAddress,
+            channel: execRes.action.channel,
+            conversationId: execRes.action.sourceConversationId ?? undefined,
+            threadId: execRes.action.sourceThreadId ?? undefined,
+            accountId: execRes.action.accountId ?? undefined,
+          };
+          if (execRes.action.sourceConversationId) {
+            nextMemory.selectedItem = {
+              kind: 'conversation',
+              id: execRes.action.sourceConversationId,
+              channel: execRes.action.channel,
+              sender: execRes.action.recipientName,
+              subjectOrTitle: execRes.action.recipientName,
+            };
+          } else if (execRes.action.sourceThreadId) {
+            nextMemory.selectedItem = {
+              kind: 'email_thread',
+              id: execRes.action.sourceThreadId,
+              channel: execRes.action.channel,
+              accountId: execRes.action.accountId ?? undefined,
+              sender: execRes.action.recipientName,
+              subjectOrTitle: execRes.action.subject ?? execRes.action.recipientName,
+            };
+          }
           const shortName = cleanDisplayName(execRes.action.recipientName);
           const chName = execRes.action.channel === 'WHATSAPP' ? 'WhatsApp' : execRes.action.channel;
+
+          visualCards = [
+            {
+              kind: 'execution_record',
+              id: execRes.action.id,
+              title: `${shortName} (${execRes.deliveryMode === 'SANDBOX_SIMULATED' ? 'Test Mode Processed' : execRes.deliveryMode === 'LIVE' ? 'Sent' : 'Not Sent'})`,
+              channel: execRes.action.channel,
+              priority: execRes.deliveryMode === 'LIVE' ? 'SENT' : execRes.deliveryMode === 'SANDBOX_SIMULATED' ? 'SANDBOX SIMULATED' : 'NOT SENT',
+              bodyPreview: execRes.action.bodyPlain,
+              priorityReason:
+                execRes.deliveryMode === 'SANDBOX_SIMULATED'
+                  ? `Processed in test mode only — not delivered to real external ${chName}.`
+                  : execRes.deliveryMode === 'LIVE'
+                    ? `Delivered via connected ${chName} provider.`
+                    : execRes.action.errorMessage ?? `${chName} is not connected.`,
+            },
+          ];
 
           if (execRes.deliveryMode === 'LIVE') {
             spokenResponse = shouldReplyEnglish
@@ -969,9 +1016,12 @@ export class VoiceOrchestratorService {
                   ? 'Reply naturally and concisely (1-2 spoken sentences) in English.'
                   : 'Reply naturally and concisely (1-2 spoken sentences) in clean Roman Urdu (Latin script ONLY — zero Devanagari Hindi, zero Arabic/Urdu script, do NOT switch to English!).',
                 'NEVER say technical jargon like Action Queue, SANDBOX_MODE, v1, v2, [DEMO], database, or API. Say "test mode" instead of SANDBOX_MODE.',
+                'NEVER use compact numeric shorthand like "1 today / 16 last 7d" in spoken replies — speak naturally (e.g., "Aaj WhatsApp par ek naya message aaya hai, aur pichle saat din mein 16 messages aaye hain").',
                 'Use ONLY the verified backend facts provided below. Never invent numbers, names, or messages.',
-                'Clearly distinguish incoming customer messages from outgoing replies and saved drafts.',
-                'If a channel or email account is NOT_CONNECTED, state clearly that it is not connected.',
+                'Clearly distinguish incoming customer messages, actual sent replies, sandbox/test-mode simulated executions, failed attempts, and unsent drafts.',
+                'If a message was processed in SANDBOX_SIMULATED test mode, ALWAYS state the exact message text AND honestly note that it was processed in test mode only and NOT delivered to the real external recipient.',
+                'If a channel or email account is NOT_CONNECTED, state clearly that it is not connected. When giving an overall platform briefing, accurately include test-mode channels like Telegram alongside WhatsApp.',
+                'Do NOT suggest creating a duplicate reply if hasSimulatedReplyAfterIncoming or hasLiveReplyAfterIncoming is true.',
                 'When useful, add at most ONE natural short follow-up suggestion.',
               ].join('\n'),
               userPrompt: `User asked: "${norm.normalizedTranscript}"\nTool: ${selectedTool}\nVerified Facts JSON:\n${JSON.stringify(toolOutcome.verifiedFacts).slice(0, 3500)}`,
@@ -1144,9 +1194,13 @@ export class VoiceOrchestratorService {
         };
       case 'TOPIC_SEARCH':
         return { toolName: 'search_communications', toolArgs: { query: decision.extracted?.topic ?? normalizedTranscript } };
+      case 'PROCESSED_EXECUTIONS_TODAY':
+        return { toolName: 'get_processed_today', toolArgs: {} };
       case 'MESSAGE_DETAILS':
       case 'EMAIL_THREAD_DETAILS': {
-        const directionView = /\b(maine.*reply|kya reply diya|what did i reply|outgoing|sent)\b/i.test(lower)
+        const directionView = /\b(maine.*reply|kya reply diya|kya message kiya|kya bheja|message mila|did .* receive|what message did i send|what did i reply|last reply|outgoing|sent|processed)\b/i.test(
+          lower,
+        )
           ? 'OUTGOING'
           : /\bdraft\b/i.test(lower)
             ? 'DRAFT'
@@ -1416,18 +1470,33 @@ export class VoiceOrchestratorService {
           };
         }
 
-        const activeLines = cov.platforms
-          .filter((p) => p.incomingMessageCount > 0 || p.connectionStatus === 'CONNECTED')
-          .map((p) => `${p.platform}: ${p.incomingTodayCount} today / ${p.incomingMessageCount} last 7d${p.isDemoData ? ' (test/demo)' : ''}`);
+        const connectedLines = cov.platforms
+          .filter((p) => p.connectionStatus === 'CONNECTED')
+          .map((p) => `${p.platform}: ${p.incomingTodayCount} incoming today (${p.incomingMessageCount} last 7 days)`);
+        const demoLines = cov.platforms
+          .filter((p) => p.connectionStatus === 'DEMO_ONLY')
+          .map(
+            (p) =>
+              `${p.platform}: ${p.incomingTodayCount} incoming today (${p.incomingMessageCount} last 7 days${p.simulatedTodayCount > 0 ? `, ${p.simulatedTodayCount} simulated today` : ''}) [Test/Demo]`,
+          );
         const disconnected = cov.disconnectedChannels;
+        const syncFailed = cov.syncFailedAccounts;
+        const restricted = cov.restrictedChannels;
+        const demoListLabel = cov.demoOnlyChannels.join(' aur ');
 
         const spokenFallback = shouldReplyEnglish
-          ? `Today you have ${cov.incomingMessagesToday} incoming messages (${cov.totalIncomingMessages} in the last 7 days, ${briefing.importantCount} important). ${disconnected.length > 0 ? `${disconnected.join(', ')} are not connected yet.` : ''} Would you like the details?`
-          : `Aaj ${cov.incomingMessagesToday} naye incoming messages hain (pichle 7 din mein ${cov.totalIncomingMessages}, jin mein ${briefing.importantCount} zaroori hain). ${disconnected.length > 0 ? `${disconnected.join(', ')} abhi connected nahi hain.` : ''} Kya main detail bataun?`;
+          ? `Today you received ${cov.incomingMessagesToday} incoming messages, and ${cov.totalIncomingMessages} over the last seven days. ${cov.demoOnlyChannels.length > 0 ? `${cov.demoOnlyChannels.join(' and ')} are currently in test mode.` : ''} ${disconnected.length > 0 ? `${disconnected.join(', ')} are not connected yet.` : ''} Would you like the details?`
+          : `Aaj aapke paas ${cov.incomingMessagesToday} naye incoming messages aaye hain, aur pichle saat din mein kul ${cov.totalIncomingMessages} messages aaye hain. ${cov.demoOnlyChannels.length > 0 ? `${demoListLabel} abhi test mode mein hain.` : ''} ${disconnected.length > 0 ? `${disconnected.join(', ')} abhi connected nahi hain.` : ''} Kya main detail bataun?`;
 
         const visualSummary = [
-          activeLines.length > 0 ? `Active/Test Channels: ${activeLines.join(' · ')}` : null,
+          connectedLines.length > 0 ? `Connected: ${connectedLines.join(' · ')}` : null,
+          demoLines.length > 0 ? `Test/Demo Mode: ${demoLines.join(' · ')}` : null,
           disconnected.length > 0 ? `Not Connected: ${disconnected.join(', ')}` : null,
+          syncFailed.length > 0 ? `Sync Failed: ${syncFailed.join(', ')}` : null,
+          restricted.length > 0 ? `Restricted (Approval Required): ${restricted.join(', ')}` : null,
+          cov.simulatedExecutionsToday > 0 || cov.outgoingMessagesToday > 0 || cov.failedExecutionsToday > 0
+            ? `Today's Outgoing Activity: ${cov.outgoingMessagesToday} live sent · ${cov.simulatedExecutionsToday} sandbox simulated · ${cov.failedExecutionsToday} failed`
+            : null,
           cov.savedDraftsCount > 0 ? `Saved Drafts: ${cov.savedDraftsCount}` : null,
         ]
           .filter(Boolean)
@@ -1438,8 +1507,8 @@ export class VoiceOrchestratorService {
           id: i.id,
           title: cleanDisplayName(i.subjectOrTitle),
           channel: i.channel,
-          accountLabel: i.accountLabel,
-          priority: i.priority,
+          accountLabel: i.accountLabel && i.accountLabel.toUpperCase() !== i.channel.toUpperCase() ? i.accountLabel : undefined,
+          priority: i.simulatedReplyCompleted ? 'SIMULATED REPLY DONE' : i.priority,
           priorityReason: i.priorityReason,
           bodyPreview: i.preview,
         }));
@@ -1461,6 +1530,8 @@ export class VoiceOrchestratorService {
             timezone: cov.timezone,
             incomingMessagesToday: cov.incomingMessagesToday,
             outgoingMessagesToday: cov.outgoingMessagesToday,
+            simulatedExecutionsToday: cov.simulatedExecutionsToday,
+            failedExecutionsToday: cov.failedExecutionsToday,
             incomingMessagesLast7Days: cov.totalIncomingMessages,
             incomingEmailsLast7Days: cov.totalIncomingEmails,
             importantConversationsCount: briefing.importantCount,
@@ -1469,17 +1540,22 @@ export class VoiceOrchestratorService {
             connectedChannels: cov.connectedChannels,
             demoOnlyChannels: cov.demoOnlyChannels,
             disconnectedChannels: cov.disconnectedChannels,
+            syncFailedAccounts: cov.syncFailedAccounts,
+            restrictedChannels: cov.restrictedChannels,
             platforms: cov.platforms.map((p) => ({
               platform: p.platform,
               status: p.connectionStatus,
               incomingToday: p.incomingTodayCount,
               incomingLast7Days: p.incomingMessageCount,
+              simulatedToday: p.simulatedTodayCount,
               isDemoData: p.isDemoData,
             })),
             topIncomingItems: briefing.items.slice(0, 5).map((i) => ({
               sender: cleanDisplayName(i.sender),
               channel: i.channel,
               priority: i.priority,
+              needsReply: i.needsReply,
+              simulatedReplyCompleted: Boolean(i.simulatedReplyCompleted),
               latestIncomingPreview: i.preview.slice(0, 120),
             })),
           },
@@ -1577,7 +1653,7 @@ export class VoiceOrchestratorService {
               ? `${lvl2.scope} par ${cleanDisplayName(autoSelect.sender)} ka message aaya hai: "${autoSelect.preview.slice(0, 120)}". Kya main reply tayar kar doon?`
               : `${lvl2.scope} par ${lvl2.items.length} chats hain — ${cleanNames.join(', ')}. Kis wale ki detail sunni hai?`;
 
-        if (autoSelect) {
+        if (autoSelect && autoSelect.needsReply) {
           nextActionSuggestions = [
             { label: `${cleanDisplayName(autoSelect.sender)} ko reply tayar karo`, prompt: 'Usko reply karo', actionType: 'DRAFT_REPLY' },
           ];
@@ -1587,9 +1663,9 @@ export class VoiceOrchestratorService {
           id: i.id,
           title: cleanDisplayName(i.subjectOrTitle),
           channel: i.channel,
-          accountLabel: i.accountLabel,
+          accountLabel: i.accountLabel && i.accountLabel.toUpperCase() !== i.channel.toUpperCase() ? i.accountLabel : undefined,
           sender: cleanDisplayName(i.sender),
-          priority: i.priority,
+          priority: i.simulatedReplyCompleted ? 'SIMULATED REPLY DONE' : i.priority,
           priorityReason: i.priorityReason,
           bodyPreview: i.preview,
         }));
@@ -1661,8 +1737,75 @@ export class VoiceOrchestratorService {
         };
       }
 
+      case 'get_processed_today': {
+        const processed = await this.commIntel.getProcessedExecutionsToday({
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+        });
+        toolsExecuted.push({ toolName: 'get_processed_today', kind: 'READ_ONLY', ok: true });
+        visualCards = processed.executions.slice(0, 6).map((ex) => ({
+          kind: 'execution_record',
+          id: ex.actionId,
+          title: `${cleanDisplayName(ex.recipientName)}`,
+          channel: ex.channel,
+          priority:
+            ex.executionMode === 'SANDBOX_SIMULATED'
+              ? 'SANDBOX SIMULATED'
+              : ex.executionMode === 'LIVE'
+                ? 'SENT'
+                : 'FAILED',
+          bodyPreview: ex.body.slice(0, 220),
+          priorityReason:
+            ex.executionMode === 'SANDBOX_SIMULATED'
+              ? 'Processed in test mode only — not sent externally.'
+              : ex.executionMode === 'LIVE'
+                ? `Delivered via ${ex.channel}.`
+                : ex.errorMessage ?? 'Delivery failed.',
+        }));
+        const latest = processed.executions[0];
+        const spokenFallback =
+          processed.total === 0
+            ? shouldReplyEnglish
+              ? 'No messages have been sent or processed in test mode today.'
+              : 'Aaj abhi tak koi message send ya test mode mein process nahi hua.'
+            : shouldReplyEnglish
+              ? `Today ${processed.total} message(s) were processed (${processed.liveSentCount} live sent, ${processed.sandboxSimulatedCount} in test mode, ${processed.failedCount} failed). Latest was to ${cleanDisplayName(latest!.recipientName)}: "${latest!.body}".`
+              : `Aaj kul ${processed.total} message process hue hain (${processed.liveSentCount} asli send aur ${processed.sandboxSimulatedCount} test mode mein). Aakhri message ${cleanDisplayName(latest!.recipientName)} ke liye tha: "${latest!.body}"${latest!.executionMode === 'SANDBOX_SIMULATED' ? ' (yeh test mode mein process hua tha, asli platform par nahi gaya)' : ''}.`;
+        return {
+          prefs,
+          toolsExecuted,
+          actionItems,
+          visualCards,
+          nextActionSuggestions,
+          sourceReferences: processed.executions.slice(0, 5).map((e) => ({
+            kind: 'execution_record',
+            id: e.actionId,
+            label: cleanDisplayName(e.recipientName),
+            channel: e.channel,
+          })),
+          spokenFallback,
+          verifiedFacts: {
+            timezone: processed.timezone,
+            totalProcessedToday: processed.total,
+            liveSentCount: processed.liveSentCount,
+            sandboxSimulatedCount: processed.sandboxSimulatedCount,
+            failedCount: processed.failedCount,
+            executions: processed.executions.slice(0, 6).map((e) => ({
+              recipient: cleanDisplayName(e.recipientName),
+              channel: e.channel,
+              executionMode: e.executionMode,
+              externallyDelivered: e.externallyDelivered,
+              body: e.body,
+              executedAt: e.executedAt,
+              errorMessage: e.errorMessage,
+            })),
+          },
+          synthesizeWithLlm: true,
+        };
+      }
+
       case 'get_message_details': {
-        // CRITICAL DIRECTION FIX: Explicitly distinguishes INCOMING vs OUTGOING vs DRAFT vs HISTORY!
+        // CRITICAL DIRECTION FIX: Explicitly distinguishes INCOMING vs OUTGOING (LIVE + SANDBOX_SIMULATED + FAILED) vs DRAFT vs HISTORY!
         const directionView = String(params.toolArgs.directionView ?? 'INCOMING').toUpperCase() as
           | 'INCOMING'
           | 'OUTGOING'
@@ -1672,25 +1815,45 @@ export class VoiceOrchestratorService {
         const list = nextMemory.briefingItems ?? [];
         const idx = typeof params.toolArgs.ordinalIndex === 'number' ? params.toolArgs.ordinalIndex : 0;
 
-        // Try resolving directly by name in DB OR from session briefing list
+        // Try resolving directly by name in DB OR from session briefing list / activeRecipient
         const picked =
           (namedRaw ? list.find((b) => `${b.sender} ${b.subjectOrTitle}`.toLowerCase().includes(namedRaw.toLowerCase())) : null) ??
           (!namedRaw ? (list[idx] ?? list[0] ?? nextMemory.selectedItem ?? null) : null);
 
         if (picked && picked.kind === 'email_thread') {
-          const thread = await prisma.emailThread.findFirst({
-            where: { id: picked.id, workspaceId: params.workspaceId },
-            include: {
-              account: { select: { id: true, displayName: true, emailAddress: true, provider: true } },
-              messages: { orderBy: { receivedAt: 'asc' }, take: 8 },
-            },
+          const [thread, threadActions] = await Promise.all([
+            prisma.emailThread.findFirst({
+              where: { id: picked.id, workspaceId: params.workspaceId },
+              include: {
+                account: { select: { id: true, displayName: true, emailAddress: true, provider: true } },
+                messages: { orderBy: { receivedAt: 'asc' }, take: 8 },
+              },
+            }),
+            prisma.communicationActionItem.findMany({
+              where: {
+                workspaceId: params.workspaceId,
+                userId: params.userId,
+                sourceThreadId: picked.id,
+                status: { in: ['SENT', 'SANDBOX_SIMULATED', 'FAILED', 'PENDING_REVIEW', 'APPROVED'] },
+              },
+              orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+              take: 6,
+            }),
+          ]);
+          toolsExecuted.push({
+            toolName: directionView === 'INCOMING' ? 'get_email_thread' : `get_email_thread_${directionView.toLowerCase()}`,
+            kind: 'READ_ONLY',
+            ok: true,
           });
-          toolsExecuted.push({ toolName: 'get_email_thread', kind: 'READ_ONLY', ok: true });
+          const latestSimEmail = threadActions.find((a) => a.status === 'SANDBOX_SIMULATED') ?? null;
+          const latestSentEmail = threadActions.find((a) => a.status === 'SENT') ?? null;
+          const latestFailedEmail = threadActions.find((a) => a.status === 'FAILED') ?? null;
+          const latestDraftEmail = threadActions.find((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED') ?? null;
           const targetMsgs =
             directionView === 'OUTGOING'
               ? (thread?.messages ?? []).filter((m) => m.direction === 'OUTBOUND')
               : (thread?.messages ?? []).filter((m) => m.direction === 'INBOUND');
-          const latest = targetMsgs[targetMsgs.length - 1] ?? thread?.messages[thread.messages.length - 1];
+          const latest = targetMsgs[targetMsgs.length - 1] ?? (directionView === 'INCOMING' ? thread?.messages[thread.messages.length - 1] : undefined);
           if (latest && thread) {
             nextMemory.selectedItem = {
               kind: 'email_thread',
@@ -1708,6 +1871,9 @@ export class VoiceOrchestratorService {
               accountId: thread.accountId,
             };
           }
+          const outgoingBody =
+            latestSentEmail?.bodyPlain ?? latest?.latestVisibleText ?? latestSimEmail?.bodyPlain ?? null;
+          const outgoingIsSim = !latestSentEmail && !latest && Boolean(latestSimEmail);
           visualCards = [
             {
               kind: 'email_thread',
@@ -1715,25 +1881,135 @@ export class VoiceOrchestratorService {
               title: picked.subjectOrTitle,
               channel: picked.channel,
               sender: latest?.fromEmail ?? picked.sender,
-              priority: thread?.priority ?? ('priority' in picked ? picked.priority : 'ROUTINE'),
-              bodyPreview: latest?.latestVisibleText.slice(0, 360) ?? '',
+              priority:
+                directionView === 'OUTGOING'
+                  ? outgoingIsSim
+                    ? 'SANDBOX SIMULATED'
+                    : outgoingBody
+                      ? 'SENT'
+                      : latestFailedEmail
+                        ? 'FAILED'
+                        : 'NO OUTGOING REPLY'
+                  : thread?.priority ?? ('priority' in picked ? picked.priority : 'ROUTINE'),
+              bodyPreview:
+                directionView === 'OUTGOING'
+                  ? outgoingBody?.slice(0, 360) ?? (latestFailedEmail ? `Failed: ${latestFailedEmail.errorMessage ?? 'Delivery error'}` : latestDraftEmail ? `Unsent draft: ${latestDraftEmail.bodyPlain.slice(0, 200)}` : 'No outgoing reply yet')
+                  : directionView === 'DRAFT'
+                    ? latestDraftEmail?.bodyPlain.slice(0, 360) ?? 'No saved draft'
+                    : latest?.latestVisibleText.slice(0, 360) ?? '',
             },
           ];
-          const spokenFallback = latest && thread
-            ? `${latest.fromName || latest.fromEmail} ki email "${thread.subject}" mein likha hai: "${latest.latestVisibleText.slice(0, 220)}". Kya main reply tayar kar doon?`
-            : `Email "${picked.subjectOrTitle}" open ho gayi hai.`;
-          return { prefs, toolsExecuted, actionItems, visualCards, nextActionSuggestions, sourceReferences, spokenFallback };
+          const spokenFallback =
+            directionView === 'OUTGOING'
+              ? outgoingBody
+                ? `Is email thread par aakhri outgoing reply yeh tha: "${outgoingBody.slice(0, 200)}"${outgoingIsSim ? ' (test mode mein process hua tha, asli email nahi gayi)' : ''}.`
+                : latestFailedEmail
+                  ? `Is email par send karne ki koshish fail ho gayi thi (${latestFailedEmail.errorMessage ?? 'connection error'}).`
+                  : latestDraftEmail
+                    ? `Abhi koi email send nahi hui, sirf ek unsent draft save hai.`
+                    : `Is email thread par abhi koi outgoing reply nahi bheja gaya.`
+              : latest && thread
+                ? `${latest.fromName || latest.fromEmail} ki email "${thread.subject}" mein likha hai: "${latest.latestVisibleText.slice(0, 220)}". Kya main reply tayar kar doon?`
+                : `Email "${picked.subjectOrTitle}" open ho gayi hai.`;
+          return {
+            prefs,
+            toolsExecuted,
+            actionItems,
+            visualCards,
+            nextActionSuggestions,
+            sourceReferences,
+            spokenFallback,
+            verifiedFacts: {
+              requestedView: directionView,
+              emailThread: {
+                subject: thread?.subject ?? picked.subjectOrTitle,
+                latestActualOutgoing: latestSentEmail?.bodyPlain ?? latest?.latestVisibleText ?? null,
+                latestSimulatedOutgoing: latestSimEmail?.bodyPlain ?? null,
+                latestFailedExecution: latestFailedEmail
+                  ? { body: latestFailedEmail.bodyPlain, errorMessage: latestFailedEmail.errorMessage }
+                  : null,
+                latestSavedDraft: latestDraftEmail?.bodyPlain ?? null,
+                externallyDelivered: Boolean(latestSentEmail || latest),
+              },
+            },
+            synthesizeWithLlm: true,
+          };
         }
 
-        // Chat conversation directional view (strictly separates INBOUND, OUTBOUND, DRAFT, NOTE!)
+        // Chat conversation directional view (strictly separates INBOUND, LIVE OUTBOUND, SANDBOX_SIMULATED, FAILED, DRAFT, NOTE!)
         const dirView = await this.commIntel.getConversationDirectionalView({
           workspaceId: params.workspaceId,
           userId: params.userId,
-          conversationId: picked?.kind === 'conversation' ? picked.id : undefined,
-          customerNameQuery: namedRaw || undefined,
+          conversationId:
+            picked?.kind === 'conversation'
+              ? picked.id
+              : !namedRaw
+                ? nextMemory.activeRecipient?.conversationId
+                : undefined,
+          customerNameQuery: namedRaw || (!picked ? nextMemory.activeRecipient?.name : undefined),
         });
 
         if (!dirView) {
+          // Even if no Conversation row exists, check if a durable CommunicationActionItem execution exists for this named recipient!
+          if (namedRaw) {
+            const actionMatches = await prisma.communicationActionItem.findMany({
+              where: {
+                workspaceId: params.workspaceId,
+                userId: params.userId,
+                recipientName: { contains: namedRaw, mode: 'insensitive' },
+                status: { in: ['SENT', 'SANDBOX_SIMULATED', 'FAILED', 'PENDING_REVIEW', 'APPROVED'] },
+              },
+              orderBy: [{ executedAt: 'desc' }, { updatedAt: 'desc' }],
+              take: 5,
+            });
+            if (actionMatches.length > 0) {
+              toolsExecuted.push({ toolName: `get_message_details_${directionView.toLowerCase()}`, kind: 'READ_ONLY', ok: true });
+              const topExec =
+                actionMatches.find((a) => a.status === 'SENT' || a.status === 'SANDBOX_SIMULATED') ??
+                actionMatches.find((a) => a.status === 'FAILED') ??
+                actionMatches[0]!;
+              const pName = cleanDisplayName(topExec.recipientName);
+              const isSim = topExec.status === 'SANDBOX_SIMULATED';
+              const isFailed = topExec.status === 'FAILED';
+              const isDraft = topExec.status === 'PENDING_REVIEW' || topExec.status === 'APPROVED';
+              visualCards = [
+                {
+                  kind: 'execution_record',
+                  id: topExec.id,
+                  title: `${pName} (${isSim ? 'Test Mode Processed' : isFailed ? 'Failed' : isDraft ? 'Unsent Draft' : 'Sent'})`,
+                  channel: topExec.channel,
+                  priority: isSim ? 'SANDBOX SIMULATED' : isFailed ? 'FAILED' : isDraft ? 'DRAFT' : 'SENT',
+                  bodyPreview: topExec.bodyPlain,
+                },
+              ];
+              const spokenFallback = isSim
+                ? `${pName} ke liye test mode mein yeh message process hua tha: "${topExec.bodyPlain}". Yeh sirf test mode tha, asli ${topExec.channel} par deliver nahi hua.`
+                : isFailed
+                  ? `${pName} wala message send nahi ho saka (${topExec.errorMessage ?? 'channel error'}).`
+                  : isDraft
+                    ? `${pName} ke liye sirf ek unsent draft save hai, abhi send nahi hua: "${topExec.bodyPlain}".`
+                    : `${pName} ko yeh message send kiya gaya tha: "${topExec.bodyPlain}".`;
+              return {
+                prefs,
+                toolsExecuted,
+                actionItems,
+                visualCards,
+                nextActionSuggestions,
+                sourceReferences: [{ kind: 'execution_record', id: topExec.id, label: pName, channel: topExec.channel }],
+                spokenFallback,
+                verifiedFacts: {
+                  requestedView: directionView,
+                  recipient: pName,
+                  channel: topExec.channel,
+                  status: topExec.status,
+                  externallyDelivered: topExec.status === 'SENT',
+                  body: topExec.bodyPlain,
+                  errorMessage: topExec.errorMessage,
+                },
+                synthesizeWithLlm: true,
+              };
+            }
+          }
           return {
             prefs,
             toolsExecuted,
@@ -1764,23 +2040,52 @@ export class VoiceOrchestratorService {
         };
 
         const person = cleanDisplayName(dirView.customerName);
+        const chDisplay = dirView.channel === 'WHATSAPP' ? 'WhatsApp' : dirView.channel;
         let spokenFallback = '';
+        let cardPriority = dirView.hasUnansweredIncoming ? 'IMPORTANT' : 'ROUTINE';
+        let cardBodyPreview = dirView.latestIncoming?.body ?? 'No incoming message';
+        let cardReason: string | undefined;
+
         if (directionView === 'OUTGOING') {
-          if (!dirView.latestOutgoing) {
+          if (dirView.latestOutgoing) {
+            cardBodyPreview = dirView.latestOutgoing.body;
+            if (dirView.latestOutgoing.executionMode === 'SANDBOX_SIMULATED') {
+              cardPriority = 'SANDBOX SIMULATED';
+              cardReason = `Test mode execution completed — NOT delivered to real external ${chDisplay}.`;
+              spokenFallback = shouldReplyEnglish
+                ? `Your last message for ${person} was processed in test mode: "${dirView.latestOutgoing.body}". Because ${chDisplay} is in test mode, it was not delivered to the real external recipient.`
+                : `Aap ne ${person} ke liye yeh message process kiya tha: "${dirView.latestOutgoing.body}". Choonke abhi ${chDisplay} test mode mein hai, is liye yeh asli ${chDisplay} par deliver nahi hua.`;
+            } else {
+              cardPriority = dirView.latestOutgoing.deliveryStatus || 'SENT';
+              cardReason = `Sent via connected ${chDisplay} provider.`;
+              spokenFallback = shouldReplyEnglish
+                ? `Your last sent reply to ${person} on ${chDisplay} was: "${dirView.latestOutgoing.body}".`
+                : `Aap ne ${person} ko ${chDisplay} par yeh reply bheja tha: "${dirView.latestOutgoing.body}".`;
+            }
+          } else if (dirView.latestFailedExecution) {
+            cardPriority = 'FAILED';
+            cardBodyPreview = dirView.latestFailedExecution.body;
+            cardReason = dirView.latestFailedExecution.errorMessage ?? 'Delivery failed — not sent.';
             spokenFallback = shouldReplyEnglish
-              ? `No outgoing reply has been sent to ${person} yet.`
-              : `Abhi ${person} ko koi reply send nahi hua.`;
+              ? `The last message attempt for ${person} failed (${dirView.latestFailedExecution.errorMessage ?? 'channel not connected'}), so nothing was sent.`
+              : `${person} ko message bhejne ki koshish fail ho gayi thi, is liye koi message send nahi hua.`;
+          } else if (dirView.latestSavedDraft) {
+            cardPriority = 'DRAFT (UNSENT)';
+            cardBodyPreview = dirView.latestSavedDraft.bodyPlain;
+            cardReason = 'Saved draft only — not executed or sent yet.';
+            spokenFallback = shouldReplyEnglish
+              ? `No message has been sent to ${person} yet, though there is a saved draft ready: "${dirView.latestSavedDraft.bodyPlain}".`
+              : `${person} ko abhi koi message send nahi hua, lekin ek saved draft tayar hai: "${dirView.latestSavedDraft.bodyPlain}".`;
           } else {
-            const simTag = dirView.latestOutgoing.isSimulated
-              ? shouldReplyEnglish
-                ? ' (simulated in test mode only, not sent externally)'
-                : ' (yeh sirf test mode ka simulated reply tha, asli WhatsApp par nahi gaya)'
-              : '';
+            cardPriority = 'NO OUTGOING REPLY';
+            cardBodyPreview = 'No outgoing message or processed reply yet';
             spokenFallback = shouldReplyEnglish
-              ? `Your last reply to ${person} was: "${dirView.latestOutgoing.body}"${simTag}.`
-              : `Aap ne ${person} ko aakhri reply yeh diya tha: "${dirView.latestOutgoing.body}"${simTag}.`;
+              ? `No outgoing reply has been sent or processed for ${person} yet.`
+              : `Abhi ${person} ko koi message send ya process nahi hua.`;
           }
         } else if (directionView === 'DRAFT') {
+          cardPriority = dirView.latestSavedDraft ? 'DRAFT' : 'NO DRAFT';
+          cardBodyPreview = dirView.latestSavedDraft?.bodyPlain ?? 'No saved draft';
           if (!dirView.latestSavedDraft) {
             spokenFallback = shouldReplyEnglish
               ? `There is no saved draft for ${person} right now.`
@@ -1797,9 +2102,13 @@ export class VoiceOrchestratorService {
               ? `There is no incoming message from ${person} yet.`
               : `${person} ki taraf se abhi koi incoming message nahi aaya.`;
           } else {
+            if (dirView.hasSimulatedReplyAfterIncoming && !dirView.hasLiveReplyAfterIncoming) {
+              cardPriority = 'SIMULATED REPLY DONE';
+              cardReason = `Test mode reply already processed (real external ${chDisplay} delivery still pending).`;
+            }
             spokenFallback = shouldReplyEnglish
-              ? `${person} sent: "${dirView.latestIncoming.body}". Would you like me to draft a reply?`
-              : `${person} ka aakhri message yeh aaya tha: "${dirView.latestIncoming.body}". Kya main iska jawab tayar kar doon?`;
+              ? `${person} sent: "${dirView.latestIncoming.body}".${dirView.hasUnansweredIncoming ? ' Would you like me to draft a reply?' : ''}`
+              : `${person} ka aakhri message yeh aaya tha: "${dirView.latestIncoming.body}".${dirView.hasUnansweredIncoming ? ' Kya main iska jawab tayar kar doon?' : ''}`;
           }
         }
 
@@ -1809,16 +2118,23 @@ export class VoiceOrchestratorService {
             id: dirView.conversationId,
             title: `${person} (${directionView})`,
             channel: dirView.channel,
-            priority: dirView.hasUnansweredIncoming ? 'IMPORTANT' : 'ROUTINE',
-            bodyPreview:
-              directionView === 'OUTGOING'
-                ? dirView.latestOutgoing?.body ?? 'No outgoing reply'
-                : directionView === 'DRAFT'
-                  ? dirView.latestSavedDraft?.bodyPlain ?? 'No saved draft'
-                  : dirView.latestIncoming?.body ?? 'No incoming message',
+            priority: cardPriority,
+            priorityReason: cardReason,
+            bodyPreview: cardBodyPreview,
           },
         ];
-        nextActionSuggestions = [{ label: `${person} ko reply tayar karo`, prompt: 'Usko reply karo', actionType: 'DRAFT_REPLY' }];
+
+        // CRITICAL PENDING-REPLY FIX:
+        // Only suggest "reply tayar karo" when there is actually an unanswered incoming message!
+        // After a successful sandbox or live reply, do NOT keep suggesting creating the same reply again!
+        if (dirView.hasUnansweredIncoming) {
+          nextActionSuggestions = [
+            { label: `${person} ko reply tayar karo`, prompt: 'Usko reply karo', actionType: 'DRAFT_REPLY' },
+          ];
+        } else {
+          nextActionSuggestions = [];
+        }
+
         return {
           prefs,
           toolsExecuted,
@@ -1827,7 +2143,13 @@ export class VoiceOrchestratorService {
           nextActionSuggestions,
           sourceReferences: [{ kind: 'conversation', id: dirView.conversationId, label: person, channel: dirView.channel }],
           spokenFallback,
-          verifiedFacts: { requestedView: directionView, conversation: dirView },
+          verifiedFacts: {
+            requestedView: directionView,
+            conversation: {
+              ...dirView,
+              customerName: person,
+            },
+          },
           synthesizeWithLlm: true,
         };
       }

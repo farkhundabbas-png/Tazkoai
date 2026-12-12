@@ -1,6 +1,6 @@
-// TAZKO Safe PWA Service Worker
-// Caches static shell assets only; NEVER caches /api/ responses or queues financial/outbound mutations offline.
-const CACHE_NAME = 'tazko-shell-v1';
+// TAZKO Safe PWA Service Worker (v2)
+// Caches static manifest/icon shell assets only; NEVER intercepts HTML pages, Next.js chunks, /api/, or /ws.
+const CACHE_NAME = 'tazko-shell-v2';
 const SHELL_URLS = ['/manifest.json', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -17,10 +17,14 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) {
+  // Only handle explicitly cached shell assets so Next.js chunks & HTML always fetch fresh from network
+  if (event.request.method !== 'GET' || !SHELL_URLS.includes(url.pathname)) {
     return;
   }
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request)),
+    fetch(event.request).catch(async () => {
+      const cached = await caches.match(event.request);
+      return cached || new Response('', { status: 503, statusText: 'Offline' });
+    }),
   );
 });

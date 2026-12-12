@@ -522,4 +522,289 @@ describe.skipIf(!runIntegration)('TAZKO Mandatory Authorization Safety & Regress
     });
     expect(legacyBypass.statusCode).toBe(403);
   });
+
+  it('POST-EXECUTION STATE SYNC & COMMUNICATION HISTORY REGRESSION (Scenarios A–F: Bilal exact repro, Session Restart, Visual Approve, Failed Honesty, Isolation & Telegram Briefing)', async () => {
+    // Ensure TELEGRAM is configured in SANDBOX_MODE alongside WHATSAPP so platform briefing explicitly tests Telegram coverage
+    await prisma.channelConnection.upsert({
+      where: { workspaceId_provider: { workspaceId: wsId, provider: 'TELEGRAM' } },
+      update: { status: 'SANDBOX_MODE', sandboxMode: true },
+      create: {
+        workspaceId: wsId,
+        provider: 'TELEGRAM',
+        displayName: 'Telegram Bot (Test Mode)',
+        status: 'SANDBOX_MODE',
+        sandboxMode: true,
+      },
+    });
+
+    // Seed Scenario A contact: Bilal Khan (WHATSAPP, incoming message only, 0 OUTBOUND rows!)
+    const bilal = await prisma.customer.create({
+      data: { workspaceId: wsId, name: 'Bilal Khan', phone: '+923001112233' },
+    });
+    const bilalConv = await prisma.conversation.create({
+      data: {
+        workspaceId: wsId,
+        customerId: bilal.id,
+        primaryChannel: 'WHATSAPP',
+        status: 'OPEN',
+        unreadCount: 1,
+        lastMessagePreview: 'Bhai mera samaan kab tak aayega?',
+        lastMessageAt: new Date(Date.now() - 30_000),
+      },
+    });
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: bilalConv.id,
+        provider: 'WHATSAPP',
+        direction: 'INBOUND',
+        body: 'Bhai mera samaan kab tak aayega?',
+        deliveryStatus: 'DELIVERED',
+        createdAt: new Date(Date.now() - 30_000),
+      },
+    });
+
+    // Ensure Zainab has an untouched pending draft for Scenario E isolation check
+    const zainabUntouchedDraft = await prisma.communicationActionItem.create({
+      data: {
+        workspaceId: wsId,
+        userId,
+        channel: 'WHATSAPP',
+        recipientName: 'Zainab Ali',
+        recipientAddress: '+923009998877',
+        sourceConversationId: zainabConvId,
+        bodyPlain: 'Zainab untouched pending draft body',
+        status: 'PENDING_REVIEW',
+        version: 1,
+        idempotencyKey: `zainab-untouched-${Date.now()}`,
+      },
+    });
+
+    // SCENARIO A: Exact Owner Live Microphone Sequence
+    const turn1 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Bilal ko bolo samaan shaam tak pohanch jayega.' },
+    });
+    expect(turn1.statusCode).toBe(201);
+    const bilalSessionId = turn1.json().sessionId as string;
+    const bilalActionId = turn1.json().actionItems[0].id as string;
+    expect(turn1.json().activeChallenge?.actionId).toBe(bilalActionId);
+
+    const turn2 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: bilalSessionId, utterance: 'Haan Bilal wala message bhej do.' },
+    });
+    expect(turn2.statusCode).toBe(201);
+    expect((turn2.json().toolsExecuted as Array<{ toolName: string }>).map((t) => t.toolName)).toContain(
+      'execute_scoped_voice_approval',
+    );
+    expect(turn2.json().spokenResponse.toLowerCase()).toContain('test mode');
+    // Sandbox execution MUST NOT insert a fake external SENT Message row!
+    expect(await prisma.message.count({ where: { conversationId: bilalConv.id, direction: 'OUTBOUND' } })).toBe(0);
+    // Conversation unreadCount MUST be synced to 0 atomically!
+    expect((await prisma.conversation.findUnique({ where: { id: bilalConv.id } }))?.unreadCount).toBe(0);
+
+    // IMMEDIATE follow-up: "Bilal ko kya message kiya hai?"
+    const turn3 = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: bilalSessionId, utterance: 'Bilal ko kya message kiya hai?' },
+    });
+    expect(turn3.statusCode).toBe(201);
+    const t3 = turn3.json();
+    expect(t3.spokenResponse.toLowerCase()).toContain('samaan shaam tak pohanch jayega');
+    expect(t3.spokenResponse.toLowerCase()).toContain('test mode');
+    expect(t3.spokenResponse.toLowerCase()).not.toContain('koi message nahi bheja');
+    expect(t3.spokenResponse.toLowerCase()).not.toContain('koi reply send nahi');
+    // Visual card MUST reflect SANDBOX SIMULATED (NEVER "No outgoing reply")!
+    expect(t3.visualCards[0]?.priority).toBe('SANDBOX SIMULATED');
+    expect(String(t3.visualCards[0]?.bodyPreview ?? '').toLowerCase()).toContain('samaan shaam tak');
+    // Must NOT repeatedly suggest "Bilal ko reply tayar karo" after sandbox reply is completed!
+    expect(t3.nextActionSuggestions).toHaveLength(0);
+
+    // "Aaj kon kon se messages process hue?" -> retrieves durable execution history!
+    const processedTodayRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { sessionId: bilalSessionId, utterance: 'Aaj kon kon se messages process hue?' },
+    });
+    expect(processedTodayRes.statusCode).toBe(201);
+    expect(processedTodayRes.json().spokenResponse.toLowerCase()).toContain('bilal');
+
+    // Unified Inbox conversation detail MUST include durable executionHistory for Bilal!
+    const inboxDetail = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsId}/conversations/${bilalConv.id}`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(inboxDetail.statusCode).toBe(200);
+    const execHist = inboxDetail.json().executionHistory as Array<{ actionId: string; executionMode: string; externallyDelivered: boolean }>;
+    const bilalExecRec = execHist.find((e) => e.actionId === bilalActionId);
+    expect(bilalExecRec).toBeTruthy();
+    expect(bilalExecRec?.executionMode).toBe('SANDBOX_SIMULATED');
+    expect(bilalExecRec?.externallyDelivered).toBe(false);
+
+    // SCENARIO B: Close session, reopen brand-new session -> same durable Bilal execution still retrieved!
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/sessions/${bilalSessionId}/end`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { durationSec: 30 },
+    });
+    const reopenedCheck = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Bilal ko kya message kiya hai?' },
+    });
+    expect(reopenedCheck.statusCode).toBe(201);
+    expect(reopenedCheck.json().spokenResponse.toLowerCase()).toContain('samaan shaam tak pohanch jayega');
+    expect(reopenedCheck.json().visualCards[0]?.priority).toBe('SANDBOX SIMULATED');
+
+    // SCENARIO C: Visual Approve & Send on TELEGRAM -> identical execution-history retrieval!
+    const usman = await prisma.customer.create({
+      data: { workspaceId: wsId, name: 'Usman Malik', phone: '+923004445566' },
+    });
+    const usmanConv = await prisma.conversation.create({
+      data: {
+        workspaceId: wsId,
+        customerId: usman.id,
+        primaryChannel: 'TELEGRAM',
+        status: 'OPEN',
+        unreadCount: 1,
+        lastMessagePreview: 'Quotation bhej dein please',
+        lastMessageAt: new Date(Date.now() - 20_000),
+      },
+    });
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: usmanConv.id,
+        provider: 'TELEGRAM',
+        direction: 'INBOUND',
+        body: 'Quotation bhej dein please',
+        deliveryStatus: 'DELIVERED',
+        createdAt: new Date(Date.now() - 20_000),
+      },
+    });
+    const usmanDraft = await prisma.communicationActionItem.create({
+      data: {
+        workspaceId: wsId,
+        userId,
+        channel: 'TELEGRAM',
+        recipientName: 'Usman Malik',
+        recipientAddress: '+923004445566',
+        sourceConversationId: usmanConv.id,
+        bodyPlain: 'Usman bhai quotation kal subah bhej raha hoon.',
+        status: 'PENDING_REVIEW',
+        version: 1,
+        idempotencyKey: `usman-draft-${Date.now()}`,
+      },
+    });
+    await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/communication/actions/${usmanDraft.id}/approve`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { expectedVersion: 1 },
+    });
+    const usmanExec = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/communication/actions/${usmanDraft.id}/execute`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { expectedVersion: 1 },
+    });
+    expect(usmanExec.statusCode).toBe(201);
+    expect(usmanExec.json().deliveryMode).toBe('SANDBOX_SIMULATED');
+
+    const usmanQuery = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Usman ko kya message kiya hai?' },
+    });
+    expect(usmanQuery.statusCode).toBe(201);
+    expect(usmanQuery.json().spokenResponse.toLowerCase()).toContain('quotation kal subah');
+    expect(usmanQuery.json().visualCards[0]?.priority).toBe('SANDBOX SIMULATED');
+    expect(usmanQuery.json().nextActionSuggestions).toHaveLength(0);
+
+    // SCENARIO D: Failed execution honesty (NEVER reported as sent!)
+    const hamza = await prisma.customer.create({
+      data: { workspaceId: wsId, name: 'Hamza Tariq', phone: '+923007778899' },
+    });
+    const hamzaConv = await prisma.conversation.create({
+      data: {
+        workspaceId: wsId,
+        customerId: hamza.id,
+        primaryChannel: 'WHATSAPP',
+        status: 'OPEN',
+        unreadCount: 1,
+        lastMessagePreview: 'Invoice milegi?',
+        lastMessageAt: new Date(Date.now() - 10_000),
+      },
+    });
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: hamzaConv.id,
+        provider: 'WHATSAPP',
+        direction: 'INBOUND',
+        body: 'Invoice milegi?',
+        deliveryStatus: 'DELIVERED',
+        createdAt: new Date(Date.now() - 10_000),
+      },
+    });
+    await prisma.communicationActionItem.create({
+      data: {
+        workspaceId: wsId,
+        userId,
+        channel: 'WHATSAPP',
+        recipientName: 'Hamza Tariq',
+        recipientAddress: '+923007778899',
+        sourceConversationId: hamzaConv.id,
+        bodyPlain: 'Invoice bhej raha hoon.',
+        status: 'FAILED',
+        deliveryStatus: 'FAILED',
+        errorMessage: 'Meta access token expired',
+        version: 1,
+        idempotencyKey: `hamza-failed-${Date.now()}`,
+      },
+    });
+    const hamzaQuery = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Hamza ko kya message kiya hai?' },
+    });
+    expect(hamzaQuery.statusCode).toBe(201);
+    expect(hamzaQuery.json().spokenResponse.toLowerCase()).toContain('fail');
+    expect(hamzaQuery.json().visualCards[0]?.priority).toBe('FAILED');
+
+    // SCENARIO E: Multi-contact isolation — Zainab's pending draft MUST remain untouched PENDING_REVIEW!
+    const zStillPending = await prisma.communicationActionItem.findUnique({ where: { id: zainabUntouchedDraft.id } });
+    expect(zStillPending?.status).toBe('PENDING_REVIEW');
+
+    // SCENARIO F: Platform briefing includes TELEGRAM + natural spoken text (no "today / ... last 7d" shorthand) + no redundant channel badges!
+    const briefRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/voice/turn`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: { utterance: 'Aaj saare platforms par kitne messages aaye hain?' },
+    });
+    expect(briefRes.statusCode).toBe(201);
+    const br = briefRes.json();
+    expect(br.displayResponse).toContain('TELEGRAM');
+    expect(br.displayResponse).toContain('WHATSAPP');
+    expect(br.spokenResponse).not.toMatch(/\d+\s+today\s*\/\s*\d+\s+last\s+7d/i);
+    for (const card of br.visualCards as Array<{ channel?: string; accountLabel?: string }>) {
+      if (card.accountLabel && card.channel) {
+        expect(card.accountLabel.toUpperCase()).not.toBe(card.channel.toUpperCase());
+      }
+    }
+  });
 });
