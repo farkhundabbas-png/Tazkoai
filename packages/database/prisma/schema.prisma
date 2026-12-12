@@ -245,6 +245,7 @@ model Workspace {
   businessCategory       BusinessCategory     @default(ONLINE_BRAND)
   defaultLanguage        String               @default("ur")
   currency               String               @default("PKR")
+  timezone               String               @default("Asia/Karachi")
   aiTrustMode               AiTrustMode          @default(COPILOT)
   aiEnabled                 Boolean              @default(true)
   aiProvider                String               @default("gemini")
@@ -640,6 +641,8 @@ model Order {
 
   @@unique([workspaceId, orderNumber])
   @@index([workspaceId, status])
+  @@index([workspaceId, createdAt])
+  @@index([workspaceId, deliveredAt])
   @@index([workspaceId, customerLinkIdempotencyKey])
   @@index([customerId])
 }
@@ -655,6 +658,9 @@ model OrderItem {
   lineTotal      Decimal @db.Decimal(14, 2)
 
   order          Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([rateListItemId])
 }
 
 model OrderEvent {
@@ -680,6 +686,8 @@ model KhataTransaction {
   amount          Decimal              @db.Decimal(14, 2) // Positive increases customer debt; negative reduces debt
   balanceAfter    Decimal              @db.Decimal(14, 2)
   note            String?
+  paymentMethod   String?              // CASH | BANK_TRANSFER | EASYPAISA | JAZZCASH | CARD | OTHER
+  paymentRecordId String?
   actorUserId     String?
   idempotencyKey  String?              @unique
   reversedTxId    String?
@@ -1393,6 +1401,7 @@ model PaymentRecord {
   allocations            PaymentAllocation[]
 
   @@index([workspaceId, evidenceStatus, createdAt])
+  @@index([workspaceId, customerId])
   @@index([workspaceId, proofSha256])
   @@index([workspaceId, normalizedReference])
 }
@@ -1419,6 +1428,7 @@ model PaymentAllocation {
 
   @@index([workspaceId, orderId])
   @@index([workspaceId, invoiceId])
+  @@index([workspaceId, customerId])
   @@index([paymentId])
 }
 
@@ -1600,6 +1610,8 @@ model SupplierLedgerEntry {
   supplier         Supplier  @relation(fields: [supplierId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, supplierId, createdAt])
+  @@index([workspaceId, supplierId, invoiceNumber])
+  @@index([workspaceId, entryType, status, dueDate])
 }
 
 model StockMovement {
@@ -1712,9 +1724,11 @@ model BossChannelBinding {
   userId               String
   channel              String    // WHATSAPP | TELEGRAM
   externalSenderId     String
-  displayLabel         String?
-  verificationCodeHash String?
-  status               String    @default("PENDING_VERIFICATION") // PENDING_VERIFICATION | ACTIVE | REVOKED
+  displayLabel              String?
+  verificationCodeHash      String?
+  verificationCodeExpiresAt DateTime?
+  verificationAttempts      Int       @default(0)
+  status                    String    @default("PENDING_VERIFICATION") // PENDING_VERIFICATION | ACTIVE | REVOKED
   verifiedAt           DateTime?
   revokedAt            DateTime?
   lastCommandAt        DateTime?

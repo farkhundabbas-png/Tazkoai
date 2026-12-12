@@ -196,4 +196,44 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     const overflow375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     expect(overflow375).toBe(false);
   });
+
+  test('6. Audit Certification: Dark Mode, Auto-RTL HTML dir, 320px Zero Overflow, Soundbox Controls & Public Noindex Headers', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await page.waitForURL('/');
+
+    // 1. Dark Mode toggle applies data-theme="dark"
+    await page.getByRole('button', { name: /Toggle light or dark theme/i }).click();
+    const darkTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    expect(darkTheme).toBe('dark');
+
+    // 2. Auto-RTL: Switching to Urdu script sets <html dir="rtl">!
+    await page.getByRole('button', { name: /اردو/i }).first().click();
+    const rtlDir = await page.evaluate(() => document.documentElement.dir);
+    expect(rtlDir).toBe('rtl');
+    // Switch back to Roman Urdu -> LTR
+    await page.getByRole('button', { name: /Roman Urdu/i }).first().click();
+    const ltrDir = await page.evaluate(() => document.documentElement.dir);
+    expect(ltrDir).toBe('ltr');
+
+    // 3. Soundbox popover renders within 320px mobile viewport without horizontal overflow
+    await page.setViewportSize({ width: 320, height: 740 });
+    await page.getByTestId('soundbox-toggle-btn').click();
+    await expect(page.getByTestId('soundbox-popover')).toBeVisible();
+    await expect(page.getByTestId('soundbox-popover')).toContainText(/Quiet Hours/i);
+    const overflow320 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+    expect(overflow320).toBe(false);
+    await page.getByTestId('soundbox-toggle-btn').click();
+
+    // 4. Public portals serve X-Robots-Tag: noindex, nofollow & Referrer-Policy: no-referrer
+    const shopResp = await page.request.get('/shop/tazko-retail-demo');
+    expect(shopResp.status()).toBe(200);
+    expect(shopResp.headers()['x-robots-tag']).toContain('noindex');
+    expect(shopResp.headers()['referrer-policy']).toBe('no-referrer');
+
+    expect(pageErrors).toEqual([]);
+  });
 });

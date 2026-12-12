@@ -37,7 +37,9 @@ const SubmitPaymentProofSchema = z.object({
 });
 
 const ConfirmPaymentSchema = z.object({
-  verificationMode: z.enum(['MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED']).default('MANUALLY_CONFIRMED'),
+  // SECURITY: User-facing manual confirmation endpoint ONLY permits MANUALLY_CONFIRMED.
+  // PROVIDER_VERIFIED is reserved exclusively for signed payment-gateway webhooks!
+  verificationMode: z.enum(['MANUALLY_CONFIRMED']).default('MANUALLY_CONFIRMED'),
   allocations: z
     .array(
       z.object({
@@ -45,6 +47,7 @@ const ConfirmPaymentSchema = z.object({
         invoiceId: z.string().optional(),
         amount: z.union([z.number(), z.string()]),
         note: z.string().optional(),
+        idempotencyKey: z.string().max(120).optional(),
       }),
     )
     .optional(),
@@ -289,6 +292,24 @@ export class FinanceController {
   ) {
     const data = SupplierEntrySchema.parse(body);
     return this.finance.postSupplierLedgerEntry({ workspaceId, userId: req.auth!.userId, supplierId, ...data });
+  }
+
+  @RequirePermission('khata:write')
+  @Post('suppliers/:supplierId/entries/:entryId/reverse')
+  reverseSupplierEntry(
+    @Param('workspaceId') workspaceId: string,
+    @Param('supplierId') supplierId: string,
+    @Param('entryId') entryId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: { reason?: string },
+  ) {
+    return this.finance.reverseSupplierEntry({
+      workspaceId,
+      userId: req.auth!.userId,
+      supplierId,
+      entryId,
+      reason: body?.reason?.trim() || 'Audited supplier ledger reversal',
+    });
   }
 
   @RequirePermission('ratelist:read')

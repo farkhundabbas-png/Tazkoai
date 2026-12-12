@@ -101,9 +101,15 @@ export function SoundboxWidget({ workspaceId }: { workspaceId: string }) {
     if (seenKeysRef.current.has(dedupeKey)) return false;
     seenKeysRef.current.add(dedupeKey);
     if (typeof window !== 'undefined') {
-      const storeKey = `tazko_sb_seen_${dedupeKey}`;
-      if (window.localStorage.getItem(storeKey)) return false;
-      window.localStorage.setItem(storeKey, String(Date.now()));
+      try {
+        const ringRaw = window.localStorage.getItem('tazko_sb_seen_ring');
+        const ring: string[] = ringRaw ? (JSON.parse(ringRaw) as string[]) : [];
+        if (ring.includes(dedupeKey)) return false;
+        const nextRing = [...ring.slice(-99), dedupeKey];
+        window.localStorage.setItem('tazko_sb_seen_ring', JSON.stringify(nextRing));
+      } catch {
+        // Ignore storage quota errors gracefully
+      }
     }
     return true;
   }
@@ -210,7 +216,7 @@ export function SoundboxWidget({ workspaceId }: { workspaceId: string }) {
       {open && (
         <div
           data-testid="soundbox-popover"
-          className="absolute right-0 mt-2 w-80 rounded-2xl border shadow-2xl p-4 z-50 space-y-3 text-xs"
+          className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-11 w-[calc(100vw-24px)] sm:w-80 rounded-2xl border shadow-2xl p-4 z-50 space-y-3 text-xs"
           style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
         >
           <div className="flex items-center justify-between">
@@ -218,6 +224,15 @@ export function SoundboxWidget({ workspaceId }: { workspaceId: string }) {
             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
               {connected ? 'Live' : 'Standby'}
             </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <label className="font-semibold">Soundbox Enabled</label>
+            <input
+              type="checkbox"
+              checked={config.enabled}
+              onChange={(e) => void savePatch({ enabled: e.target.checked })}
+            />
           </div>
 
           <div className="flex items-center justify-between gap-2">
@@ -273,12 +288,41 @@ export function SoundboxWidget({ workspaceId }: { workspaceId: string }) {
             </label>
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span>Quiet Hours: {config.quietHoursStart} – {config.quietHoursEnd}</span>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">Language</span>
+              <select
+                value={config.language}
+                onChange={(e) => void savePatch({ language: e.target.value as SoundboxConfigState['language'] })}
+                className="px-2 py-1 rounded-lg border text-xs tazko-input"
+              >
+                <option value="ur-Latn">Roman Urdu</option>
+                <option value="ur">Urdu</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">Quiet Hours</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="time"
+                  value={config.quietHoursStart}
+                  onChange={(e) => void savePatch({ quietHoursStart: e.target.value })}
+                  className="px-1.5 py-0.5 rounded border text-[11px] tazko-input"
+                />
+                <span>–</span>
+                <input
+                  type="time"
+                  value={config.quietHoursEnd}
+                  onChange={(e) => void savePatch({ quietHoursEnd: e.target.value })}
+                  className="px-1.5 py-0.5 rounded border text-[11px] tazko-input"
+                />
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => playSoundboxChime('PAYMENT_VERIFIED', config.volume)}
-              className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-bold"
+              className="w-full py-1.5 rounded-lg bg-indigo-600 text-white font-bold"
             >
               ▶ Test Chime
             </button>

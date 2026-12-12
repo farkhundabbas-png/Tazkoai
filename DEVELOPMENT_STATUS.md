@@ -5,7 +5,7 @@
 - **Protected Baseline (`main`):** Untouched at `c852c4ffd34f56bcb5ba386e21618a66a27336e0`
 - **Preserved Prototype:** `prototype/`
 - **Preserved Original Repos:** `C:\Users\abnaqvi\AI-VOICE` & `C:\Users\abnaqvi\AI-VOICE-MOBILE` (100% unmodified)
-- **Release Stage:** **Next-Gen Unified Major Release (All 15 Feature Groups Integrated)** — `46/46` Vitest + `5/5` Playwright E2E + Live Azure OpenAI (`gpt-5.6-luna`) Verified
+- **Release Stage:** **Pre-Owner Acceptance Certified (Comprehensive Audit & Defect Closure Complete)** — `51/51` Vitest (`10/10` suites) + `6/6` Playwright E2E + Live Azure OpenAI (`gpt-5.6-luna`) & Live Google Gemini (`gemini-3.5-flash-lite`) Verified (`Owner Personal Acceptance: PENDING`)
 - **Last Updated:** 2026-12-12
 
 ## Active Running Local Preview Services
@@ -31,3 +31,8 @@
 13. **Payment Allocation Engine:** Atomic partial payments, multi-invoice allocations, overpayments/advances, refunds, and audited reversals synced with Orders, Invoices, and Khata.
 14. **Product Alias Intelligence:** Multilingual/Roman Urdu aliases with explicit user approval and ambiguity detection (never silently merges incompatible brands/units).
 15. **Business Pulse:** Real-time deterministic financial & operational health integrated across Today (`Aaj`), Voice Assistant (`get_business_pulse`), and Boss commands.
+
+## Pre-Owner Acceptance Audit & Defect Closure (2026-12-12)
+- **Audit Deliverables:** [`TAZKO_FULL_PRODUCT_AUDIT.md`](./TAZKO_FULL_PRODUCT_AUDIT.md), [`TAZKO_DEFECT_REGISTER.md`](./TAZKO_DEFECT_REGISTER.md), [`TAZKO_REQUIREMENTS_TRACEABILITY.md`](./TAZKO_REQUIREMENTS_TRACEABILITY.md), [`TAZKO_OWNER_ACCEPTANCE_GUIDE.md`](./TAZKO_OWNER_ACCEPTANCE_GUIDE.md).
+- **Defects Closed:** **10/10 P0**, **13/13 P1**, and **10/10 P2** closed at root cause (3 non-blocking P3 items documented).
+- **Highlights:** Boss `workspace:manage` + `actorUserId` enforcement; worker `claimed.workspaceId` tenant lock + strict payload schema; workspace-scoped idempotency keys; email XSS `<iframe sandbox>` + slash-attribute hardening; `NextGenService` AI credential decryption fixed (live Gemini Voice Bridge verified); `FOR UPDATE` locks across payments, partial refunds, staff orders, quotations, suppliers, and proposals; workspace-timezone Daily Cash Settlement with partial unique indexes (`infrastructure/docker/migrate-nextgen-v1.sql`); multi-page paginated PDF 1.4 + authenticated Bearer blob downloads; global Auto-RTL (`<html dir="rtl">`), Dark Mode contrast, 320px/375px zero overflow, `X-Robots-Tag: noindex`, and Next.js `error.tsx` client recovery boundary.

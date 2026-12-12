@@ -1,7 +1,7 @@
 'use client';
 
 import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
-import { API_URL, apiFetch } from '@/lib/api';
+import { API_URL, apiFetch, downloadAuthenticatedFile } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -207,15 +207,20 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
               ))}
             </select>
           )}
-          <a
-            href={`${API_URL}/api/v1/workspaces/${workspace.id}/orders/export.csv`}
-            target="_blank"
-            rel="noreferrer"
+          <button
+            type="button"
+            onClick={() => {
+              void downloadAuthenticatedFile(
+                `/api/v1/workspaces/${workspace.id}/orders/export.csv`,
+                `tazko-orders-${workspace.slug}.csv`,
+                workspace.id,
+              ).catch((err) => showToast(err instanceof Error ? err.message : 'Export failed'));
+            }}
             className="px-3.5 py-2 rounded-xl text-xs font-bold border"
             style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-surface)' }}
           >
             ⬇️ Export Orders CSV
-          </a>
+          </button>
         </div>
       </div>
 
@@ -455,6 +460,27 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
     }
   }
 
+  async function scanPaperKhata(file: File) {
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const token = window.localStorage.getItem('tazko_token');
+      const resp = await fetch(`${API_URL}/api/v1/workspaces/${workspace.id}/ai/analyze-image?purpose=paper_khata`, {
+        method: 'POST',
+        headers: { 'x-workspace-id': workspace.id, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: 'include',
+        body: form,
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.message ?? 'Paper Khata OCR failed');
+      const summary = json.summary || json.extractedText || 'Paper Khata scanned — verify entries before posting to ledger.';
+      setEntryNote(String(summary).slice(0, 200));
+      showToast('📸 Paper Khata scanned! Review extracted note & verify amount before posting.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Paper Khata OCR failed');
+    }
+  }
+
   async function reverseTx(txId: string) {
     try {
       await apiFetch(`/api/v1/workspaces/${workspace.id}/khata/transactions/${txId}/reverse`, {
@@ -483,13 +509,28 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto">
-      <div>
-        <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>
-          📒 Udhaar Khata & Polite AI Wasooli
-        </h1>
-        <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-          Row-locked decimal credit ledger — zero floating-point drift, immutable reversals, CSV statement exports
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>
+            📒 Udhaar Khata & Polite AI Wasooli
+          </h1>
+          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+            Row-locked decimal credit ledger — zero floating-point drift, immutable reversals, Paper Khata OCR scan
+          </p>
+        </div>
+        <label className="px-3.5 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer whitespace-nowrap">
+          📸 Scan Paper Khata
+          <input
+            type="file"
+            className="hidden"
+            accept="image/*"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void scanPaperKhata(f);
+              e.target.value = '';
+            }}
+          />
+        </label>
       </div>
 
       {data && (
@@ -686,6 +727,25 @@ export function RateListView({ workspace }: { workspace: WorkspaceSummary }) {
     void qc.invalidateQueries({ queryKey: ['rate-list', workspace.id] });
   }
 
+  async function scanRateListPhoto(file: File) {
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const token = window.localStorage.getItem('tazko_token');
+      const resp = await fetch(`${API_URL}/api/v1/workspaces/${workspace.id}/ai/analyze-image?purpose=rate_list`, {
+        method: 'POST',
+        headers: { 'x-workspace-id': workspace.id, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: 'include',
+        body: form,
+      });
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.message ?? 'Rate List OCR failed');
+      showToast(`📸 Rate List OCR completed (${json.mode ?? 'analyzed'}): ${String(json.summary ?? 'Review items before saving').slice(0, 120)}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Rate List photo scan failed');
+    }
+  }
+
   async function deleteItem(id: string) {
     await apiFetch(`/api/v1/workspaces/${workspace.id}/rate-list/${id}`, { method: 'DELETE', workspaceId: workspace.id });
     showToast('Product removed from Rate List');
@@ -696,19 +756,34 @@ export function RateListView({ workspace }: { workspace: WorkspaceSummary }) {
     <div className="space-y-6 max-w-5xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>📋 Shop Rate List & Multilingual Aliases</h1>
-        <label className="px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white cursor-pointer">
-          ⬆️ Import CSV / Excel
-          <input
-            type="file"
-            className="hidden"
-            accept=".csv,.xlsx"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void importCsvExcel(f);
-              e.target.value = '';
-            }}
-          />
-        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer">
+            📸 Scan Rate List Photo
+            <input
+              type="file"
+              className="hidden"
+              accept="image/*"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void scanRateListPhoto(f);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <label className="px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white cursor-pointer">
+            ⬆️ Import CSV / Excel
+            <input
+              type="file"
+              className="hidden"
+              accept=".csv,.xlsx"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void importCsvExcel(f);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        </div>
       </div>
 
       <form onSubmit={addItem} className="tazko-card p-4 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">

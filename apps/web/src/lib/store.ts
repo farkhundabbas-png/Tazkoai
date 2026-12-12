@@ -1,5 +1,6 @@
 'use client';
 
+import { getLanguageByCode } from '@tazko/shared';
 import { create } from 'zustand';
 
 export type NavView =
@@ -79,7 +80,14 @@ export const useUiStore = create<UiState>((set) => ({
   setActiveView: (activeView) => set({ activeView }),
   setActiveWorkspaceId: (activeWorkspaceId) => set({ activeWorkspaceId, selectedConversationId: null }),
   setSelectedConversationId: (selectedConversationId) => set({ selectedConversationId }),
-  setLanguage: (language) => set({ language }),
+  setLanguage: (language) => {
+    if (typeof document !== 'undefined') {
+      const meta = getLanguageByCode(language);
+      document.documentElement.dir = meta.rtl ? 'rtl' : 'ltr';
+      document.documentElement.lang = meta.code;
+    }
+    set({ language });
+  },
   toggleTheme: () =>
     set((s) => {
       const next = s.theme === 'light' ? 'dark' : 'light';

@@ -67,7 +67,26 @@ export class StorageService {
       throw new BadRequestException(`File exceeds maximum size of ${MAX_FILE_BYTES / (1024 * 1024)} MB`);
     }
 
-    const safeExt = path.extname(params.fileName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) || '.bin';
+    const extByMime: Record<string, string> = {
+      'image/jpeg': '.jpg',
+      'image/png': '.png',
+      'image/webp': '.webp',
+      'audio/mpeg': '.mp3',
+      'audio/mp3': '.mp3',
+      'audio/ogg': '.ogg',
+      'audio/wav': '.wav',
+      'audio/webm': '.webm',
+      'audio/mp4': '.m4a',
+      'application/pdf': '.pdf',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+      'text/csv': '.csv',
+      'text/plain': '.txt',
+    };
+    const safeExt = extByMime[cleanMime] ?? '.bin';
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.workspaceId)) {
+      throw new BadRequestException('Invalid workspace identifier');
+    }
     const fileId = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}${safeExt}`;
     const relKey = `${params.workspaceId}/${params.category}/${fileId}`;
 
@@ -117,9 +136,13 @@ export class StorageService {
       }
     }
 
+    if (!/^[a-zA-Z0-9_-]{4,64}$/.test(params.workspaceId)) {
+      throw new BadRequestException('Invalid workspace identifier');
+    }
     const fullPath = path.join(this.baseDir, params.workspaceId, params.category, params.fileId);
     const resolvedBase = path.resolve(this.baseDir, params.workspaceId);
-    if (!path.resolve(fullPath).startsWith(resolvedBase)) {
+    const resolvedFull = path.resolve(fullPath);
+    if (!resolvedFull.startsWith(resolvedBase + path.sep)) {
       throw new BadRequestException('Invalid storage path');
     }
 

@@ -663,7 +663,14 @@ export class VoiceController {
 
     const file = await (req as unknown as { file: () => Promise<{ filename: string; mimetype: string; toBuffer: () => Promise<Buffer> } | undefined> }).file();
     if (!file) throw new BadRequestException('Audio file is required');
+    const cleanMime = (file.mimetype || 'audio/webm').split(';')[0]?.trim().toLowerCase() ?? '';
+    if (!cleanMime.startsWith('audio/')) {
+      throw new BadRequestException('Only audio/* uploads are permitted for voice transcription');
+    }
     const buffer = await file.toBuffer();
+    if (buffer.byteLength === 0 || buffer.byteLength > 15 * 1024 * 1024) {
+      throw new BadRequestException('Audio payload must be between 1 byte and 15 MB');
+    }
 
     const res = await this.gateway.transcribeAudio({
       workspaceId,
@@ -723,9 +730,9 @@ export class VoiceController {
 
   @RequirePermission('ai:use')
   @Get('actions')
-  async listProposedActions(@Param('workspaceId') workspaceId: string) {
+  async listProposedActions(@Param('workspaceId') workspaceId: string, @Req() req: AuthenticatedRequest) {
     const actions = await prisma.voiceProposedAction.findMany({
-      where: { workspaceId },
+      where: { workspaceId, userId: req.auth!.userId },
       orderBy: { createdAt: 'desc' },
       take: 25,
     });
@@ -747,9 +754,13 @@ export class VoiceController {
 
   @RequirePermission('ai:use')
   @Post('actions/:actionId/cancel')
-  async cancelAction(@Param('workspaceId') workspaceId: string, @Param('actionId') actionId: string) {
+  async cancelAction(
+    @Param('workspaceId') workspaceId: string,
+    @Param('actionId') actionId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
     const updated = await prisma.voiceProposedAction.updateMany({
-      where: { id: actionId, workspaceId, status: 'PENDING_CONFIRMATION' },
+      where: { id: actionId, workspaceId, userId: req.auth!.userId, status: 'PENDING_CONFIRMATION' },
       data: { status: 'CANCELLED', resolvedAt: new Date() },
     });
     return { ok: true, cancelled: updated.count > 0 };
@@ -757,15 +768,20 @@ export class VoiceController {
 
   @RequirePermission('ai:use')
   @Post('sessions/:sessionId/end')
-  async endSession(@Param('workspaceId') workspaceId: string, @Param('sessionId') sessionId: string, @Body() body: unknown) {
-    // Invalidate any active scoped voice approval challenges when a session ends!
+  async endSession(
+    @Param('workspaceId') workspaceId: string,
+    @Param('sessionId') sessionId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    // Invalidate ONLY this user's active scoped voice approval challenges when their session ends!
     await prisma.voiceApprovalChallenge.updateMany({
-      where: { workspaceId, sessionId, status: 'ACTIVE' },
+      where: { workspaceId, userId: req.auth!.userId, sessionId, status: 'ACTIVE' },
       data: { status: 'INVALIDATED', invalidatedReason: 'Voice session ended' },
     });
     const { durationSec = 0 } = z.object({ durationSec: z.number().int().min(0).default(0) }).parse(body ?? {});
     await prisma.voiceSession.updateMany({
-      where: { id: sessionId, workspaceId },
+      where: { id: sessionId, workspaceId, userId: req.auth!.userId },
       data: { status: 'ENDED', durationSec, endedAt: new Date() },
     });
     return { ok: true };

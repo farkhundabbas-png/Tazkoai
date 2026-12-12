@@ -652,9 +652,13 @@ export function SmartEmailAndDnaView({ workspace }: { workspace: WorkspaceSummar
                         To: {(m.toRecipients ?? []).join(', ')}{m.ccRecipients?.length ? ` · CC: ${m.ccRecipients.join(', ')}` : ''}
                       </div>
                       {showHtml && m.bodyHtmlSanitized ? (
-                        <div
-                          className="text-xs prose prose-sm max-w-none p-2 rounded bg-black/[0.02]"
-                          dangerouslySetInnerHTML={{ __html: m.bodyHtmlSanitized }}
+                        <iframe
+                          title={`Sanitized email message ${m.id}`}
+                          sandbox=""
+                          referrerPolicy="no-referrer"
+                          srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;margin:8px;color:#111827;word-break:break-word;}</style></head><body>${m.bodyHtmlSanitized}</body></html>`}
+                          className="w-full min-h-[160px] rounded border bg-white"
+                          style={{ borderColor: 'var(--border-subtle)' }}
                         />
                       ) : (
                         <pre className="text-xs whitespace-pre-wrap font-sans leading-relaxed">{m.latestVisibleText}</pre>

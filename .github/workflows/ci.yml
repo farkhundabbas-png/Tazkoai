@@ -52,6 +52,7 @@ jobs:
         run: |
           pnpm --filter @tazko/database run push
           pnpm --filter @tazko/database exec prisma db execute --file ../../infrastructure/docker/migrate-pgvector.sql --schema prisma/schema.prisma
+          pnpm --filter @tazko/database exec prisma db execute --file ../../infrastructure/docker/migrate-nextgen-v1.sql --schema prisma/schema.prisma
           pnpm --filter @tazko/database run seed
 
       - name: Run Vitest unit, real PostgreSQL vertical-slice, native pgvector & security tests

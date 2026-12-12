@@ -2,7 +2,7 @@
 
 import { apiFetch } from '@/lib/api';
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 type BusinessCategory = 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES';
 
@@ -53,6 +53,14 @@ export default function LoginPage() {
   const [businessCategory, setBusinessCategory] = useState<BusinessCategory>('RETAIL_SHOP');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showDemoButtons, setShowDemoButtons] = useState(false);
+
+  useEffect(() => {
+    const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (isLocal || process.env.NEXT_PUBLIC_ENABLE_DEMO_LOGIN === 'true') {
+      setShowDemoButtons(true);
+    }
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -233,34 +241,36 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-          <div className="text-[11px] font-semibold uppercase tracking-wide mb-2.5" style={{ color: 'var(--text-muted)' }}>
-            Local Development Seeded Demo Accounts (Synthetic Data Only)
+        {showDemoButtons && (
+          <div className="mt-6 pt-5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="text-[11px] font-semibold uppercase tracking-wide mb-2.5" style={{ color: 'var(--text-muted)' }}>
+              Local Development Seeded Demo Accounts (Synthetic Data Only)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => loginDemo('owner@tazko.demo')}
+                className="px-3 py-2 rounded-lg text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+              >
+                🏪 Owner [DEMO]
+              </button>
+              <button
+                type="button"
+                onClick={() => loginDemo('agent@tazko.demo')}
+                className="px-3 py-2 rounded-lg text-xs font-semibold border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
+              >
+                🎧 Agent [DEMO]
+              </button>
+              <button
+                type="button"
+                onClick={() => loginDemo('admin@tazko.demo')}
+                className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-200 bg-slate-100 text-slate-800 hover:bg-slate-200"
+              >
+                🛡️ Super Admin [DEMO]
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => loginDemo('owner@tazko.demo')}
-              className="px-3 py-2 rounded-lg text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-            >
-              🏪 Owner [DEMO]
-            </button>
-            <button
-              type="button"
-              onClick={() => loginDemo('agent@tazko.demo')}
-              className="px-3 py-2 rounded-lg text-xs font-semibold border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
-            >
-              🎧 Agent [DEMO]
-            </button>
-            <button
-              type="button"
-              onClick={() => loginDemo('admin@tazko.demo')}
-              className="px-3 py-2 rounded-lg text-xs font-semibold border border-slate-200 bg-slate-100 text-slate-800 hover:bg-slate-200"
-            >
-              🛡️ Super Admin [DEMO]
-            </button>
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

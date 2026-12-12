@@ -405,7 +405,7 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-[calc(100vh-112px)]">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[560px] lg:h-[calc(100vh-112px)]">
       {/* Left: Conversation List */}
       <div className="lg:col-span-3 tazko-card flex flex-col overflow-hidden">
         <div className="p-3 border-b space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -558,8 +558,12 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                       </div>
                       <div className="whitespace-pre-wrap">{m.body}</div>
                       {m.mediaUrl && (
-                        <div className="mt-1.5 text-[11px] underline">
-                          📎 Stored Attachment ({m.mediaMimeType ?? m.contentType})
+                        <div className="mt-1.5 text-[11px] space-y-1">
+                          {(m.mediaMimeType?.startsWith('audio/') || m.contentType === 'VOICE') ? (
+                            <audio controls preload="none" src={m.mediaUrl.startsWith('http') ? m.mediaUrl : `${API_URL}${m.mediaUrl}`} className="w-full max-w-[260px] h-8" />
+                          ) : (
+                            <div className="underline">📎 Stored Attachment ({m.mediaMimeType ?? m.contentType})</div>
+                          )}
                         </div>
                       )}
                       {translations[m.id] && (

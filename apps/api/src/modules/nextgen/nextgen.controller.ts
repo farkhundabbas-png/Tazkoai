@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Inject, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Inject, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
@@ -81,6 +81,36 @@ const CrossLangVoiceSchema = z.object({
   originalText: z.string().min(1).max(3000),
 });
 
+const ScheduleJobSchema = z.object({
+  jobType: z.enum([
+    'DAILY_BRIEFING_DISPATCH',
+    'PAYMENT_EMAIL_RECONCILE',
+    'REORDER_RADAR_SCAN',
+    'SMART_WASOOLI_REMINDER',
+    'LOW_STOCK_ALERT',
+    'SUPPLIER_DUE_REMINDER',
+    'SCHEDULED_COMM_DISPATCH',
+  ]),
+  payload: z
+    .object({
+      actionId: z.string().min(1).max(120).optional(),
+      expectedVersion: z.number().int().positive().optional(),
+    })
+    .strict()
+    .optional(),
+  runAfter: z.string().max(64).optional(),
+  idempotencyKey: z.string().max(120).optional(),
+});
+
+const UpdateQuotationStatusSchema = z.object({
+  status: z.enum(['SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED']),
+});
+
+const CreditNoteSchema = z.object({
+  amount: z.union([z.number().positive(), z.string().min(1)]),
+  reason: z.string().min(2).max(300),
+});
+
 @Controller('api/v1/workspaces/:workspaceId/nextgen')
 export class NextGenController {
   constructor(@Inject(NextGenService) private readonly nextgen: NextGenService) {}
@@ -109,28 +139,16 @@ export class NextGenController {
   scheduleJob(
     @Param('workspaceId') workspaceId: string,
     @Req() req: AuthenticatedRequest,
-    @Body()
-    body: {
-      jobType:
-        | 'DAILY_BRIEFING_DISPATCH'
-        | 'PAYMENT_EMAIL_RECONCILE'
-        | 'REORDER_RADAR_SCAN'
-        | 'SMART_WASOOLI_REMINDER'
-        | 'LOW_STOCK_ALERT'
-        | 'SUPPLIER_DUE_REMINDER'
-        | 'SCHEDULED_COMM_DISPATCH';
-      payload?: Record<string, unknown>;
-      runAfter?: string;
-      idempotencyKey?: string;
-    },
+    @Body() body: unknown,
   ) {
+    const data = ScheduleJobSchema.parse(body);
     return this.nextgen.scheduleWorkerJob({
       workspaceId,
       userId: req.auth!.userId,
-      jobType: body.jobType,
-      payload: body.payload,
-      runAfter: body.runAfter,
-      idempotencyKey: body.idempotencyKey,
+      jobType: data.jobType,
+      payload: data.payload,
+      runAfter: data.runAfter,
+      idempotencyKey: data.idempotencyKey,
     });
   }
 
@@ -252,6 +270,30 @@ export class NextGenController {
     });
   }
 
+  @RequirePermission('orders:write')
+  @Patch('quotations/:quotationId')
+  updateQuotationStatus(
+    @Param('workspaceId') workspaceId: string,
+    @Param('quotationId') quotationId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const data = UpdateQuotationStatusSchema.parse(body);
+    return this.nextgen.updateQuotationStatus({ workspaceId, userId: req.auth!.userId, quotationId, status: data.status });
+  }
+
+  @RequirePermission('orders:write')
+  @Post('invoices/:invoiceId/credit-note')
+  issueCreditNote(
+    @Param('workspaceId') workspaceId: string,
+    @Param('invoiceId') invoiceId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const data = CreditNoteSchema.parse(body);
+    return this.nextgen.issueInvoiceCreditNote({ workspaceId, userId: req.auth!.userId, invoiceId, ...data });
+  }
+
   @RequirePermission('orders:read')
   @Get('quotations/:quotationId/pdf')
   async downloadQuotationPdf(
@@ -261,6 +303,8 @@ export class NextGenController {
   ) {
     const { filename, pdf } = await this.nextgen.buildDocumentPdf(workspaceId, 'quotation', quotationId);
     reply.header('Content-Type', 'application/pdf');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'private, no-store');
     reply.header('Content-Disposition', `inline; filename="${filename}"`);
     return reply.send(pdf);
   }
@@ -274,6 +318,8 @@ export class NextGenController {
   ) {
     const { filename, pdf } = await this.nextgen.buildDocumentPdf(workspaceId, 'invoice', invoiceId);
     reply.header('Content-Type', 'application/pdf');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'private, no-store');
     reply.header('Content-Disposition', `inline; filename="${filename}"`);
     return reply.send(pdf);
   }
@@ -359,11 +405,15 @@ export class NextGenController {
     return this.nextgen.revokeBossBinding(workspaceId, req.auth!.userId, bindingId);
   }
 
-  @RequirePermission('ai:use')
+  @RequirePermission('workspace:manage')
   @Post('boss/command')
-  executeBossCommand(@Param('workspaceId') workspaceId: string, @Body() body: unknown) {
+  executeBossCommand(
+    @Param('workspaceId') workspaceId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
     const data = BossCommandSchema.parse(body);
-    return this.nextgen.executeBossCommand({ workspaceId, ...data });
+    return this.nextgen.executeBossCommand({ workspaceId, actorUserId: req.auth!.userId, ...data });
   }
 
   // --- Cross-Language Voice Bridge ---

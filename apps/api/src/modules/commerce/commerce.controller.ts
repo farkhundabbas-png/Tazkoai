@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, Res } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Req, Res } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import {
   calculateDeliveryPaymentSplit,
@@ -7,11 +7,12 @@ import {
   formatWhatsAppReceiptText,
   matchOrderTextToRateList,
 } from '@tazko/commerce';
-import { prisma } from '@tazko/database';
+import { Prisma, prisma } from '@tazko/database';
 import { generateSecureToken, hashToken } from '@tazko/security';
-import { getPlanEntitlements } from '@tazko/shared';
+import { getPlanEntitlements, roundMoney } from '@tazko/shared';
 import { Decimal } from 'decimal.js';
 import type { FastifyReply } from 'fastify';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import { extractDocumentText } from '../../common/document-parser.js';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
@@ -274,48 +275,101 @@ export class CommerceController {
     });
 
     const count = await prisma.order.count({ where: { workspaceId } });
-    const orderNumber = `TZ-${String(1001 + count).padStart(4, '0')}`;
+    const orderNumber = `TZ-${String(1001 + count).padStart(4, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const initialStatus = data.confirmImmediately ? 'CONFIRMED' : 'DRAFT';
 
-    const order = await prisma.order.create({
-      data: {
-        workspaceId,
-        orderNumber,
-        customerId: data.customerId,
-        sourceConversationId: data.sourceConversationId,
-        sourceMessageId: data.sourceMessageId,
-        sourceChannel: data.sourceChannel,
-        status: initialStatus,
-        subtotal: totals.subtotal,
-        discount: totals.discount,
-        tax: totals.tax,
-        deliveryFee: totals.deliveryFee,
-        grandTotal: totals.grandTotal,
-        deliveryAddress: data.deliveryAddress ?? customer.savedAddress,
-        deliveryNotes: data.deliveryNotes,
-        items: {
-          create: data.items.map((i) => {
-            const qty = new Decimal(i.quantity);
-            const price = new Decimal(i.unitPrice);
-            return {
-              rateListItemId: i.rateListItemId,
-              name: i.name,
-              unit: i.unit,
-              quantity: qty.toString(),
-              unitPrice: price.toFixed(2),
-              lineTotal: qty.times(price).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
-            };
-          }),
-        },
-        events: {
-          create: {
-            eventType: `ORDER_${initialStatus}`,
-            actor: req.auth!.name,
-            note: `Order created with deterministic grand total ${totals.grandTotal}`,
+    const order = await prisma.$transaction(async (tx) => {
+      // Reserve tracked inventory atomically so staff/voice orders never oversell!
+      const trackedQtyByItem = new Map<string, Decimal>();
+      for (const i of data.items) {
+        if (i.rateListItemId) {
+          trackedQtyByItem.set(i.rateListItemId, (trackedQtyByItem.get(i.rateListItemId) ?? new Decimal(0)).plus(i.quantity));
+        }
+      }
+      const reservedLines: Array<{ id: string; qty: Decimal; stockAfter: string }> = [];
+      for (const itemId of Array.from(trackedQtyByItem.keys()).sort()) {
+        const qty = trackedQtyByItem.get(itemId)!;
+        const rows = await tx.$queryRaw<Array<{ id: string; name: string; trackInventory: boolean; stockQty: string; reservedQty: string }>>`
+          SELECT id, name, "trackInventory", "stockQty"::text, "reservedQty"::text
+          FROM "RateListItem"
+          WHERE id = ${itemId} AND "workspaceId" = ${workspaceId}
+          FOR UPDATE
+        `;
+        const row = rows[0];
+        if (row?.trackInventory) {
+          const avail = new Decimal(row.stockQty).minus(row.reservedQty);
+          if (avail.lt(qty)) {
+            throw new ConflictException(`Insufficient available stock for ${row.name}: ${avail.toFixed(3)} available`);
+          }
+          await tx.rateListItem.update({
+            where: { id: row.id },
+            data: { reservedQty: { increment: new Prisma.Decimal(qty.toFixed(3)) } },
+          });
+          reservedLines.push({ id: row.id, qty, stockAfter: row.stockQty });
+        }
+      }
+
+      const created = await tx.order.create({
+        data: {
+          workspaceId,
+          orderNumber,
+          customerId: data.customerId,
+          sourceConversationId: data.sourceConversationId,
+          sourceMessageId: data.sourceMessageId,
+          sourceChannel: data.sourceChannel,
+          status: initialStatus,
+          currency: ws.currency,
+          subtotal: totals.subtotal,
+          discount: totals.discount,
+          tax: totals.tax,
+          deliveryFee: totals.deliveryFee,
+          grandTotal: totals.grandTotal,
+          deliveryAddress: data.deliveryAddress ?? customer.savedAddress,
+          deliveryNotes: data.deliveryNotes,
+          items: {
+            create: data.items.map((i) => {
+              const qty = new Decimal(i.quantity);
+              const price = new Decimal(i.unitPrice);
+              return {
+                rateListItemId: i.rateListItemId,
+                name: i.name,
+                unit: i.unit,
+                quantity: qty.toString(),
+                unitPrice: price.toFixed(2),
+                lineTotal: qty.times(price).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+              };
+            }),
+          },
+          events: {
+            create: {
+              eventType: `ORDER_${initialStatus}`,
+              actor: req.auth!.name,
+              note: `Order created with deterministic grand total ${totals.grandTotal}`,
+            },
           },
         },
-      },
-      include: { items: true, customer: true, events: true },
+        include: { items: true, customer: true, events: true },
+      });
+
+      if (reservedLines.length > 0) {
+        await tx.stockMovement.createMany({
+          data: reservedLines.map((r) => ({
+            workspaceId,
+            rateListItemId: r.id,
+            movementType: 'ORDER_RESERVE',
+            quantityDelta: new Prisma.Decimal('0.000'),
+            reservedDelta: new Prisma.Decimal(r.qty.toFixed(3)),
+            stockAfter: new Prisma.Decimal(r.stockAfter),
+            referenceType: 'Order',
+            referenceId: created.id,
+            actorUserId: req.auth!.userId,
+            note: `Reserved for order ${orderNumber}`,
+            idempotencyKey: `${workspaceId}:sm_ord_res_${created.id}_${r.id}`,
+          })),
+        });
+      }
+
+      return created;
     });
 
     this.realtime.emitToWorkspace(workspaceId, 'order:updated', { orderId: order.id, status: order.status });
@@ -349,22 +403,131 @@ export class CommerceController {
       })
       .parse(body);
 
-    const existing = await prisma.order.findFirst({ where: { id: orderId, workspaceId } });
-    if (!existing) throw new NotFoundException('Order not found');
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} AND "workspaceId" = ${workspaceId} FOR UPDATE`;
+      const existing = await tx.order.findFirst({ where: { id: orderId, workspaceId }, include: { items: true } });
+      if (!existing) throw new NotFoundException('Order not found');
+      if (existing.status === status) return existing;
+      if (existing.status === 'CANCELLED') {
+        throw new ConflictException('Cancelled orders cannot be reopened');
+      }
+      if (existing.status === 'DELIVERED' && status !== 'RETURNED') {
+        throw new ConflictException('Delivered orders can only transition to RETURNED');
+      }
+      if (existing.status === 'RETURNED') {
+        throw new ConflictException('Returned orders cannot change status');
+      }
 
-    const updated = await prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status,
-        events: {
-          create: {
-            eventType: `STATUS_${status}`,
-            actor: req.auth!.name,
-            note,
+      // Synchronize tracked inventory on CANCELLED (release reserve), DELIVERED (fulfill), RETURNED (restock)
+      const trackedQtyByItem = new Map<string, Decimal>();
+      for (const it of existing.items) {
+        if (it.rateListItemId) {
+          trackedQtyByItem.set(it.rateListItemId, (trackedQtyByItem.get(it.rateListItemId) ?? new Decimal(0)).plus(it.quantity.toString()));
+        }
+      }
+
+      for (const itemId of Array.from(trackedQtyByItem.keys()).sort()) {
+        const qty = trackedQtyByItem.get(itemId)!;
+        const rows = await tx.$queryRaw<Array<{ id: string; trackInventory: boolean; stockQty: string; reservedQty: string }>>`
+          SELECT id, "trackInventory", "stockQty"::text, "reservedQty"::text
+          FROM "RateListItem"
+          WHERE id = ${itemId} AND "workspaceId" = ${workspaceId}
+          FOR UPDATE
+        `;
+        const row = rows[0];
+        if (!row?.trackInventory) continue;
+        const curStock = new Decimal(row.stockQty);
+        const curRes = new Decimal(row.reservedQty);
+
+        if (status === 'CANCELLED') {
+          const rel = Decimal.min(curRes, qty);
+          if (rel.gt(0)) {
+            await tx.rateListItem.update({
+              where: { id: row.id },
+              data: { reservedQty: new Prisma.Decimal(curRes.minus(rel).toFixed(3)) },
+            });
+            await tx.stockMovement.create({
+              data: {
+                workspaceId,
+                rateListItemId: row.id,
+                movementType: 'ORDER_RELEASE',
+                quantityDelta: new Prisma.Decimal('0.000'),
+                reservedDelta: new Prisma.Decimal(rel.neg().toFixed(3)),
+                stockAfter: new Prisma.Decimal(curStock.toFixed(3)),
+                referenceType: 'Order',
+                referenceId: existing.id,
+                actorUserId: req.auth!.userId,
+                note: `Released reservation on order ${existing.orderNumber} cancellation`,
+                idempotencyKey: `${workspaceId}:sm_ord_rel_${existing.id}_${row.id}`,
+              },
+            });
+          }
+        } else if (status === 'DELIVERED') {
+          const fulfill = Decimal.min(curStock, qty);
+          const rel = Decimal.min(curRes, qty);
+          const nextStock = curStock.minus(fulfill);
+          await tx.rateListItem.update({
+            where: { id: row.id },
+            data: {
+              stockQty: new Prisma.Decimal(nextStock.toFixed(3)),
+              reservedQty: new Prisma.Decimal(curRes.minus(rel).toFixed(3)),
+            },
+          });
+          await tx.stockMovement.create({
+            data: {
+              workspaceId,
+              rateListItemId: row.id,
+              movementType: 'ORDER_FULFILL',
+              quantityDelta: new Prisma.Decimal(fulfill.neg().toFixed(3)),
+              reservedDelta: new Prisma.Decimal(rel.neg().toFixed(3)),
+              stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+              referenceType: 'Order',
+              referenceId: existing.id,
+              actorUserId: req.auth!.userId,
+              note: `Fulfilled stock on order ${existing.orderNumber} delivery`,
+              idempotencyKey: `${workspaceId}:sm_ord_ful_${existing.id}_${row.id}`,
+            },
+          });
+        } else if (status === 'RETURNED' && existing.status === 'DELIVERED') {
+          const nextStock = curStock.plus(qty);
+          await tx.rateListItem.update({
+            where: { id: row.id },
+            data: { stockQty: new Prisma.Decimal(nextStock.toFixed(3)) },
+          });
+          await tx.stockMovement.create({
+            data: {
+              workspaceId,
+              rateListItemId: row.id,
+              movementType: 'CUSTOMER_RETURN',
+              quantityDelta: new Prisma.Decimal(qty.toFixed(3)),
+              reservedDelta: new Prisma.Decimal('0.000'),
+              stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+              referenceType: 'Order',
+              referenceId: existing.id,
+              actorUserId: req.auth!.userId,
+              note: `Restocked returned order ${existing.orderNumber}`,
+              idempotencyKey: `${workspaceId}:sm_ord_ret_${existing.id}_${row.id}`,
+            },
+          });
+        }
+      }
+
+      return tx.order.update({
+        where: { id: orderId },
+        data: {
+          status,
+          ...(status === 'DELIVERED' && !existing.deliveredAt ? { deliveredAt: new Date() } : {}),
+          version: { increment: 1 },
+          events: {
+            create: {
+              eventType: `STATUS_${status}`,
+              actor: req.auth!.name,
+              note,
+            },
           },
         },
-      },
-      include: { items: true, customer: true, rider: true },
+        include: { items: true, customer: true, rider: true },
+      });
     });
 
     this.realtime.emitToWorkspace(workspaceId, 'order:updated', { orderId: updated.id, status: updated.status });
@@ -694,10 +857,13 @@ export class CommerceController {
       };
     }
 
+    const priorAllocated = new Decimal(order.paidAllocated.toString());
+    const remainingDue = Decimal.max(0, new Decimal(order.grandTotal.toString()).minus(priorAllocated));
+
     let split;
     try {
       split = calculateDeliveryPaymentSplit({
-        grandTotal: order.grandTotal.toString(),
+        grandTotal: roundMoney(remainingDue),
         paymentMode: data.paymentMode,
         cashCollected: data.cashCollected,
       });
@@ -713,28 +879,87 @@ export class CommerceController {
         return { idempotentReplay: true as const, updatedOrder: lockedOrder };
       }
 
+      // Fulfill tracked inventory reservations atomically on delivery!
+      const trackedQtyByItem = new Map<string, Decimal>();
+      for (const it of lockedOrder.items) {
+        if (it.rateListItemId) {
+          trackedQtyByItem.set(it.rateListItemId, (trackedQtyByItem.get(it.rateListItemId) ?? new Decimal(0)).plus(it.quantity.toString()));
+        }
+      }
+      for (const itemId of Array.from(trackedQtyByItem.keys()).sort()) {
+        const qty = trackedQtyByItem.get(itemId)!;
+        const rows = await tx.$queryRaw<Array<{ id: string; trackInventory: boolean; stockQty: string; reservedQty: string }>>`
+          SELECT id, "trackInventory", "stockQty"::text, "reservedQty"::text
+          FROM "RateListItem"
+          WHERE id = ${itemId} AND "workspaceId" = ${order.workspaceId}
+          FOR UPDATE
+        `;
+        const row = rows[0];
+        if (!row?.trackInventory) continue;
+        const curStock = new Decimal(row.stockQty);
+        const curRes = new Decimal(row.reservedQty);
+        const fulfill = Decimal.min(curStock, qty);
+        const rel = Decimal.min(curRes, qty);
+        const nextStock = curStock.minus(fulfill);
+        await tx.rateListItem.update({
+          where: { id: row.id },
+          data: {
+            stockQty: new Prisma.Decimal(nextStock.toFixed(3)),
+            reservedQty: new Prisma.Decimal(curRes.minus(rel).toFixed(3)),
+          },
+        });
+        await tx.stockMovement.create({
+          data: {
+            workspaceId: order.workspaceId,
+            rateListItemId: row.id,
+            movementType: 'ORDER_FULFILL',
+            quantityDelta: new Prisma.Decimal(fulfill.neg().toFixed(3)),
+            reservedDelta: new Prisma.Decimal(rel.neg().toFixed(3)),
+            stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+            referenceType: 'Order',
+            referenceId: order.id,
+            note: `Fulfilled via rider delivery for ${order.orderNumber}`,
+            idempotencyKey: `${order.workspaceId}:sm_rider_ful_${order.id}_${row.id}`,
+          },
+        });
+      }
+
       await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${order.customerId} FOR UPDATE`;
       const freshCustomer = await tx.customer.findUniqueOrThrow({ where: { id: order.customerId } });
       const currentBal = new Decimal(freshCustomer.khataBalance.toString());
       const udhaarDec = new Decimal(split.udhaarAdded);
       const newBalance = currentBal.plus(udhaarDec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
+      // Preserve previously verified pre-payments (`paidAllocated`) and ignore arbitrary external URLs for proofPhotoUrl
+      const totalCash = new Decimal(lockedOrder.cashCollected.toString()).plus(split.cashCollected);
+      const totalDigital = new Decimal(lockedOrder.digitalCollected.toString()).plus(split.digitalCollected);
+      const safeProofPhotoUrl =
+        data.proofPhotoUrl && data.proofPhotoUrl.startsWith(`/api/v1/workspaces/${order.workspaceId}/storage/`)
+          ? data.proofPhotoUrl
+          : lockedOrder.proofPhotoUrl;
+      const finalPaymentStatus = remainingDue.eq(0) ? 'PAID' : split.paymentStatus;
+
       const updatedOrder = await tx.order.update({
         where: { id: order.id },
         data: {
           status: 'DELIVERED',
-          paymentStatus: split.paymentStatus,
+          paymentStatus: finalPaymentStatus,
           paymentVerificationStatus:
-            data.paymentMode === 'DIGITAL_TRANSFER' ? 'EXTRACTED_UNVERIFIED' : 'MANUALLY_CONFIRMED',
-          cashCollected: split.cashCollected,
-          digitalCollected: split.digitalCollected,
+            remainingDue.eq(0)
+              ? lockedOrder.paymentVerificationStatus
+              : data.paymentMode === 'DIGITAL_TRANSFER'
+                ? 'EXTRACTED_UNVERIFIED'
+                : 'MANUALLY_CONFIRMED',
+          cashCollected: roundMoney(totalCash),
+          digitalCollected: roundMoney(totalDigital),
           udhaarAdded: split.udhaarAdded,
           deliveryAddress: data.deliveryAddress ?? order.deliveryAddress,
           deliveryNotes: data.deliveryNotes ?? order.deliveryNotes,
-          proofPhotoUrl: data.proofPhotoUrl,
+          proofPhotoUrl: safeProofPhotoUrl,
           deliveredGpsPin: data.gpsPinUrl,
           deliveredAt: new Date(),
           deliveryIdempotencyKey: idempotencyKey,
+          version: { increment: 1 },
           events: {
             create: {
               eventType: 'DELIVERED',

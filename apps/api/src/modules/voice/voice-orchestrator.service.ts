@@ -6,7 +6,8 @@ import {
 } from '@tazko/ai';
 import { Prisma, prisma } from '@tazko/database';
 import { frameUntrustedContent } from '@tazko/security';
-import { type WorkspaceRole } from '@tazko/shared';
+import { roundMoney, type WorkspaceRole } from '@tazko/shared';
+import { Decimal } from 'decimal.js';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { CommunicationIntelligenceService } from '../communication/communication-intelligence.service.js';
@@ -1027,7 +1028,7 @@ export class VoiceOrchestratorService {
                 'Do NOT suggest creating a duplicate reply if hasSimulatedReplyAfterIncoming or hasLiveReplyAfterIncoming is true.',
                 'When useful, add at most ONE natural short follow-up suggestion.',
               ].join('\n'),
-              userPrompt: `User asked: "${norm.normalizedTranscript}"\nTool: ${selectedTool}\nVerified Facts JSON:\n${JSON.stringify(toolOutcome.verifiedFacts).slice(0, 3500)}`,
+              userPrompt: `User asked: "${norm.normalizedTranscript}"\nTool: ${selectedTool}\n${frameUntrustedContent('verified_facts_json', JSON.stringify(toolOutcome.verifiedFacts).slice(0, 3500))}`,
             });
             if (synth.mode === 'live' && synth.data?.trim()) {
               responseProvider = synth.provider;
@@ -2311,13 +2312,32 @@ export class VoiceOrchestratorService {
           }
         }
 
-        if (!threadContext && targetConversationId) {
-          const msgs = await prisma.message.findMany({
-            where: { conversationId: targetConversationId, direction: 'INBOUND' },
-            orderBy: { createdAt: 'desc' },
-            take: 3,
+        if (targetConversationId) {
+          const targetConv = await prisma.conversation.findFirst({
+            where: { id: targetConversationId, workspaceId: params.workspaceId },
+            select: { aiFirewallLocked: true },
           });
-          threadContext = msgs.reverse().map((m) => `INCOMING: ${m.body}`).join('\n');
+          if (targetConv?.aiFirewallLocked) {
+            return {
+              prefs,
+              toolsExecuted: [...toolsExecuted, { toolName: 'prepare_reply_draft', kind: 'PROPOSED_ACTION' as const, ok: false, error: 'AI Firewall locked' }],
+              actionItems,
+              visualCards,
+              nextActionSuggestions,
+              sourceReferences,
+              spokenFallback: shouldReplyEnglish
+                ? `AI Firewall is locked on ${cleanDisplayName(targetName)}'s conversation, so I cannot read or draft an AI reply for it.`
+                : `${cleanDisplayName(targetName)} ki conversation par AI Firewall locked hai, is liye main AI jawab tayar nahi kar sakta.`,
+            };
+          }
+          if (!threadContext) {
+            const msgs = await prisma.message.findMany({
+              where: { conversationId: targetConversationId, direction: 'INBOUND' },
+              orderBy: { createdAt: 'desc' },
+              take: 3,
+            });
+            threadContext = msgs.reverse().map((m) => `INCOMING: ${m.body}`).join('\n');
+          }
         }
 
         const isEmail = ['EMAIL', 'GMAIL', 'OUTLOOK', 'IMAP_SMTP'].includes(targetChannel);
@@ -2906,23 +2926,38 @@ export class VoiceOrchestratorService {
       case 'get_business_pulse': {
         const startOfDay = new Date();
         startOfDay.setHours(0, 0, 0, 0);
-        const [todayOrders, todayPayments, suppliers, trackedItems, latestSettlement, pendingDraftsCount, pendingPropsCount] =
+        const [ws, todayOrders, todayPayments, suppliers, trackedItems, latestSettlement, pendingDraftsCount, pendingPropsCount] =
           await Promise.all([
+            prisma.workspace.findUnique({ where: { id: params.workspaceId }, select: { currency: true } }),
             prisma.order.findMany({ where: { workspaceId: params.workspaceId, createdAt: { gte: startOfDay }, status: { not: 'CANCELLED' } } }),
             prisma.paymentRecord.findMany({ where: { workspaceId: params.workspaceId, createdAt: { gte: startOfDay } } }),
-            prisma.supplier.findMany({ where: { workspaceId: params.workspaceId, active: true } }),
-            prisma.rateListItem.findMany({ where: { workspaceId: params.workspaceId, active: true, trackInventory: true } }),
+            prisma.supplier.findMany({ where: { workspaceId: params.workspaceId, active: true }, select: { currency: true, payableBalance: true } }),
+            prisma.rateListItem.findMany({
+              where: { workspaceId: params.workspaceId, active: true, trackInventory: true },
+              select: { stockQty: true, reservedQty: true, lowStockThreshold: true },
+            }),
             prisma.dailyCashSettlement.findFirst({ where: { workspaceId: params.workspaceId }, orderBy: { createdAt: 'desc' } }),
             prisma.communicationActionItem.count({ where: { workspaceId: params.workspaceId, status: 'PENDING_REVIEW' } }),
             prisma.commercialProposal.count({ where: { workspaceId: params.workspaceId, status: 'PENDING_REVIEW' } }),
           ]);
+        const cur = ws?.currency ?? 'PKR';
         const verifiedPay = todayPayments
           .filter((p) => ['BANK_EMAIL_CORROBORATED', 'MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED'].includes(p.evidenceStatus))
-          .reduce((s, p) => s + Number(p.amount), 0);
+          .reduce((s, p) => s.plus(p.amount.toString()), new Decimal(0));
         const unverifiedClaims = todayPayments.filter((p) => ['CLAIMED_UNVERIFIED', 'SUSPICIOUS'].includes(p.evidenceStatus)).length;
-        const lowStockCount = trackedItems.filter((i) => Number(i.stockQty) - Number(i.reservedQty) <= Number(i.lowStockThreshold)).length;
-        const supplierPayable = suppliers.reduce((s, sup) => s + Number(sup.payableBalance), 0);
-        const salesTotal = todayOrders.reduce((s, o) => s + Number(o.grandTotal), 0);
+        const lowStockCount = trackedItems.filter((i) =>
+          Decimal.max(0, new Decimal(i.stockQty.toString()).minus(i.reservedQty.toString())).lte(i.lowStockThreshold.toString()),
+        ).length;
+        const supplierPayablesByCurrency: Record<string, string> = {};
+        for (const sup of suppliers) {
+          const prev = new Decimal(supplierPayablesByCurrency[sup.currency] ?? '0');
+          supplierPayablesByCurrency[sup.currency] = roundMoney(prev.plus(sup.payableBalance.toString()));
+        }
+        const supplierSummaryStr =
+          Object.entries(supplierPayablesByCurrency)
+            .map(([c, v]) => `${c} ${v}`)
+            .join(', ') || `${cur} 0.00`;
+        const salesTotal = todayOrders.reduce((s, o) => s.plus(o.grandTotal.toString()), new Decimal(0));
         toolsExecuted.push({ toolName: 'get_business_pulse', kind: 'READ_ONLY', ok: true });
         visualCards = [
           {
@@ -2931,12 +2966,12 @@ export class VoiceOrchestratorService {
             title: `${params.workspaceName} — Business Pulse`,
             channel: 'BUSINESS_PULSE',
             priority: unverifiedClaims > 0 || lowStockCount > 0 ? 'IMPORTANT' : 'ROUTINE',
-            bodyPreview: `Sales Today: ${salesTotal.toFixed(2)} · Verified Payments: ${verifiedPay.toFixed(2)} · Unverified Claims: ${unverifiedClaims} · Supplier Payables: ${supplierPayable.toFixed(2)} · Low Stock: ${lowStockCount}`,
+            bodyPreview: `Sales Today: ${cur} ${roundMoney(salesTotal)} · Verified Payments: ${cur} ${roundMoney(verifiedPay)} · Unverified Claims: ${unverifiedClaims} · Supplier Payables: ${supplierSummaryStr} · Low Stock: ${lowStockCount}`,
           },
         ];
         const spokenFallback = shouldReplyEnglish
-          ? `Today's sales are ${salesTotal.toFixed(2)}, verified payments are ${verifiedPay.toFixed(2)} with ${unverifiedClaims} unverified claim(s), supplier payables are ${supplierPayable.toFixed(2)}, and ${lowStockCount} item(s) are low on stock.`
-          : `Aaj ki sales ${salesTotal.toFixed(2)} hain, verified payments ${verifiedPay.toFixed(2)} hain aur ${unverifiedClaims} unverified payment claims hain. Supplier payables ${supplierPayable.toFixed(2)} hain aur ${lowStockCount} items low stock par hain.`;
+          ? `Today's sales are ${cur} ${roundMoney(salesTotal)}, verified payments are ${cur} ${roundMoney(verifiedPay)} with ${unverifiedClaims} unverified claim(s), supplier payables are ${supplierSummaryStr}, and ${lowStockCount} item(s) are low on stock.`
+          : `Aaj ki sales ${cur} ${roundMoney(salesTotal)} hain, verified payments ${cur} ${roundMoney(verifiedPay)} hain aur ${unverifiedClaims} unverified payment claims hain. Supplier payables ${supplierSummaryStr} hain aur ${lowStockCount} items low stock par hain.`;
         return {
           prefs,
           toolsExecuted,
@@ -2946,10 +2981,11 @@ export class VoiceOrchestratorService {
           sourceReferences,
           spokenFallback,
           verifiedFacts: {
-            salesToday: salesTotal.toFixed(2),
-            verifiedPaymentsToday: verifiedPay.toFixed(2),
+            currency: cur,
+            salesToday: roundMoney(salesTotal),
+            verifiedPaymentsToday: roundMoney(verifiedPay),
             unverifiedPaymentClaimsCount: unverifiedClaims,
-            supplierPayableTotal: supplierPayable.toFixed(2),
+            supplierPayablesByCurrency,
             lowStockCount,
             pendingApprovalsCount: pendingDraftsCount + pendingPropsCount,
             latestCashSettlementStatus: latestSettlement?.varianceStatus ?? 'NOT_CLOSED_YET',

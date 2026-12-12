@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  ForbiddenException,
   Get,
   Patch,
   Post,
@@ -160,6 +161,9 @@ export class AuthController {
   @Post('login')
   async login(@Body() body: unknown, @Req() req: AuthenticatedRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const data = LoginSchema.parse(body);
+    if (process.env.NODE_ENV === 'production' && data.email.toLowerCase().endsWith('@tazko.demo')) {
+      throw new ForbiddenException('Demo accounts are disabled in production environments');
+    }
     const user = await prisma.user.findUnique({
       where: { email: data.email },
       include: {

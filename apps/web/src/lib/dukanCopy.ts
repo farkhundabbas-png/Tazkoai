@@ -64,6 +64,28 @@ const EN_COPY: DukanCopySet = {
   statusRed: 'Action Required',
 };
 
+const URDU_SCRIPT_COPY: DukanCopySet = {
+  tabs: {
+    today: 'آج',
+    messages: 'پیغامات',
+    billsRider: 'بلز اور رائیڈر',
+    khata: 'کھاتہ',
+    dukan: 'دکان',
+  },
+  voiceCta: 'بول کر کام کرو',
+  readAloud: 'آج کا خلاصہ سنیں',
+  shaamKaHisab: 'شام کا حساب',
+  paymentShield: 'پیمنٹ پروف چیک',
+  passbookLink: 'کسٹمر پاس بک لنک',
+  orderingLink: 'دکان آرڈر لنک',
+  soundboxLabel: 'ساؤنڈ باکس',
+  statusGreen: 'ٹھیک ہے',
+  statusAmber: 'چیک کریں',
+  statusRed: 'فوری توجہ',
+};
+
 export function getDukanCopy(languageCode?: string): DukanCopySet {
-  return languageCode === 'en' ? EN_COPY : UR_COPY;
+  if (languageCode === 'en') return EN_COPY;
+  if (languageCode === 'urdu_script' || languageCode === 'ar') return URDU_SCRIPT_COPY;
+  return UR_COPY;
 }

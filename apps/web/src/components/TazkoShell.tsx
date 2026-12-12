@@ -1,6 +1,7 @@
 'use client';
 
 import { apiFetch } from '@/lib/api';
+import { getDukanCopy } from '@/lib/dukanCopy';
 import { useUiStore, type NavView, type UserSummary, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
@@ -100,6 +101,12 @@ export function TazkoShell() {
   }, [data, activeWorkspaceId, setActiveWorkspaceId]);
 
   useEffect(() => {
+    const meta = getLanguageByCode(language);
+    document.documentElement.dir = meta.rtl ? 'rtl' : 'ltr';
+    document.documentElement.lang = meta.code;
+  }, [language]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -139,16 +146,24 @@ export function TazkoShell() {
 
   const isDukan = activeWorkspace.mode === 'DUKAN';
   const currentLang = getLanguageByCode(language);
+  const dukanCopy = getDukanCopy(language);
 
   async function switchWorkspaceMode(mode: 'PRO' | 'DUKAN') {
     if (!activeWorkspace || activeWorkspace.mode === mode) return;
-    await apiFetch(`/api/v1/workspaces/${activeWorkspace.id}`, {
-      method: 'PATCH',
-      workspaceId: activeWorkspace.id,
-      body: { mode },
-    });
-    showToast(`Switched to ${mode === 'DUKAN' ? '🏪 Simple Dukan Mode' : '🏢 Business Pro Mode'} (zero data loss)`);
-    void qc.invalidateQueries({ queryKey: ['me'] });
+    try {
+      await apiFetch(`/api/v1/workspaces/${activeWorkspace.id}`, {
+        method: 'PATCH',
+        workspaceId: activeWorkspace.id,
+        body: { mode },
+      });
+      if (mode === 'DUKAN' && !['today', 'inbox', 'orders', 'khata', 'dukan_hub', 'admin'].includes(activeView)) {
+        setActiveView('today');
+      }
+      showToast(`Switched to ${mode === 'DUKAN' ? '🏪 Simple Dukan Mode' : '🏢 Business Pro Mode'} (zero data loss)`);
+      void qc.invalidateQueries({ queryKey: ['me'] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to switch workspace mode');
+    }
   }
 
   async function runAskAi(e?: React.FormEvent) {
@@ -182,11 +197,11 @@ export function TazkoShell() {
   // Dukan Mode has EXACTLY 5 primary navigation destinations (Aaj, Messages, Bills & Rider, Khata, Dukan).
   // Business Pro preserves all advanced destinations plus unified Next-Gen Commerce & Cash OS.
   const dukanPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
-    { id: 'today', icon: '☀️', label: 'Aaj' },
-    { id: 'inbox', icon: '💬', label: 'Messages' },
-    { id: 'orders', icon: '🧾', label: 'Bills & Rider' },
-    { id: 'khata', icon: '📒', label: 'Khata' },
-    { id: 'dukan_hub', icon: '🏪', label: 'Dukan' },
+    { id: 'today', icon: '☀️', label: dukanCopy.tabs.today },
+    { id: 'inbox', icon: '💬', label: dukanCopy.tabs.messages },
+    { id: 'orders', icon: '🧾', label: dukanCopy.tabs.billsRider },
+    { id: 'khata', icon: '📒', label: dukanCopy.tabs.khata },
+    { id: 'dukan_hub', icon: '🏪', label: dukanCopy.tabs.dukan },
   ];
 
   const proNavItems: Array<{ id: NavView; icon: string; label: string; superAdminOnly?: boolean }> = [
@@ -314,7 +329,7 @@ export function TazkoShell() {
               className="w-full mt-3 py-3 px-3 rounded-2xl bg-emerald-600 text-white font-extrabold text-sm shadow hover:bg-emerald-700 flex items-center justify-center gap-2"
             >
               <span>🎙️</span>
-              <span>Bol Kar Kaam Karo</span>
+              <span>{dukanCopy.voiceCta}</span>
             </button>
           )}
           {isDukan && data.user.isSuperAdmin && (
@@ -387,7 +402,7 @@ export function TazkoShell() {
               }`}
             >
               <span aria-hidden="true">🎙️</span>
-              <span className="hidden md:inline">{isDukan ? 'Bol Kar Kaam Karo' : 'Voice AI'}</span>
+              <span className="hidden md:inline">{isDukan ? dukanCopy.voiceCta : 'Voice AI'}</span>
             </button>
             <SoundboxWidget workspaceId={activeWorkspace.id} />
             <AiHealthIndicator workspace={activeWorkspace} />
@@ -652,7 +667,7 @@ export function TazkoShell() {
 
       {/* Toast */}
       {toastMessage && (
-        <div className="fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl">
+        <div className={`fixed ${isDukan ? 'bottom-20 md:bottom-4' : 'bottom-4'} right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl max-w-[calc(100vw-32px)]`}>
           {toastMessage}
         </div>
       )}

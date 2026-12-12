@@ -131,6 +131,7 @@ export interface PaymentShieldInput {
   expectedReceivingAccount?: string | null;
   claimedReceivingAccount?: string | null;
   claimedReference?: string | null;
+  transactionTimestamp?: Date | null;
   exactDuplicateSha256Found: boolean;
   nearDuplicatePerceptualFound: boolean;
   duplicateReferenceFound: boolean;
@@ -206,6 +207,19 @@ export function evaluatePaymentShield(input: PaymentShieldInput): PaymentShieldE
   ) {
     flags.push('RECEIVING_ACCOUNT_MISMATCH');
     riskScore += 55;
+  }
+
+  // Layer 2b: Timestamp sanity check (future receipts or receipts older than 30 days)
+  if (input.transactionTimestamp && !Number.isNaN(input.transactionTimestamp.getTime())) {
+    const nowMs = Date.now();
+    const tsMs = input.transactionTimestamp.getTime();
+    if (tsMs > nowMs + 10 * 60 * 1000) {
+      flags.push('FUTURE_TIMESTAMP');
+      riskScore += 50;
+    } else if (nowMs - tsMs > 30 * 24 * 60 * 60 * 1000) {
+      flags.push('STALE_RECEIPT_OVER_30D');
+      riskScore += 35;
+    }
   }
 
   let isPartialPayment = false;
@@ -590,35 +604,102 @@ export function verifyNumericPreservation(sourceText: string, translatedText: st
 }
 
 // ============================================================================
-// 6. Zero-Dependency Valid PDF 1.4 Generator (Quotations & Invoices)
+// 6. Zero-Dependency Multi-Page Paginated PDF 1.4 Generator (Quotations & Invoices)
+//    - Uses Courier monospace for aligned tabular columns
+//    - Word-wraps long lines cleanly at 82 chars (zero horizontal clipping!)
+//    - Paginates across multiple pages with Page X of Y footers (NEVER truncates totals!)
+//    - Transliterates common Urdu/Arabic characters to readable Latin instead of blank spaces
 // ============================================================================
 
-function escapePdfText(s: string): string {
-  return s
-    .replace(/[^\x20-\x7E]/g, ' ')
-    .replace(/\\/g, '\\\\')
-    .replace(/\(/g, '\\(')
-    .replace(/\)/g, '\\)');
+const ARABIC_URDU_LATIN_MAP: Record<string, string> = {
+  ا: 'a', آ: 'aa', ب: 'b', پ: 'p', ت: 't', ٹ: 't', ث: 's', ج: 'j', چ: 'ch', ح: 'h', خ: 'kh',
+  د: 'd', ڈ: 'd', ذ: 'z', ر: 'r', ڑ: 'r', ز: 'z', ژ: 'zh', س: 's', ش: 'sh', ص: 's', ض: 'z',
+  ط: 't', ظ: 'z', ع: 'a', غ: 'gh', ف: 'f', ق: 'q', ک: 'k', ك: 'k', گ: 'g', ل: 'l', م: 'm',
+  ن: 'n', ں: 'n', و: 'o', ہ: 'h', ه: 'h', ة: 'h', ی: 'y', ي: 'y', ے: 'e', ء: "'",
+};
+
+function sanitizePdfLine(s: string): string {
+  let out = '';
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) {
+      out += ch;
+    } else if (ch === '—' || ch === '–') {
+      out += '-';
+    } else if (ch === '·' || ch === '•') {
+      out += '|';
+    } else if (ARABIC_URDU_LATIN_MAP[ch]) {
+      out += ARABIC_URDU_LATIN_MAP[ch];
+    } else if (code >= 0x0660 && code <= 0x0669) {
+      out += String(code - 0x0660);
+    } else if (code >= 0x06f0 && code <= 0x06f9) {
+      out += String(code - 0x06f0);
+    } else {
+      out += ' ';
+    }
+  }
+  return out.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function wrapLine(raw: string, maxCols = 80): string[] {
+  const trimmed = raw.trimEnd();
+  if (trimmed.length <= maxCols) return [trimmed];
+  const result: string[] = [];
+  let rest = trimmed;
+  while (rest.length > maxCols) {
+    let cut = rest.lastIndexOf(' ', maxCols);
+    if (cut < Math.floor(maxCols * 0.4)) cut = maxCols;
+    result.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) result.push(rest);
+  return result;
 }
 
 export function buildMinimalPdfBuffer(title: string, lines: string[]): Buffer {
-  const safeLines = [title, '='.repeat(Math.min(72, Math.max(20, title.length))), ...lines].slice(0, 48);
-  const textOps = [
-    'BT',
-    '/F1 11 Tf',
-    '42 760 Td',
-    '15 TL',
-    ...safeLines.map((line, idx) => `${idx === 0 ? '' : 'T* '}(${escapePdfText(line)}) Tj`),
-    'ET',
-  ].join('\n');
+  const wrapped: string[] = [];
+  for (const l of [title, '='.repeat(Math.min(78, Math.max(24, title.length))), ...lines]) {
+    wrapped.push(...wrapLine(l, 80));
+  }
 
-  const objects = [
+  const linesPerPage = 44;
+  const pages: string[][] = [];
+  for (let i = 0; i < wrapped.length; i += linesPerPage) {
+    pages.push(wrapped.slice(i, i + linesPerPage));
+  }
+  if (pages.length === 0) pages.push([title]);
+
+  // Object layout:
+  // 1 = Catalog, 2 = Pages, 3 = Font (/F1 Courier)
+  // For each page idx p: pageObjId = 4 + p*2, contentObjId = 5 + p*2
+  const pageObjIds = pages.map((_, idx) => 4 + idx * 2);
+  const objects: string[] = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
-    `4 0 obj\n<< /Length ${Buffer.byteLength(textOps, 'utf8')} >>\nstream\n${textOps}\nendstream\nendobj\n`,
-    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `2 0 obj\n<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pages.length} >>\nendobj\n`,
+    '3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n',
   ];
+
+  pages.forEach((pageLines, pageIdx) => {
+    const pageObjId = 4 + pageIdx * 2;
+    const contentObjId = 5 + pageIdx * 2;
+    const footer = `--- Page ${pageIdx + 1} of ${pages.length} | Generated by TAZKO AI ---`;
+    const allLines = [...pageLines, '', footer];
+    const textOps = [
+      'BT',
+      '/F1 10 Tf',
+      '38 760 Td',
+      '15 TL',
+      ...allLines.map((line, idx) => `${idx === 0 ? '' : 'T* '}(${sanitizePdfLine(line)}) Tj`),
+      'ET',
+    ].join('\n');
+
+    objects.push(
+      `${pageObjId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${contentObjId} 0 R /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n`,
+    );
+    objects.push(
+      `${contentObjId} 0 obj\n<< /Length ${Buffer.byteLength(textOps, 'utf8')} >>\nstream\n${textOps}\nendstream\nendobj\n`,
+    );
+  });
 
   let pdf = '%PDF-1.4\n';
   const offsets: number[] = [0];

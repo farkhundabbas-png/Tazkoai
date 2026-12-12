@@ -39,7 +39,9 @@ export async function createTazkoApp() {
   });
 
   await app.register(cors, {
-    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : ['http://localhost:3000'],
+    origin: process.env.CORS_ORIGIN
+      ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+      : ['http://localhost:3000'],
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
@@ -49,14 +51,16 @@ export async function createTazkoApp() {
     timeWindow: '1 minute',
   });
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('TAZKO AI — Production API')
-    .setDescription('Unified AI Communication Chief of Staff & Adaptive Business OS REST API')
-    .setVersion('1.1.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('docs', app, document);
+  if (process.env.NODE_ENV !== 'production') {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('TAZKO AI — Production API')
+      .setDescription('Unified AI Communication Chief of Staff & Adaptive Business OS REST API')
+      .setVersion('1.1.0')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('docs', app, document);
+  }
 
   return app;
 }

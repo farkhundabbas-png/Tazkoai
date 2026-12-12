@@ -242,14 +242,16 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
           <option value="MESSENGER">Messenger</option>
           <option value="INSTAGRAM">Instagram</option>
         </select>
-        <select className="px-2.5 py-1.5 rounded-xl text-xs font-semibold tazko-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-          <option value="ALL">All Agents</option>
-          {(teamData?.members ?? []).map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
+        {workspace.mode !== 'DUKAN' && (
+          <select className="px-2.5 py-1.5 rounded-xl text-xs font-semibold tazko-input" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+            <option value="ALL">All Agents</option>
+            {(teamData?.members ?? []).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       {/* 60-Second Structured AI Briefing Table */}
@@ -362,7 +364,9 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
                     </td>
                     <td className="py-2.5 px-3 max-w-md">{item.summary}</td>
                     <td className="py-2.5 px-3 whitespace-nowrap font-mono text-xs">
-                      {item.pendingOrderTotal ? `Order: Rs. ${item.pendingOrderTotal}` : `Khata: Rs. ${item.khataBalance}`}
+                      {item.pendingOrderTotal
+                        ? `Order: ${workspace.currency} ${item.pendingOrderTotal}`
+                        : `Khata: ${workspace.currency} ${item.khataBalance}`}
                     </td>
                     <td className="py-2.5 px-3 text-right whitespace-nowrap">
                       <button
@@ -384,8 +388,8 @@ export function TodayView({ workspace }: { workspace: WorkspaceSummary }) {
         )}
       </div>
 
-      {/* KPI Strip */}
-      {data && (
+      {/* KPI Strip (shown in Business Pro; Dukan Mode uses streamlined BusinessPulseStrip above to prevent bloat) */}
+      {data && workspace.mode !== 'DUKAN' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="tazko-card p-4">
             <div className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>Total Udhaar Khata Receivable</div>

@@ -17,12 +17,11 @@ import { RealtimeService } from '../../common/realtime.gateway.js';
 
 export interface SoundboxConfig {
   enabled: boolean;
-  volume: number; // 0..1
+  volume: number;
   silentMode: boolean;
-  quietHoursStart: string; // "22:00"
-  quietHoursEnd: string; // "07:00"
+  quietHoursStart: string;
+  quietHoursEnd: string;
   language: 'ur-Latn' | 'ur' | 'en';
-  /** Privacy-preserving defaults for public shop counters! */
   hideRevenuePublic: boolean;
   hideCustomerNamePublic: boolean;
   hideAmountPublic: boolean;
@@ -58,6 +57,44 @@ const TRUSTED_BANK_SENDER_DOMAINS = [
   'payfast.pk',
 ];
 
+function scopeIdempotencyKey(workspaceId: string, prefix: string, rawKey?: string | null): string {
+  const clean = rawKey?.trim();
+  return clean ? `${workspaceId}:${clean}` : `${workspaceId}:${prefix}_${crypto.randomUUID()}`;
+}
+
+function getWorkspaceDayBounds(timezone: string, explicitDateYYYYMMDD?: string): { dateKey: string; startUtc: Date; endUtc: Date } {
+  try {
+    const now = new Date();
+    let dateKey = explicitDateYYYYMMDD;
+    if (!dateKey) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now);
+      const y = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
+      const m = parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
+      const d = parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
+      dateKey = `${y}-${m}-${d}`;
+    }
+    const [y, m, d] = dateKey.split('-').map(Number);
+    const utcMidnight = new Date(Date.UTC(y!, (m ?? 1) - 1, d ?? 1, 0, 0, 0));
+    const tzDate = new Date(utcMidnight.toLocaleString('en-US', { timeZone: timezone }));
+    const offsetMs = tzDate.getTime() - utcMidnight.getTime();
+    const startUtc = new Date(utcMidnight.getTime() - offsetMs);
+    const endUtc = new Date(startUtc.getTime() + 24 * 60 * 60 * 1000 - 1);
+    return { dateKey, startUtc, endUtc };
+  } catch {
+    const dateKey = explicitDateYYYYMMDD || new Date().toISOString().slice(0, 10);
+    return {
+      dateKey,
+      startUtc: new Date(`${dateKey}T00:00:00.000Z`),
+      endUtc: new Date(`${dateKey}T23:59:59.999Z`),
+    };
+  }
+}
+
 @Injectable()
 export class FinanceService {
   constructor(@Inject(RealtimeService) private readonly realtime: RealtimeService) {}
@@ -90,7 +127,14 @@ export class FinanceService {
       data: { soundboxConfigJson: next as unknown as Prisma.InputJsonValue },
     });
     await prisma.auditLog.create({
-      data: { workspaceId, userId, action: 'SOUNDBOX_CONFIG_UPDATED', resource: 'Workspace', resourceId: workspaceId, details: next as unknown as Prisma.InputJsonValue },
+      data: {
+        workspaceId,
+        userId,
+        action: 'SOUNDBOX_CONFIG_UPDATED',
+        resource: 'Workspace',
+        resourceId: workspaceId,
+        details: next as unknown as Prisma.InputJsonValue,
+      },
     });
     return next;
   }
@@ -114,7 +158,8 @@ export class FinanceService {
     spokenTextPrivate: string;
     dedupeKey: string;
   }) {
-    const existing = await prisma.soundboxEvent.findUnique({ where: { dedupeKey: params.dedupeKey } });
+    const scopedDedupe = `${params.workspaceId}:${params.dedupeKey}`;
+    const existing = await prisma.soundboxEvent.findUnique({ where: { dedupeKey: scopedDedupe } });
     if (existing) return existing;
 
     const created = await prisma.soundboxEvent.create({
@@ -129,7 +174,7 @@ export class FinanceService {
         title: params.title,
         spokenTextPublic: params.spokenTextPublic,
         spokenTextPrivate: params.spokenTextPrivate,
-        dedupeKey: params.dedupeKey,
+        dedupeKey: scopedDedupe,
       },
     });
 
@@ -192,7 +237,6 @@ export class FinanceService {
     const direction = params.direction ?? 'CREDIT';
     const normalizedRef = normalizePaymentReference(params.rawRef);
 
-    // Authenticity verification for bank/wallet emails
     let authenticityStatus: 'TRUSTED' | 'UNTRUSTED_SENDER' | 'SPOOF_SUSPECTED' = 'TRUSTED';
     if (params.source === 'BANK_EMAIL' || params.source === 'WALLET_ALERT') {
       const senderLower = (params.senderAddress ?? '').trim().toLowerCase();
@@ -202,7 +246,6 @@ export class FinanceService {
       if (!senderLower || !domain) {
         authenticityStatus = 'UNTRUSTED_SENDER';
       } else if (!isKnownBankDomain) {
-        // Check if subject pretends to be a bank alert from a spoofed free-mail/unknown domain
         const pretendsBank = /\b(meezan|hbl|ubl|easypaisa|jazzcash|raast|bank alert|credit alert|transfer received)\b/i.test(
           `${params.subject ?? ''} ${params.rawExcerpt ?? ''}`,
         );
@@ -236,7 +279,10 @@ export class FinanceService {
       .digest('hex');
 
     const existing = await prisma.paymentEvidenceRecord.findUnique({ where: { fingerprintHash } });
-    if (existing) return { evidence: existing, idempotentReplay: true };
+    if (existing) {
+      if (existing.workspaceId !== params.workspaceId) throw new ConflictException('Evidence fingerprint conflict');
+      return { evidence: existing, idempotentReplay: true };
+    }
 
     const evidence = await prisma.paymentEvidenceRecord.create({
       data: {
@@ -290,28 +336,48 @@ export class FinanceService {
     if (!ws) throw new NotFoundException('Workspace not found');
     if (!customer) throw new NotFoundException('Customer not found in workspace');
 
-    const idemKey = params.idempotencyKey?.trim() || `pay_${crypto.randomUUID()}`;
+    if (params.proofStorageKey && !params.proofStorageKey.startsWith(`${params.workspaceId}/`)) {
+      throw new ForbiddenException('Invalid proof storage key for workspace');
+    }
+
+    let parsedTs: Date | null = null;
+    if (params.transactionTimestamp) {
+      parsedTs = new Date(params.transactionTimestamp);
+      if (Number.isNaN(parsedTs.getTime())) {
+        throw new BadRequestException('Invalid transactionTimestamp format');
+      }
+    }
+
+    const idemKey = scopeIdempotencyKey(params.workspaceId, 'pay', params.idempotencyKey);
     const existingByIdem = await prisma.paymentRecord.findUnique({ where: { idempotencyKey: idemKey } });
     if (existingByIdem) {
+      if (existingByIdem.workspaceId !== params.workspaceId) throw new ConflictException('Idempotency key conflict');
       return { payment: existingByIdem, idempotentReplay: true };
     }
 
     let outstandingOrderAmount: string | null = null;
+    let targetCurrency = ws.currency;
     if (params.orderId) {
       const order = await prisma.order.findFirst({ where: { id: params.orderId, workspaceId: params.workspaceId } });
       if (!order) throw new NotFoundException('Order not found in workspace');
+      if (order.customerId !== customer.id) throw new ForbiddenException('Order belongs to a different customer');
+      if (order.status === 'CANCELLED') throw new ConflictException('Cannot attach payment to a CANCELLED order');
+      targetCurrency = order.currency;
       outstandingOrderAmount = roundMoney(Decimal.max(0, new Decimal(order.grandTotal.toString()).minus(order.paidAllocated.toString())));
     } else if (params.invoiceId) {
       const inv = await prisma.invoice.findFirst({ where: { id: params.invoiceId, workspaceId: params.workspaceId } });
       if (!inv) throw new NotFoundException('Invoice not found in workspace');
+      if (inv.customerId !== customer.id) throw new ForbiddenException('Invoice belongs to a different customer');
+      if (inv.status === 'VOID') throw new ConflictException('Cannot attach payment to a VOID invoice');
+      targetCurrency = inv.currency;
       outstandingOrderAmount = roundMoney(inv.balanceDue.toString());
     }
 
     const amountStr = roundMoney(params.amount);
-    const currency = (params.currency || ws.currency || 'PKR').toUpperCase();
+    if (new Decimal(amountStr).lte(0)) throw new BadRequestException('Payment amount must be positive');
+    const currency = (params.currency || targetCurrency || 'PKR').toUpperCase();
     const normalizedRef = normalizePaymentReference(params.externalReference);
 
-    // Layer 1: SHA-256 + Perceptual similarity + Duplicate reference
     const proofSha256 = params.proofBuffer ? computeSha256Hex(params.proofBuffer) : null;
     const proofPerceptualHash = params.proofBuffer ? computePerceptualHash64(params.proofBuffer) : null;
 
@@ -343,7 +409,6 @@ export class FinanceService {
           recentProofs.some((r) => hammingDistanceHex64(proofPerceptualHash, r.proofPerceptualHash) <= 10),
       );
 
-    // Layer 3: Image Metadata & Editing-Tool Risk Indicators
     const imageRisk = params.proofBuffer
       ? inspectImageMetadataRisk(params.proofBuffer, params.proofMimeType ?? undefined)
       : {
@@ -353,7 +418,6 @@ export class FinanceService {
           explanation: 'No receipt image binary attached; verification relies on independent payment evidence or manual confirmation.',
         };
 
-    // Layer 4: Independent Bank/Wallet Evidence Check (NEVER promotes to PROVIDER_VERIFIED!)
     let evidenceMatch:
       | {
           kind: 'EXACT_REF_TRUSTED' | 'AMOUNT_ONLY_CANDIDATE' | 'UNTRUSTED_OR_SPOOFED' | 'INSUFFICIENT_REMAINING' | 'NONE';
@@ -385,7 +449,6 @@ export class FinanceService {
     }
 
     if (evidenceMatch.kind === 'NONE') {
-      // Check amount-only candidate — MUST stay candidate requiring review (NEVER auto-corroborate!)
       const amtEv = await prisma.paymentEvidenceRecord.findFirst({
         where: {
           workspaceId: params.workspaceId,
@@ -410,11 +473,12 @@ export class FinanceService {
       amount: amountStr,
       currency,
       direction: params.direction ?? 'CREDIT',
-      expectedCurrency: ws.currency,
+      expectedCurrency: targetCurrency,
       outstandingOrderAmount,
       expectedReceivingAccount: ws.paymentAccountDetails,
       claimedReceivingAccount: params.receivingAccount,
       claimedReference: params.externalReference,
+      transactionTimestamp: parsedTs,
       exactDuplicateSha256Found: Boolean(dupSha),
       nearDuplicatePerceptualFound,
       duplicateReferenceFound: Boolean(dupRef),
@@ -423,7 +487,6 @@ export class FinanceService {
     });
 
     const payment = await prisma.$transaction(async (tx) => {
-      // Reserve matched bank evidence atomically if corroborated so one bank tx can NEVER be double-allocated!
       if (evaluation.evidenceStatus === 'BANK_EMAIL_CORROBORATED' && matchedEvidenceId) {
         const updatedEv = await tx.paymentEvidenceRecord.updateMany({
           where: {
@@ -458,7 +521,7 @@ export class FinanceService {
           externalReference: params.externalReference ?? null,
           normalizedReference: normalizedRef,
           receivingAccount: params.receivingAccount ?? null,
-          transactionTimestamp: params.transactionTimestamp ? new Date(params.transactionTimestamp) : null,
+          transactionTimestamp: parsedTs,
           proofStorageKey: params.proofStorageKey ?? null,
           proofSha256,
           proofPerceptualHash,
@@ -502,7 +565,6 @@ export class FinanceService {
       return created;
     });
 
-    // Soundbox warning ONLY for committed suspicious receipt!
     if (payment.evidenceStatus === 'SUSPICIOUS') {
       await this.emitCommittedSoundboxEvent({
         workspaceId: params.workspaceId,
@@ -537,56 +599,87 @@ export class FinanceService {
   }
 
   /**
-   * Explicitly confirm a payment (MANUALLY_CONFIRMED or PROVIDER_VERIFIED) and optionally allocate atomically!
+   * Concurrency-safe confirmation & atomic allocation (SELECT ... FOR UPDATE on Payment, Order/Invoice, Customer).
+   * Enforces currency match, customer ownership, active order/invoice status, and deterministic allocation keys.
    */
   async confirmAndAllocatePayment(params: {
     workspaceId: string;
     userId: string;
     paymentId: string;
     verificationMode: 'MANUALLY_CONFIRMED' | 'PROVIDER_VERIFIED';
-    allocations?: Array<{ orderId?: string; invoiceId?: string; amount: string | number; note?: string }>;
+    allocations?: Array<{ orderId?: string; invoiceId?: string; amount: string | number; note?: string; idempotencyKey?: string }>;
     note?: string;
   }) {
-    const payment = await prisma.paymentRecord.findFirst({
-      where: { id: params.paymentId, workspaceId: params.workspaceId },
-      include: { customer: true },
-    });
-    if (!payment) throw new NotFoundException('Payment record not found in workspace');
-    if (payment.evidenceStatus === 'REJECTED' || payment.evidenceStatus === 'REVERSED') {
-      throw new ConflictException(`Cannot confirm payment in status ${payment.evidenceStatus}`);
-    }
+    const ws = await prisma.workspace.findUnique({ where: { id: params.workspaceId } });
+    if (!ws) throw new NotFoundException('Workspace not found');
 
-    const updated = await prisma.$transaction(async (tx) => {
+    const { updated, customerName } = await prisma.$transaction(async (tx) => {
+      // Lock PaymentRecord row to prevent concurrent double-confirmation / double-allocation!
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "PaymentRecord"
+        WHERE id = ${params.paymentId} AND "workspaceId" = ${params.workspaceId}
+        FOR UPDATE
+      `;
+      if (!locked[0]) throw new NotFoundException('Payment record not found in workspace');
+
+      const payment = await tx.paymentRecord.findUniqueOrThrow({
+        where: { id: params.paymentId },
+        include: { customer: true },
+      });
+
+      if (['REJECTED', 'REVERSED'].includes(payment.evidenceStatus)) {
+        throw new ConflictException(`Cannot confirm payment in status ${payment.evidenceStatus}`);
+      }
+
       const confirmed = await tx.paymentRecord.update({
         where: { id: payment.id },
         data: {
-          evidenceStatus: params.verificationMode,
+          evidenceStatus:
+            payment.evidenceStatus === 'PARTIALLY_REFUNDED' ? 'PARTIALLY_REFUNDED' : params.verificationMode,
           notes: params.note ? `${payment.notes ? `${payment.notes}\n` : ''}${params.note}` : payment.notes,
         },
       });
 
+      let remaining = new Decimal(confirmed.unallocatedAmount.toString());
       const targetAllocs =
         params.allocations && params.allocations.length > 0
           ? params.allocations
-          : payment.orderId || payment.invoiceId
-            ? [{ orderId: payment.orderId ?? undefined, invoiceId: payment.invoiceId ?? undefined, amount: payment.unallocatedAmount.toString() }]
+          : (payment.orderId || payment.invoiceId) && remaining.gt(0)
+            ? [{ orderId: payment.orderId ?? undefined, invoiceId: payment.invoiceId ?? undefined, amount: remaining.toString() }]
             : [];
 
       const createdAllocations = [];
-      let remaining = new Decimal(confirmed.unallocatedAmount.toString());
 
-      for (const alloc of targetAllocs) {
+      for (let i = 0; i < targetAllocs.length; i++) {
+        const alloc = targetAllocs[i]!;
         const reqAmt = new Decimal(roundMoney(alloc.amount));
         if (reqAmt.lte(0)) throw new BadRequestException('Allocation amount must be positive');
         if (reqAmt.gt(remaining)) {
           throw new ConflictException(`Allocation ${roundMoney(reqAmt)} exceeds remaining unallocated payment ${roundMoney(remaining)}`);
         }
 
+        const allocIdem = alloc.idempotencyKey
+          ? `${params.workspaceId}:alloc:${alloc.idempotencyKey}`
+          : `${params.workspaceId}:alloc:${payment.id}:${alloc.orderId ?? alloc.invoiceId ?? 'adv'}:${i}:${roundMoney(reqAmt)}`;
+        const dupAlloc = await tx.paymentAllocation.findUnique({ where: { idempotencyKey: allocIdem } });
+        if (dupAlloc) continue;
+
         let allocationType: 'PAYMENT' | 'OVERPAYMENT' | 'ADVANCE' = 'PAYMENT';
 
         if (alloc.orderId) {
+          await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${alloc.orderId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
           const order = await tx.order.findFirst({ where: { id: alloc.orderId, workspaceId: params.workspaceId } });
           if (!order) throw new NotFoundException(`Order ${alloc.orderId} not found`);
+          if (order.customerId !== payment.customerId) {
+            throw new ForbiddenException('Cannot allocate payment to an order owned by a different customer');
+          }
+          if (order.currency.toUpperCase() !== payment.currency.toUpperCase()) {
+            throw new BadRequestException(`Currency mismatch: payment is ${payment.currency}, order is ${order.currency}`);
+          }
+          if (order.status === 'CANCELLED') {
+            throw new ConflictException('Cannot allocate payment to a CANCELLED order');
+          }
+
           const newPaid = new Decimal(order.paidAllocated.toString()).plus(reqAmt);
           const grand = new Decimal(order.grandTotal.toString());
           if (newPaid.gt(grand)) allocationType = 'OVERPAYMENT';
@@ -612,8 +705,19 @@ export class FinanceService {
             },
           });
         } else if (alloc.invoiceId) {
+          await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${alloc.invoiceId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
           const inv = await tx.invoice.findFirst({ where: { id: alloc.invoiceId, workspaceId: params.workspaceId } });
           if (!inv) throw new NotFoundException(`Invoice ${alloc.invoiceId} not found`);
+          if (inv.customerId !== payment.customerId) {
+            throw new ForbiddenException('Cannot allocate payment to an invoice owned by a different customer');
+          }
+          if (inv.currency.toUpperCase() !== payment.currency.toUpperCase()) {
+            throw new BadRequestException(`Currency mismatch: payment is ${payment.currency}, invoice is ${inv.currency}`);
+          }
+          if (inv.status === 'VOID') {
+            throw new ConflictException('Cannot allocate payment to a VOID invoice');
+          }
+
           const newPaid = new Decimal(inv.paidAmount.toString()).plus(reqAmt);
           const grand = new Decimal(inv.grandTotal.toString());
           const newDue = Decimal.max(0, grand.minus(newPaid));
@@ -641,7 +745,7 @@ export class FinanceService {
             amount: new Prisma.Decimal(roundMoney(reqAmt)),
             currency: payment.currency,
             allocationType,
-            idempotencyKey: `alloc_${payment.id}_${alloc.orderId ?? alloc.invoiceId ?? 'adv'}_${crypto.randomUUID().slice(0, 8)}`,
+            idempotencyKey: allocIdem,
             actorUserId: params.userId,
             note: alloc.note ?? null,
           },
@@ -650,9 +754,11 @@ export class FinanceService {
         remaining = remaining.minus(reqAmt);
       }
 
-      // Reduce customer Khata balance cleanly by total confirmed payment (immutable KhataTransaction!)
-      const alreadyBooked = await tx.khataTransaction.findUnique({ where: { idempotencyKey: `khata_pay_${payment.id}` } });
-      if (!alreadyBooked) {
+      // Atomic Khata ledger update with row lock on Customer (ONLY when currency matches workspace currency)
+      const khataIdem = `${params.workspaceId}:khata_pay_${payment.id}`;
+      const alreadyBooked = await tx.khataTransaction.findUnique({ where: { idempotencyKey: khataIdem } });
+      if (!alreadyBooked && payment.currency.toUpperCase() === ws.currency.toUpperCase()) {
+        await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${payment.customerId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
         const freshCustomer = await tx.customer.findUniqueOrThrow({ where: { id: payment.customerId } });
         const curBal = new Decimal(freshCustomer.khataBalance.toString());
         const payAmt = new Decimal(payment.amount.toString());
@@ -665,14 +771,16 @@ export class FinanceService {
           data: {
             workspaceId: params.workspaceId,
             customerId: freshCustomer.id,
-            orderId: payment.orderId ?? null,
+            orderId: payment.orderId ?? targetAllocs[0]?.orderId ?? null,
             type: 'PAYMENT_COLLECTION',
             source: 'WASOOLI',
+            paymentMethod: payment.method,
+            paymentRecordId: payment.id,
             amount: new Prisma.Decimal(roundMoney(payAmt.neg())),
             balanceAfter: new Prisma.Decimal(roundMoney(nextBal)),
             note: `Confirmed ${payment.method} payment (${params.verificationMode})${payment.externalReference ? ` Ref: ${payment.externalReference}` : ''}`,
             actorUserId: params.userId,
-            idempotencyKey: `khata_pay_${payment.id}`,
+            idempotencyKey: khataIdem,
           },
         });
       }
@@ -702,7 +810,7 @@ export class FinanceService {
         },
       });
 
-      return finalPayment;
+      return { updated: finalPayment, customerName: payment.customer.name };
     });
 
     await this.emitCommittedSoundboxEvent({
@@ -711,11 +819,11 @@ export class FinanceService {
       severity: 'SUCCESS',
       amount: roundMoney(updated.amount.toString()),
       currency: updated.currency,
-      customerName: payment.customer.name,
+      customerName,
       referenceId: updated.id,
       title: 'Payment Verified & Allocated',
       spokenTextPublic: 'Ek verified payment receive aur record ho gayi hai.',
-      spokenTextPrivate: `${payment.customer.name} se ${updated.currency} ${roundMoney(updated.amount.toString())} ki verified payment receive ho gayi hai.`,
+      spokenTextPrivate: `${customerName} se ${updated.currency} ${roundMoney(updated.amount.toString())} ki verified payment receive ho gayi hai.`,
       dedupeKey: `sb_verified_${updated.id}`,
     });
 
@@ -723,12 +831,20 @@ export class FinanceService {
   }
 
   async rejectPayment(workspaceId: string, userId: string, paymentId: string, reason: string) {
-    const payment = await prisma.paymentRecord.findFirst({ where: { id: paymentId, workspaceId } });
-    if (!payment) throw new NotFoundException('Payment not found');
-    if (payment.evidenceStatus === 'MANUALLY_CONFIRMED' || payment.evidenceStatus === 'PROVIDER_VERIFIED') {
-      throw new ConflictException('Confirmed payments cannot be rejected — use audited reversal instead.');
-    }
     const updated = await prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "PaymentRecord"
+        WHERE id = ${paymentId} AND "workspaceId" = ${workspaceId}
+        FOR UPDATE
+      `;
+      if (!locked[0]) throw new NotFoundException('Payment not found');
+      const payment = await tx.paymentRecord.findUniqueOrThrow({ where: { id: paymentId } });
+      if (payment.evidenceStatus === 'REJECTED') {
+        return payment;
+      }
+      if (['MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED', 'PARTIALLY_REFUNDED', 'REVERSED'].includes(payment.evidenceStatus)) {
+        throw new ConflictException('Confirmed/reversed payments cannot be rejected — use audited reversal instead.');
+      }
       if (payment.corroboratedEvidenceId) {
         await tx.paymentEvidenceRecord.update({
           where: { id: payment.corroboratedEvidenceId },
@@ -741,7 +857,7 @@ export class FinanceService {
       }
       const p = await tx.paymentRecord.update({
         where: { id: payment.id },
-        data: { evidenceStatus: 'REJECTED', notes: reason },
+        data: { evidenceStatus: 'REJECTED', corroboratedEvidenceId: null, notes: reason },
       });
       await tx.auditLog.create({
         data: { workspaceId, userId, action: 'PAYMENT_REJECTED', resource: 'PaymentRecord', resourceId: p.id, details: { reason } },
@@ -751,6 +867,13 @@ export class FinanceService {
     return { payment: updated };
   }
 
+  /**
+   * Concurrency-safe Reversal & Partial/Full Refund:
+   * - Locks PaymentRecord, Order/Invoice, Customer with FOR UPDATE!
+   * - NEVER reverses unconfirmed payments (directs them to rejectPayment instead — zero phantom Khata debt!).
+   * - Supports cumulative partial refunds cleanly (`PARTIALLY_REFUNDED` until cumulative reversed == payment.amount).
+   * - Decrements Order.cashCollected / digitalCollected & writes CashDrawerMovement(REFUND_CASH) on cash refunds!
+   */
   async reverseOrRefundPayment(params: {
     workspaceId: string;
     userId: string;
@@ -759,35 +882,70 @@ export class FinanceService {
     amount?: string | number;
     reason: string;
   }) {
-    const payment = await prisma.paymentRecord.findFirst({
-      where: { id: params.paymentId, workspaceId: params.workspaceId },
-      include: { allocations: true },
-    });
-    if (!payment) throw new NotFoundException('Payment not found');
-    if (payment.evidenceStatus === 'REVERSED' || payment.evidenceStatus === 'REJECTED') {
-      throw new ConflictException(`Payment is already ${payment.evidenceStatus}`);
-    }
-
-    const revAmt = new Decimal(roundMoney(params.amount ?? payment.amount.toString()));
-    if (revAmt.lte(0) || revAmt.gt(new Decimal(payment.amount.toString()))) {
-      throw new BadRequestException('Reversal/refund amount must be between 0 and original payment amount');
-    }
+    const ws = await prisma.workspace.findUnique({ where: { id: params.workspaceId } });
+    if (!ws) throw new NotFoundException('Workspace not found');
 
     return prisma.$transaction(async (tx) => {
-      // Reverse allocations proportionally on linked orders & invoices
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "PaymentRecord"
+        WHERE id = ${params.paymentId} AND "workspaceId" = ${params.workspaceId}
+        FOR UPDATE
+      `;
+      if (!locked[0]) throw new NotFoundException('Payment not found');
+
+      const payment = await tx.paymentRecord.findUniqueOrThrow({
+        where: { id: params.paymentId },
+        include: { allocations: true },
+      });
+
+      if (!['MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED', 'PARTIALLY_REFUNDED'].includes(payment.evidenceStatus)) {
+        throw new ConflictException(
+          `Only confirmed payments can be reversed/refunded (current status: ${payment.evidenceStatus}). Use reject for unconfirmed claims.`,
+        );
+      }
+
+      const originalAmt = new Decimal(payment.amount.toString());
+      const alreadyReversed = payment.allocations
+        .filter((a) => new Decimal(a.amount.toString()).lt(0))
+        .reduce((s, a) => s.plus(new Decimal(a.amount.toString()).abs()), new Decimal(0));
+      const reversibleRemaining = Decimal.max(0, originalAmt.minus(alreadyReversed));
+      if (reversibleRemaining.lte(0)) {
+        throw new ConflictException('Payment has already been fully reversed/refunded');
+      }
+
+      const revAmt = new Decimal(roundMoney(params.amount ?? reversibleRemaining.toString()));
+      if (revAmt.lte(0) || revAmt.gt(reversibleRemaining)) {
+        throw new BadRequestException(
+          `Reversal/refund amount ${roundMoney(revAmt)} must be between 0.01 and remaining ${roundMoney(reversibleRemaining)}`,
+        );
+      }
+
       let remainingToReverse = revAmt;
-      for (const alloc of payment.allocations) {
+      const positiveAllocs = payment.allocations.filter((a) => new Decimal(a.amount.toString()).gt(0));
+
+      for (const alloc of positiveAllocs) {
         if (remainingToReverse.lte(0)) break;
         const allocAmt = new Decimal(alloc.amount.toString());
         const cut = Decimal.min(allocAmt, remainingToReverse);
         if (alloc.orderId) {
+          await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${alloc.orderId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
           const order = await tx.order.findUnique({ where: { id: alloc.orderId } });
           if (order) {
             const nextPaid = Decimal.max(0, new Decimal(order.paidAllocated.toString()).minus(cut));
+            const nextCash =
+              payment.method === 'CASH'
+                ? Decimal.max(0, new Decimal(order.cashCollected.toString()).minus(cut))
+                : new Decimal(order.cashCollected.toString());
+            const nextDigital =
+              payment.method !== 'CASH'
+                ? Decimal.max(0, new Decimal(order.digitalCollected.toString()).minus(cut))
+                : new Decimal(order.digitalCollected.toString());
             await tx.order.update({
               where: { id: order.id },
               data: {
                 paidAllocated: new Prisma.Decimal(roundMoney(nextPaid)),
+                cashCollected: new Prisma.Decimal(roundMoney(nextCash)),
+                digitalCollected: new Prisma.Decimal(roundMoney(nextDigital)),
                 paymentStatus: params.kind === 'REFUND' && nextPaid.eq(0) ? 'REFUNDED' : nextPaid.gt(0) ? 'PARTIAL' : 'UNPAID',
                 version: { increment: 1 },
               },
@@ -795,6 +953,7 @@ export class FinanceService {
           }
         }
         if (alloc.invoiceId) {
+          await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${alloc.invoiceId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
           const inv = await tx.invoice.findUnique({ where: { id: alloc.invoiceId } });
           if (inv) {
             const nextPaid = Decimal.max(0, new Decimal(inv.paidAmount.toString()).minus(cut));
@@ -820,7 +979,7 @@ export class FinanceService {
             amount: new Prisma.Decimal(roundMoney(cut.neg())),
             currency: payment.currency,
             allocationType: params.kind,
-            idempotencyKey: `rev_alloc_${payment.id}_${alloc.id}_${crypto.randomUUID().slice(0, 8)}`,
+            idempotencyKey: `${params.workspaceId}:rev_alloc_${payment.id}_${alloc.id}_${crypto.randomUUID().slice(0, 8)}`,
             actorUserId: params.userId,
             note: params.reason,
           },
@@ -828,33 +987,87 @@ export class FinanceService {
         remainingToReverse = remainingToReverse.minus(cut);
       }
 
-      // Restore customer Khata balance with immutable reversal/refund transaction
-      const cust = await tx.customer.findUniqueOrThrow({ where: { id: payment.customerId } });
-      const nextBal = new Decimal(cust.khataBalance.toString()).plus(revAmt);
-      await tx.customer.update({
-        where: { id: cust.id },
-        data: { khataBalance: new Prisma.Decimal(roundMoney(nextBal)) },
-      });
-      await tx.khataTransaction.create({
-        data: {
-          workspaceId: params.workspaceId,
-          customerId: cust.id,
-          orderId: payment.orderId ?? null,
-          type: params.kind === 'REFUND' ? 'REFUND' : 'REVERSAL',
-          source: 'REVERSAL',
-          amount: new Prisma.Decimal(roundMoney(revAmt)),
-          balanceAfter: new Prisma.Decimal(roundMoney(nextBal)),
-          note: `${params.kind}: ${params.reason}`,
-          actorUserId: params.userId,
-          idempotencyKey: `khata_rev_${payment.id}_${crypto.randomUUID().slice(0, 8)}`,
-        },
-      });
+      // If payment had unallocated advance refunded without order/invoice allocations, still record negative allocation row!
+      if (remainingToReverse.gt(0)) {
+        await tx.paymentAllocation.create({
+          data: {
+            workspaceId: params.workspaceId,
+            paymentId: payment.id,
+            customerId: payment.customerId,
+            amount: new Prisma.Decimal(roundMoney(remainingToReverse.neg())),
+            currency: payment.currency,
+            allocationType: params.kind,
+            idempotencyKey: `${params.workspaceId}:rev_adv_${payment.id}_${crypto.randomUUID().slice(0, 8)}`,
+            actorUserId: params.userId,
+            note: params.reason,
+          },
+        });
+      }
+
+      // Cash refund writes CashDrawerMovement(REFUND_CASH) so Shaam Ka Hisab stays 100% reconciled!
+      if (payment.method === 'CASH') {
+        await tx.cashDrawerMovement.create({
+          data: {
+            workspaceId: params.workspaceId,
+            movementType: 'REFUND_CASH',
+            amount: new Prisma.Decimal(roundMoney(revAmt)),
+            currency: payment.currency,
+            orderId: payment.orderId ?? null,
+            note: `Cash ${params.kind}: ${params.reason}`,
+            actorUserId: params.userId,
+            idempotencyKey: `${params.workspaceId}:cash_ref_${payment.id}_${crypto.randomUUID().slice(0, 8)}`,
+          },
+        });
+      }
+
+      let newBalanceStr = '0.00';
+      if (payment.currency.toUpperCase() === ws.currency.toUpperCase()) {
+        await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${payment.customerId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
+        const cust = await tx.customer.findUniqueOrThrow({ where: { id: payment.customerId } });
+        const nextBal = new Decimal(cust.khataBalance.toString()).plus(revAmt);
+        newBalanceStr = roundMoney(nextBal);
+        await tx.customer.update({
+          where: { id: cust.id },
+          data: { khataBalance: new Prisma.Decimal(newBalanceStr) },
+        });
+        await tx.khataTransaction.create({
+          data: {
+            workspaceId: params.workspaceId,
+            customerId: cust.id,
+            orderId: payment.orderId ?? null,
+            type: params.kind === 'REFUND' ? 'REFUND' : 'REVERSAL',
+            source: 'REVERSAL',
+            paymentMethod: payment.method,
+            paymentRecordId: payment.id,
+            amount: new Prisma.Decimal(roundMoney(revAmt)),
+            balanceAfter: new Prisma.Decimal(newBalanceStr),
+            note: `${params.kind}: ${params.reason}`,
+            actorUserId: params.userId,
+            idempotencyKey: `${params.workspaceId}:khata_rev_${payment.id}_${crypto.randomUUID().slice(0, 8)}`,
+          },
+        });
+      }
+
+      const totalReversedNow = alreadyReversed.plus(revAmt);
+      const isFullyReversed = totalReversedNow.gte(originalAmt);
+
+      if (isFullyReversed && payment.corroboratedEvidenceId) {
+        await tx.paymentEvidenceRecord.update({
+          where: { id: payment.corroboratedEvidenceId },
+          data: {
+            allocatedAmount: { decrement: payment.amount },
+            remainingAmount: { increment: payment.amount },
+            matchedPaymentId: null,
+          },
+        });
+      }
 
       const updated = await tx.paymentRecord.update({
         where: { id: payment.id },
         data: {
-          evidenceStatus: 'REVERSED',
-          notes: `${payment.notes ? `${payment.notes}\n` : ''}[${params.kind}] ${params.reason}`,
+          evidenceStatus: isFullyReversed ? 'REVERSED' : 'PARTIALLY_REFUNDED',
+          allocatedAmount: new Prisma.Decimal(roundMoney(Decimal.max(0, new Decimal(payment.allocatedAmount.toString()).minus(revAmt)))),
+          notes: `${payment.notes ? `${payment.notes}\n` : ''}[${params.kind} ${roundMoney(revAmt)}] ${params.reason}`,
         },
       });
 
@@ -865,11 +1078,11 @@ export class FinanceService {
           action: `PAYMENT_${params.kind}`,
           resource: 'PaymentRecord',
           resourceId: payment.id,
-          details: { amount: roundMoney(revAmt), reason: params.reason },
+          details: { amount: roundMoney(revAmt), fullyReversed: isFullyReversed, reason: params.reason },
         },
       });
 
-      return { payment: updated, reversedAmount: roundMoney(revAmt), newCustomerBalance: roundMoney(nextBal) };
+      return { payment: updated, reversedAmount: roundMoney(revAmt), fullyReversed: isFullyReversed, newCustomerBalance: newBalanceStr };
     });
   }
 
@@ -894,7 +1107,7 @@ export class FinanceService {
   }
 
   // ============================================================================
-  // 3. Shaam Ka Hisab — Daily Cash Settlement (Zero Rider/Counter Double-Count)
+  // 3. Shaam Ka Hisab — Timezone-Aware, Zero Double-Count, Unique Active Closing
   // ============================================================================
 
   async recordCashMovement(params: {
@@ -910,17 +1123,33 @@ export class FinanceService {
   }) {
     const ws = await prisma.workspace.findUnique({ where: { id: params.workspaceId } });
     if (!ws) throw new NotFoundException('Workspace not found');
-    const amountStr = roundMoney(params.amount);
-    if (new Decimal(amountStr).lte(0)) throw new BadRequestException('Cash movement amount must be positive');
-    const idem = params.idempotencyKey?.trim() || `cash_${crypto.randomUUID()}`;
+    const amountDec = new Decimal(roundMoney(params.amount));
+    if (params.movementType !== 'ADJUSTMENT' && amountDec.lte(0)) {
+      throw new BadRequestException('Cash movement amount must be positive');
+    }
+    if (amountDec.eq(0)) throw new BadRequestException('Adjustment amount cannot be zero');
+
+    if (params.riderId) {
+      const r = await prisma.rider.findFirst({ where: { id: params.riderId, workspaceId: params.workspaceId } });
+      if (!r) throw new NotFoundException('Rider not found in workspace');
+    }
+    if (params.orderId) {
+      const o = await prisma.order.findFirst({ where: { id: params.orderId, workspaceId: params.workspaceId } });
+      if (!o) throw new NotFoundException('Order not found in workspace');
+    }
+
+    const idem = scopeIdempotencyKey(params.workspaceId, 'cash', params.idempotencyKey);
     const existing = await prisma.cashDrawerMovement.findUnique({ where: { idempotencyKey: idem } });
-    if (existing) return { movement: existing, idempotentReplay: true };
+    if (existing) {
+      if (existing.workspaceId !== params.workspaceId) throw new ConflictException('Idempotency key conflict');
+      return { movement: existing, idempotentReplay: true };
+    }
 
     const movement = await prisma.cashDrawerMovement.create({
       data: {
         workspaceId: params.workspaceId,
         movementType: params.movementType,
-        amount: new Prisma.Decimal(amountStr),
+        amount: new Prisma.Decimal(roundMoney(amountDec)),
         currency: (params.currency || ws.currency || 'PKR').toUpperCase(),
         riderId: params.riderId ?? null,
         orderId: params.orderId ?? null,
@@ -930,7 +1159,14 @@ export class FinanceService {
       },
     });
     await prisma.auditLog.create({
-      data: { workspaceId: params.workspaceId, userId: params.userId, action: `CASH_${params.movementType}`, resource: 'CashDrawerMovement', resourceId: movement.id, details: { amount: amountStr, note: params.note } },
+      data: {
+        workspaceId: params.workspaceId,
+        userId: params.userId,
+        action: `CASH_${params.movementType}`,
+        resource: 'CashDrawerMovement',
+        resourceId: movement.id,
+        details: { amount: roundMoney(amountDec), note: params.note },
+      },
     });
     return { movement, idempotentReplay: false };
   }
@@ -938,52 +1174,68 @@ export class FinanceService {
   async previewDailyCashSettlement(workspaceId: string, settlementDate?: string) {
     const ws = await prisma.workspace.findUnique({ where: { id: workspaceId } });
     if (!ws) throw new NotFoundException('Workspace not found');
-    const dateKey = settlementDate || new Date().toISOString().slice(0, 10);
-    const start = new Date(`${dateKey}T00:00:00.000Z`);
-    const end = new Date(`${dateKey}T23:59:59.999Z`);
+    const tz = ws.timezone || 'Asia/Karachi';
+    const { dateKey, startUtc, endUtc } = getWorkspaceDayBounds(tz, settlementDate);
 
     const [orders, movements, cashKhata, digitalPayments] = await Promise.all([
       prisma.order.findMany({
-        where: { workspaceId, updatedAt: { gte: start, lte: end }, status: { not: 'CANCELLED' } },
+        where: {
+          workspaceId,
+          currency: ws.currency,
+          status: { notIn: ['CANCELLED', 'RETURNED'] },
+          OR: [
+            { deliveredAt: { gte: startUtc, lte: endUtc } },
+            { deliveredAt: null, createdAt: { gte: startUtc, lte: endUtc } },
+          ],
+        },
         select: { id: true, orderNumber: true, riderId: true, cashCollected: true, digitalCollected: true },
       }),
       prisma.cashDrawerMovement.findMany({
-        where: { workspaceId, occurredAt: { gte: start, lte: end } },
+        where: { workspaceId, currency: ws.currency, occurredAt: { gte: startUtc, lte: endUtc } },
         orderBy: { occurredAt: 'asc' },
       }),
+      // Structured cash-only Khata collections (includes NULL notes cleanly, NEVER double-counts digital wallets!)
       prisma.khataTransaction.findMany({
         where: {
           workspaceId,
           type: 'PAYMENT_COLLECTION',
-          orderId: null, // Only standalone Khata cash collections (order cash already counted separately!)
-          createdAt: { gte: start, lte: end },
-          note: { not: { contains: 'BANK_TRANSFER' } },
+          orderId: null,
+          createdAt: { gte: startUtc, lte: endUtc },
+          OR: [
+            { paymentMethod: 'CASH' },
+            { paymentMethod: null, paymentRecordId: null },
+          ],
         },
       }),
       prisma.paymentRecord.findMany({
         where: {
           workspaceId,
+          currency: ws.currency,
           method: { not: 'CASH' },
           evidenceStatus: { in: ['BANK_EMAIL_CORROBORATED', 'MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED'] },
-          createdAt: { gte: start, lte: end },
+          createdAt: { gte: startUtc, lte: endUtc },
         },
+        include: { allocations: true },
       }),
     ]);
 
-    // STRICT ANTI-DOUBLE-COUNTING:
-    // - Counter cash sales = cashCollected on orders with NO rider assigned
-    // - Rider cash collected = cashCollected on orders WITH a rider assigned (stays in rider's hand until RIDER_HANDOVER!)
-    // - Rider cash handed over = explicit RIDER_HANDOVER CashDrawerMovement entries!
     let counterCashSales = new Decimal(0);
     let riderCashCollected = new Decimal(0);
     let digitalTotal = new Decimal(0);
+    const countedOrderIds = new Set<string>();
     for (const o of orders) {
+      countedOrderIds.add(o.id);
       if (o.riderId) riderCashCollected = riderCashCollected.plus(o.cashCollected.toString());
       else counterCashSales = counterCashSales.plus(o.cashCollected.toString());
       digitalTotal = digitalTotal.plus(o.digitalCollected.toString());
     }
     for (const dp of digitalPayments) {
-      if (!dp.orderId) digitalTotal = digitalTotal.plus(dp.amount.toString());
+      const alreadyCountedViaOrder =
+        (dp.orderId && countedOrderIds.has(dp.orderId)) ||
+        dp.allocations.some((a) => a.orderId && countedOrderIds.has(a.orderId));
+      if (!alreadyCountedViaOrder) {
+        digitalTotal = digitalTotal.plus(dp.amount.toString());
+      }
     }
 
     let openingCash = new Decimal(0);
@@ -991,6 +1243,7 @@ export class FinanceService {
     let cashExpenses = new Decimal(0);
     let cashRefunds = new Decimal(0);
     let cashWithdrawals = new Decimal(0);
+    let cashAdjustments = new Decimal(0);
 
     for (const m of movements) {
       const amt = new Decimal(m.amount.toString());
@@ -999,6 +1252,7 @@ export class FinanceService {
       else if (m.movementType === 'EXPENSE') cashExpenses = cashExpenses.plus(amt);
       else if (m.movementType === 'REFUND_CASH') cashRefunds = cashRefunds.plus(amt);
       else if (m.movementType === 'WITHDRAWAL') cashWithdrawals = cashWithdrawals.plus(amt);
+      else if (m.movementType === 'ADJUSTMENT') cashAdjustments = cashAdjustments.plus(amt);
     }
 
     let cashCollections = new Decimal(0);
@@ -1006,8 +1260,10 @@ export class FinanceService {
       cashCollections = cashCollections.plus(new Decimal(k.amount.toString()).abs());
     }
 
+    // Apply signed adjustments cleanly onto opening/expected drawer
+    const effectiveOpening = openingCash.plus(cashAdjustments);
     const preview = calculateDailyCashSettlement({
-      openingCash: roundMoney(openingCash),
+      openingCash: roundMoney(effectiveOpening),
       counterCashSales: roundMoney(counterCashSales),
       cashCollections: roundMoney(cashCollections),
       riderCashCollected: roundMoney(riderCashCollected),
@@ -1021,8 +1277,10 @@ export class FinanceService {
 
     return {
       settlementDate: dateKey,
+      timezone: tz,
       currency: ws.currency,
       openingCash: roundMoney(openingCash),
+      cashAdjustments: roundMoney(cashAdjustments),
       counterCashSales: roundMoney(counterCashSales),
       cashCollections: roundMoney(cashCollections),
       riderCashCollected: roundMoney(riderCashCollected),
@@ -1048,9 +1306,10 @@ export class FinanceService {
   }) {
     const preview = await this.previewDailyCashSettlement(params.workspaceId, params.settlementDate);
     const openingCash = params.openingCashOverride !== undefined ? roundMoney(params.openingCashOverride) : preview.openingCash;
+    const effectiveOpening = roundMoney(new Decimal(openingCash).plus(preview.cashAdjustments));
 
     const calc = calculateDailyCashSettlement({
-      openingCash,
+      openingCash: effectiveOpening,
       counterCashSales: preview.counterCashSales,
       cashCollections: preview.cashCollections,
       riderCashCollected: preview.riderCashCollected,
@@ -1063,12 +1322,29 @@ export class FinanceService {
     });
 
     const record = await prisma.$transaction(async (tx) => {
+      const activeExisting = await tx.dailyCashSettlement.findFirst({
+        where: { workspaceId: params.workspaceId, settlementDate: preview.settlementDate, status: 'CLOSED' },
+      });
+
+      if (activeExisting && !params.correctionOfId) {
+        throw new ConflictException(
+          `Daily cash settlement for ${preview.settlementDate} is already CLOSED (${activeExisting.id}). Pass correctionOfId to post an audited correction.`,
+        );
+      }
+
       if (params.correctionOfId) {
-        await tx.dailyCashSettlement.updateMany({
-          where: { id: params.correctionOfId, workspaceId: params.workspaceId },
+        const target = await tx.dailyCashSettlement.findFirst({
+          where: { id: params.correctionOfId, workspaceId: params.workspaceId, settlementDate: preview.settlementDate, status: 'CLOSED' },
+        });
+        if (!target) {
+          throw new NotFoundException('Valid CLOSED settlement for this date not found for correction');
+        }
+        await tx.dailyCashSettlement.update({
+          where: { id: target.id },
           data: { status: 'CORRECTED' },
         });
       }
+
       const created = await tx.dailyCashSettlement.create({
         data: {
           workspaceId: params.workspaceId,
@@ -1088,6 +1364,8 @@ export class FinanceService {
           varianceAmount: new Prisma.Decimal(calc.varianceAmount),
           varianceStatus: calc.varianceStatus,
           breakdownJson: {
+            timezone: preview.timezone,
+            cashAdjustments: preview.cashAdjustments,
             riderCashPendingHandover: calc.riderCashPendingHandover,
             movementCount: preview.movements.length,
           },
@@ -1101,7 +1379,7 @@ export class FinanceService {
         data: {
           workspaceId: params.workspaceId,
           userId: params.userId,
-          action: 'DAILY_CASH_SETTLEMENT_CLOSED',
+          action: params.correctionOfId ? 'DAILY_CASH_SETTLEMENT_CORRECTED' : 'DAILY_CASH_SETTLEMENT_CLOSED',
           resource: 'DailyCashSettlement',
           resourceId: created.id,
           details: {
@@ -1150,18 +1428,18 @@ export class FinanceService {
   }
 
   // ============================================================================
-  // 4. Supplier Intelligence, Immutable Supplier Ledger & Margin Guard
+  // 4. Supplier Intelligence, Duplicate Invoice Guard, Reversals & Margin Guard
   // ============================================================================
 
   async listSuppliers(workspaceId: string) {
     const suppliers = await prisma.supplier.findMany({
       where: { workspaceId, active: true },
       include: {
-        entries: { orderBy: { createdAt: 'desc' }, take: 5 },
+        entries: { orderBy: { createdAt: 'desc' }, take: 8 },
       },
       orderBy: { payableBalance: 'desc' },
+      take: 200,
     });
-    // Group payables cleanly by currency (NEVER combine incompatible currencies!)
     const payablesByCurrency: Record<string, string> = {};
     for (const s of suppliers) {
       const prev = new Decimal(payablesByCurrency[s.currency] ?? '0');
@@ -1207,31 +1485,65 @@ export class FinanceService {
     currency?: string;
     invoiceNumber?: string;
     dueDate?: string;
+    proofStorageKey?: string;
+    ocrExtractedJson?: Record<string, unknown>;
     items?: Array<{ rateListItemId?: string; name: string; quantity: number; unitCost: number }>;
     note?: string;
     idempotencyKey?: string;
   }) {
-    const supplier = await prisma.supplier.findFirst({ where: { id: params.supplierId, workspaceId: params.workspaceId } });
-    if (!supplier) throw new NotFoundException('Supplier not found in workspace');
-    const entryCurrency = (params.currency || supplier.currency).toUpperCase();
-    if (entryCurrency !== supplier.currency) {
-      throw new BadRequestException(
-        `Currency mismatch: supplier account is in ${supplier.currency}, cannot mix ${entryCurrency} balance.`,
-      );
+    if (params.proofStorageKey && !params.proofStorageKey.startsWith(`${params.workspaceId}/`)) {
+      throw new ForbiddenException('Invalid supplier proof storage key');
     }
 
-    const idem = params.idempotencyKey?.trim() || `sup_${crypto.randomUUID()}`;
+    const idem = scopeIdempotencyKey(params.workspaceId, 'sup', params.idempotencyKey);
     const existing = await prisma.supplierLedgerEntry.findUnique({ where: { idempotencyKey: idem } });
-    if (existing) return { entry: existing, idempotentReplay: true };
-
-    const rawAmt = new Decimal(roundMoney(params.amount)).abs();
-    if (rawAmt.lte(0)) throw new BadRequestException('Amount must be positive');
-    const signedDelta =
-      params.entryType === 'PAYMENT' || params.entryType === 'RETURN_CREDIT' ? rawAmt.neg() : rawAmt;
+    if (existing) {
+      if (existing.workspaceId !== params.workspaceId) throw new ConflictException('Idempotency key conflict');
+      return { entry: existing, idempotentReplay: true };
+    }
 
     return prisma.$transaction(async (tx) => {
-      const fresh = await tx.supplier.findUniqueOrThrow({ where: { id: supplier.id } });
-      const nextBal = new Decimal(fresh.payableBalance.toString()).plus(signedDelta);
+      await tx.$queryRaw`SELECT id FROM "Supplier" WHERE id = ${params.supplierId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
+      const supplier = await tx.supplier.findFirst({ where: { id: params.supplierId, workspaceId: params.workspaceId } });
+      if (!supplier) throw new NotFoundException('Supplier not found in workspace');
+
+      const entryCurrency = (params.currency || supplier.currency).toUpperCase();
+      if (entryCurrency !== supplier.currency) {
+        throw new BadRequestException(
+          `Currency mismatch: supplier account is in ${supplier.currency}, cannot mix ${entryCurrency} balance.`,
+        );
+      }
+
+      const cleanInvNum = params.invoiceNumber?.trim() || null;
+      if (params.entryType === 'INVOICE' && cleanInvNum) {
+        const dupInv = await tx.supplierLedgerEntry.findFirst({
+          where: {
+            workspaceId: params.workspaceId,
+            supplierId: supplier.id,
+            entryType: 'INVOICE',
+            status: 'POSTED',
+            invoiceNumber: cleanInvNum,
+          },
+        });
+        if (dupInv) {
+          throw new ConflictException(`Duplicate supplier invoice number "${cleanInvNum}" already posted for ${supplier.name}`);
+        }
+      }
+
+      const parsedAmt = new Decimal(roundMoney(params.amount));
+      if (parsedAmt.eq(0)) throw new BadRequestException('Amount cannot be zero');
+      if (params.entryType !== 'ADJUSTMENT' && params.entryType !== 'REVERSAL' && parsedAmt.lt(0)) {
+        throw new BadRequestException(`Amount for ${params.entryType} must be positive`);
+      }
+
+      const signedDelta =
+        params.entryType === 'PAYMENT' || params.entryType === 'RETURN_CREDIT'
+          ? parsedAmt.abs().neg()
+          : params.entryType === 'ADJUSTMENT' || params.entryType === 'REVERSAL'
+            ? parsedAmt
+            : parsedAmt.abs();
+
+      const nextBal = new Decimal(supplier.payableBalance.toString()).plus(signedDelta);
 
       const entry = await tx.supplierLedgerEntry.create({
         data: {
@@ -1241,8 +1553,10 @@ export class FinanceService {
           amount: new Prisma.Decimal(roundMoney(signedDelta)),
           balanceAfter: new Prisma.Decimal(roundMoney(nextBal)),
           currency: supplier.currency,
-          invoiceNumber: params.invoiceNumber ?? null,
+          invoiceNumber: cleanInvNum,
           dueDate: params.dueDate ? new Date(params.dueDate) : null,
+          proofStorageKey: params.proofStorageKey ?? null,
+          ocrExtractedJson: params.ocrExtractedJson ? (params.ocrExtractedJson as Prisma.InputJsonValue) : undefined,
           itemsJson: params.items ? (params.items as unknown as Prisma.InputJsonValue) : undefined,
           idempotencyKey: idem,
           actorUserId: params.userId,
@@ -1255,9 +1569,6 @@ export class FinanceService {
         data: { payableBalance: new Prisma.Decimal(roundMoney(nextBal)) },
       });
 
-      // If supplier invoice includes items mapped to RateListItem:
-      // 1. Update costPrice (NEVER silently change selling unitPrice!)
-      // 2. Increase stockQty via immutable StockMovement!
       const marginAlerts: Array<{
         rateListItemId: string;
         name: string;
@@ -1267,55 +1578,83 @@ export class FinanceService {
         suggestedSellingPrice: string;
       }> = [];
 
-      if (params.entryType === 'INVOICE' && params.items?.length) {
-        for (const it of params.items) {
+      if ((params.entryType === 'INVOICE' || params.entryType === 'RETURN_CREDIT') && params.items?.length) {
+        const sortedItems = [...params.items].sort((a, b) => (a.rateListItemId ?? '').localeCompare(b.rateListItemId ?? ''));
+        for (let idx = 0; idx < sortedItems.length; idx++) {
+          const it = sortedItems[idx]!;
           if (!it.rateListItemId) continue;
+          await tx.$queryRaw`SELECT id FROM "RateListItem" WHERE id = ${it.rateListItemId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
           const rli = await tx.rateListItem.findFirst({
             where: { id: it.rateListItemId, workspaceId: params.workspaceId },
           });
           if (!rli) continue;
-          const newCost = roundMoney(it.unitCost);
           const qtyDec = new Decimal(it.quantity);
-          const nextStock = new Decimal(rli.stockQty.toString()).plus(qtyDec);
+          if (qtyDec.lte(0)) continue;
 
-          await tx.rateListItem.update({
-            where: { id: rli.id },
-            data: {
-              costPrice: new Prisma.Decimal(newCost),
-              stockQty: new Prisma.Decimal(nextStock.toFixed(3)),
-            },
-          });
+          if (params.entryType === 'INVOICE') {
+            const newCost = roundMoney(it.unitCost);
+            const nextStock = new Decimal(rli.stockQty.toString()).plus(qtyDec);
+            await tx.rateListItem.update({
+              where: { id: rli.id },
+              data: {
+                costPrice: new Prisma.Decimal(newCost),
+                stockQty: new Prisma.Decimal(nextStock.toFixed(3)),
+              },
+            });
+            await tx.stockMovement.create({
+              data: {
+                workspaceId: params.workspaceId,
+                rateListItemId: rli.id,
+                movementType: 'SUPPLIER_PURCHASE',
+                quantityDelta: new Prisma.Decimal(qtyDec.toFixed(3)),
+                reservedDelta: new Prisma.Decimal('0.000'),
+                stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+                unitCost: new Prisma.Decimal(newCost),
+                referenceType: 'SupplierLedgerEntry',
+                referenceId: entry.id,
+                note: `Supplier invoice ${cleanInvNum ?? entry.id.slice(-6)}`,
+                actorUserId: params.userId,
+                idempotencyKey: `${params.workspaceId}:sm_sup_${entry.id}_${rli.id}_${idx}`,
+              },
+            });
 
-          await tx.stockMovement.create({
-            data: {
-              workspaceId: params.workspaceId,
-              rateListItemId: rli.id,
-              movementType: 'SUPPLIER_PURCHASE',
-              quantityDelta: new Prisma.Decimal(qtyDec.toFixed(3)),
-              reservedDelta: new Prisma.Decimal('0.000'),
-              stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
-              unitCost: new Prisma.Decimal(newCost),
-              referenceType: 'SupplierLedgerEntry',
-              referenceId: entry.id,
-              note: `Supplier invoice ${params.invoiceNumber ?? entry.id.slice(-6)}`,
-              actorUserId: params.userId,
-              idempotencyKey: `sm_sup_${entry.id}_${rli.id}`,
-            },
-          });
-
-          const margin = calculateGrossMargin({
-            costPrice: newCost,
-            sellingPrice: rli.unitPrice.toString(),
-            minMarginPct: rli.minMarginPct.toString(),
-          });
-          if (margin.belowThreshold) {
-            marginAlerts.push({
-              rateListItemId: rli.id,
-              name: rli.name,
+            const margin = calculateGrossMargin({
               costPrice: newCost,
-              sellingPrice: roundMoney(rli.unitPrice.toString()),
-              grossMarginPct: margin.grossMarginPct,
-              suggestedSellingPrice: margin.suggestedSellingPrice,
+              sellingPrice: rli.unitPrice.toString(),
+              minMarginPct: rli.minMarginPct.toString(),
+            });
+            if (margin.belowThreshold) {
+              marginAlerts.push({
+                rateListItemId: rli.id,
+                name: rli.name,
+                costPrice: newCost,
+                sellingPrice: roundMoney(rli.unitPrice.toString()),
+                grossMarginPct: margin.grossMarginPct,
+                suggestedSellingPrice: margin.suggestedSellingPrice,
+              });
+            }
+          } else {
+            // RETURN_CREDIT decrements stock cleanly via SUPPLIER_RETURN!
+            const curStock = new Decimal(rli.stockQty.toString());
+            const nextStock = Decimal.max(0, curStock.minus(qtyDec));
+            await tx.rateListItem.update({
+              where: { id: rli.id },
+              data: { stockQty: new Prisma.Decimal(nextStock.toFixed(3)) },
+            });
+            await tx.stockMovement.create({
+              data: {
+                workspaceId: params.workspaceId,
+                rateListItemId: rli.id,
+                movementType: 'SUPPLIER_RETURN',
+                quantityDelta: new Prisma.Decimal(qtyDec.neg().toFixed(3)),
+                reservedDelta: new Prisma.Decimal('0.000'),
+                stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+                referenceType: 'SupplierLedgerEntry',
+                referenceId: entry.id,
+                note: `Supplier return credit ${entry.id.slice(-6)}`,
+                actorUserId: params.userId,
+                idempotencyKey: `${params.workspaceId}:sm_supret_${entry.id}_${rli.id}_${idx}`,
+              },
             });
           }
         }
@@ -1336,9 +1675,96 @@ export class FinanceService {
     });
   }
 
+  async reverseSupplierEntry(params: {
+    workspaceId: string;
+    userId: string;
+    supplierId: string;
+    entryId: string;
+    reason: string;
+  }) {
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Supplier" WHERE id = ${params.supplierId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
+      const orig = await tx.supplierLedgerEntry.findFirst({
+        where: { id: params.entryId, supplierId: params.supplierId, workspaceId: params.workspaceId },
+      });
+      if (!orig) throw new NotFoundException('Supplier ledger entry not found');
+      if (orig.status === 'REVERSED') throw new ConflictException('Supplier ledger entry is already reversed');
+
+      const supplier = await tx.supplier.findUniqueOrThrow({ where: { id: params.supplierId } });
+      const reverseDelta = new Decimal(orig.amount.toString()).neg();
+      const nextBal = new Decimal(supplier.payableBalance.toString()).plus(reverseDelta);
+
+      await tx.supplierLedgerEntry.update({ where: { id: orig.id }, data: { status: 'REVERSED' } });
+      const reversal = await tx.supplierLedgerEntry.create({
+        data: {
+          workspaceId: params.workspaceId,
+          supplierId: supplier.id,
+          entryType: 'REVERSAL',
+          amount: new Prisma.Decimal(roundMoney(reverseDelta)),
+          balanceAfter: new Prisma.Decimal(roundMoney(nextBal)),
+          currency: supplier.currency,
+          note: `Reversal of ${orig.entryType} ${orig.invoiceNumber ?? orig.id.slice(-6)}: ${params.reason}`,
+          idempotencyKey: `${params.workspaceId}:sup_rev_${orig.id}`,
+          actorUserId: params.userId,
+        },
+      });
+      await tx.supplier.update({
+        where: { id: supplier.id },
+        data: { payableBalance: new Prisma.Decimal(roundMoney(nextBal)) },
+      });
+
+      // Reverse stock if original was INVOICE with mapped items
+      if (orig.entryType === 'INVOICE' && Array.isArray(orig.itemsJson)) {
+        const items = orig.itemsJson as Array<{ rateListItemId?: string; quantity?: number }>;
+        for (let idx = 0; idx < items.length; idx++) {
+          const it = items[idx]!;
+          if (!it.rateListItemId || !it.quantity) continue;
+          await tx.$queryRaw`SELECT id FROM "RateListItem" WHERE id = ${it.rateListItemId} AND "workspaceId" = ${params.workspaceId} FOR UPDATE`;
+          const rli = await tx.rateListItem.findFirst({ where: { id: it.rateListItemId, workspaceId: params.workspaceId } });
+          if (!rli) continue;
+          const q = new Decimal(it.quantity);
+          const nextStock = Decimal.max(0, new Decimal(rli.stockQty.toString()).minus(q));
+          await tx.rateListItem.update({
+            where: { id: rli.id },
+            data: { stockQty: new Prisma.Decimal(nextStock.toFixed(3)) },
+          });
+          await tx.stockMovement.create({
+            data: {
+              workspaceId: params.workspaceId,
+              rateListItemId: rli.id,
+              movementType: 'ADJUSTMENT',
+              quantityDelta: new Prisma.Decimal(q.neg().toFixed(3)),
+              reservedDelta: new Prisma.Decimal('0.000'),
+              stockAfter: new Prisma.Decimal(nextStock.toFixed(3)),
+              referenceType: 'SupplierLedgerEntry',
+              referenceId: reversal.id,
+              note: `Reversed supplier invoice ${orig.invoiceNumber ?? orig.id.slice(-6)}`,
+              actorUserId: params.userId,
+              idempotencyKey: `${params.workspaceId}:sm_suprev_${reversal.id}_${rli.id}_${idx}`,
+            },
+          });
+        }
+      }
+
+      await tx.auditLog.create({
+        data: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          action: 'SUPPLIER_ENTRY_REVERSED',
+          resource: 'SupplierLedgerEntry',
+          resourceId: reversal.id,
+          details: { reversedEntryId: orig.id, reason: params.reason, payableBalanceAfter: roundMoney(nextBal) },
+        },
+      });
+
+      return { reversal, payableBalanceAfter: roundMoney(nextBal) };
+    });
+  }
+
   async getMarginAlerts(workspaceId: string) {
     const items = await prisma.rateListItem.findMany({
       where: { workspaceId, active: true, costPrice: { not: null } },
+      take: 250,
     });
     const alerts = [];
     for (const item of items) {

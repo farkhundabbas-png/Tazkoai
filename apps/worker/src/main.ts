@@ -63,7 +63,8 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
 
   try {
     const payload = (claimed.payload ?? {}) as Record<string, unknown>;
-    const workspaceId = String(payload.workspaceId ?? claimed.workspaceId ?? '');
+    // CRITICAL TENANT ISOLATION: ALWAYS trust the DB column `claimed.workspaceId`, NEVER attacker-controlled payload.workspaceId!
+    const workspaceId = claimed.workspaceId ?? '';
 
     if (workspaceId) {
       const ws = await prisma.workspace.findUnique({ where: { id: workspaceId } });
@@ -147,7 +148,13 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
       } else if (claimed.jobType === 'SUPPLIER_DUE_REMINDER') {
         const soon = new Date(Date.now() + 48 * 3600 * 1000);
         const dueEntries = await prisma.supplierLedgerEntry.findMany({
-          where: { workspaceId, entryType: 'INVOICE', status: 'POSTED', dueDate: { lte: soon } },
+          where: {
+            workspaceId,
+            entryType: 'INVOICE',
+            status: 'POSTED',
+            dueDate: { lte: soon },
+            supplier: { payableBalance: { gt: 0 } },
+          },
           include: { supplier: { select: { name: true, currency: true, payableBalance: true } } },
           take: 10,
         });
@@ -218,17 +225,31 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
           });
         }
       } else if (claimed.jobType === 'SCHEDULED_COMM_DISPATCH') {
-        // STRICT APPROVAL & VERSION INTEGRITY CHECK BEFORE DISPATCH!
+        // STRICT APPROVAL, EXPIRY, FIREWALL & VERSION INTEGRITY CHECK BEFORE DISPATCH!
         const actionId = String(payload.actionId ?? '');
         const expectedVersion = Number(payload.expectedVersion ?? 0);
         const action = await prisma.communicationActionItem.findFirst({ where: { id: actionId, workspaceId } });
-        if (!action || action.status !== 'APPROVED' || (expectedVersion > 0 && action.version !== expectedVersion)) {
+        const expired = Boolean(action?.expiresAt && action.expiresAt.getTime() < Date.now());
+        const linkedConv = action?.sourceConversationId
+          ? await prisma.conversation.findFirst({ where: { id: action.sourceConversationId, workspaceId }, select: { aiFirewallLocked: true } })
+          : null;
+        if (
+          !action ||
+          action.status !== 'APPROVED' ||
+          expired ||
+          linkedConv?.aiFirewallLocked ||
+          (expectedVersion > 0 && action.version !== expectedVersion)
+        ) {
           await prisma.backgroundJob.update({
             where: { id: claimed.id },
             data: {
               status: 'COMPLETED',
               completedAt: new Date(),
-              lastError: 'Blocked: approval missing, revoked, or draft version changed since scheduling',
+              lastError: expired
+                ? 'Blocked: scheduled communication approval expired'
+                : linkedConv?.aiFirewallLocked
+                  ? 'Blocked: conversation AI Firewall locked'
+                  : 'Blocked: approval missing, revoked, or draft version changed since scheduling',
             },
           });
           return true;

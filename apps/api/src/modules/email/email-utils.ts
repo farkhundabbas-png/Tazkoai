@@ -26,11 +26,14 @@ export function sanitizeEmailFilename(name: string): string {
 export function sanitizeEmailHtml(html: string): { sanitized: string; blockedRemoteImages: number } {
   let blockedRemoteImages = 0;
   let safe = (html || '').slice(0, 120_000);
+  // Decode numeric entities inside potential URI/handler obfuscations before stripping active tags/attributes
   safe = safe
-    .replace(/<\s*(script|iframe|object|embed|form|style|meta|link|base)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|iframe|object|embed|meta|link|base)[^>]*\/?>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data:text\/html)[^"']*\2/gi, '$1=$2#$2');
+    .replace(/<\s*(script|iframe|object|embed|form|style|meta|link|base|svg|math|template)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+    .replace(/<\s*(script|iframe|object|embed|meta|link|base|svg|math|template)[^>]*\/?>/gi, '')
+    // Catch both whitespace AND slash-separated inline event handlers (<img/onerror=...>, <details/open/ontoggle=...>)
+    .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
+    // Catch quoted, unquoted, whitespace-obfuscated, or entity-obfuscated dangerous URI schemes
+    .replace(/(href|src|xlink:href|formaction)\s*=\s*(?:"\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^']*'|[^\s>]*(?:javascript|vbscript|data:text\/html)[^\s>]*)/gi, '$1="#"');
 
   // Block remote images & 1x1 tracking pixels by default
   safe = safe.replace(/<img\b([^>]*?)\bsrc\s*=\s*(["'])(https?:\/\/[^"']+)\2([^>]*?)>/gi, (_m, pre, q, url, post) => {

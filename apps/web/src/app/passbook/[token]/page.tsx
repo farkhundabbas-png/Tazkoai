@@ -129,7 +129,14 @@ export default function PublicPassbookPage() {
                   <span>{data.currency} {data.scopedOrder.grandTotal}</span>
                 </div>
                 {data.scopedOrder.proofPhotoUrl && (
-                  <div className="text-[11px] text-emerald-700 font-semibold">📸 Delivery proof recorded</div>
+                  <div className="space-y-1 pt-1">
+                    <div className="text-[11px] text-emerald-700 font-semibold">📸 Delivery proof recorded</div>
+                    <img
+                      src={`${API_URL}${data.scopedOrder.proofPhotoUrl}`}
+                      alt={`Delivery proof for ${data.scopedOrder.orderNumber}`}
+                      className="w-full max-h-48 object-cover rounded-xl border border-slate-200"
+                    />
+                  </div>
                 )}
               </div>
             )}
@@ -159,33 +166,40 @@ export default function PublicPassbookPage() {
               </div>
             )}
 
-            <div className="space-y-2 pt-1">
-              <textarea
-                rows={2}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Optional note or dispute reason..."
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => void respond('CONFIRM')}
-                  className="py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-sm hover:bg-emerald-700 disabled:opacity-50"
-                >
-                  ✓ Confirm (Theek Hai)
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => void respond('DISPUTE')}
-                  className="py-2.5 rounded-xl bg-rose-600 text-white font-bold text-sm hover:bg-rose-700 disabled:opacity-50"
-                >
-                  ⚠️ Dispute (Aitraz)
-                </button>
+            {['CONFIRMED', 'DISPUTED', 'REVOKED'].includes(data.status) ? (
+              <div className="p-3 rounded-xl bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700">
+                This passbook entry is finalized as <strong>{data.status}</strong>.
+                {data.resolutionNote ? ` Note: ${data.resolutionNote}` : ''}
               </div>
-            </div>
+            ) : (
+              <div className="space-y-2 pt-1">
+                <textarea
+                  rows={2}
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  placeholder="Optional note or dispute reason..."
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void respond('CONFIRM')}
+                    className="py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-sm hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    ✓ Confirm (Theek Hai)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void respond('DISPUTE')}
+                    className="py-2.5 rounded-xl bg-rose-600 text-white font-bold text-sm hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    ⚠️ Dispute (Aitraz)
+                  </button>
+                </div>
+              </div>
+            )}
 
             <p className="text-[10px] text-slate-500 leading-relaxed">{data.notice}</p>
           </>
