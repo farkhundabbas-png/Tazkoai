@@ -661,7 +661,9 @@ describe.skipIf(!runIntegration)('TAZKO Next-Gen Major Release Suite (Real Postg
       payload: { jobType: 'LOW_STOCK_ALERT', idempotencyKey: `ls_${Date.now()}` },
     });
     expect(jobRes.statusCode).toBe(201);
-    await processNextJob();
+    while (await processNextJob(wsAId)) {
+      // drain workspace-scoped queued jobs cleanly even when sibling suites enqueue jobs in parallel
+    }
     const lowStockNotif = await prisma.notification.findFirst({
       where: { workspaceId: wsAId, title: { contains: 'Low Stock Alert' } },
     });
@@ -691,7 +693,9 @@ describe.skipIf(!runIntegration)('TAZKO Next-Gen Major Release Suite (Real Postg
         idempotencyKey: `sc_${Date.now()}`,
       },
     });
-    await processNextJob();
+    while (await processNextJob(wsAId)) {
+      // drain workspace-scoped queued jobs cleanly
+    }
     const finishedSched = await prisma.backgroundJob.findUnique({ where: { id: schedJob.json().job.id } });
     expect(finishedSched?.lastError).toContain('Blocked');
   });

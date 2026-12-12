@@ -34,15 +34,23 @@ export async function recoverStaleJobs(): Promise<number> {
   return res.count;
 }
 
-export async function processNextJob(): Promise<boolean> {
+export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean> {
   const claimed = await prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "BackgroundJob"
-      WHERE status = 'QUEUED' AND "runAfter" <= NOW()
-      ORDER BY "createdAt" ASC
-      LIMIT 1
-      FOR UPDATE SKIP LOCKED
-    `;
+    const rows = onlyWorkspaceId
+      ? await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "BackgroundJob"
+          WHERE status = 'QUEUED' AND "runAfter" <= NOW() AND "workspaceId" = ${onlyWorkspaceId}
+          ORDER BY "createdAt" ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        `
+      : await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "BackgroundJob"
+          WHERE status = 'QUEUED' AND "runAfter" <= NOW()
+          ORDER BY "createdAt" ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        `;
     const first = rows[0];
     if (!first) return null;
     return tx.backgroundJob.update({
