@@ -1,23 +1,33 @@
-# TAZKO AI — Release Status (Post-Execution State Sync, Canonical Communication History & Web Recovery)
+# TAZKO AI — Next-Gen Unified Major Release Status
 
 - **Remote Repository:** https://github.com/farkhundabbas-png/Tazkoai
 - **Active Branch:** `develop/tazko-production`
 - **Protected Baseline (`main`):** Untouched at `c852c4ffd34f56bcb5ba386e21618a66a27336e0`
 - **Preserved Prototype:** `prototype/`
 - **Preserved Original Repos:** `C:\Users\abnaqvi\AI-VOICE` & `C:\Users\abnaqvi\AI-VOICE-MOBILE` (100% unmodified)
-- **Release Stage:** **Post-Execution State Synchronization, Canonical Execution History Projection & Platform Briefing Parity Complete** (`43/43` Vitest + `4/4` Playwright E2E + Live Azure OpenAI `gpt-5.6-luna` Verified)
+- **Release Stage:** **Next-Gen Unified Major Release (All 15 Feature Groups Integrated)** — `46/46` Vitest + `5/5` Playwright E2E + Live Azure OpenAI (`gpt-5.6-luna`) Verified
 - **Last Updated:** 2026-12-12
 
 ## Active Running Local Preview Services
 - **Web App (Next.js 15 + PWA):** http://localhost:3000 (Login: http://localhost:3000/login — `owner@tazko.demo` / `TazkoDemo!2026`)
+- **Public Shop Ordering Link:** http://localhost:3000/shop/tazko-retail-demo
 - **REST API (NestJS + Fastify):** http://localhost:4000 (Health: http://localhost:4000/health | Docs: http://localhost:4000/docs)
 - **PostgreSQL 17.4 (UTF-8, persistent `.tazko-pgdata`):** `127.0.0.1:5432`
-- **Unified Background Worker:** Running (`FOR UPDATE SKIP LOCKED` PostgreSQL queue)
+- **Unified Background Worker:** Running (`FOR UPDATE SKIP LOCKED` PostgreSQL queue with Next-Gen automations)
 
-## Key Improvements Completed in This Round
-1. **Canonical Execution-History Projection (Zero Fake `SENT` Rows):** `getConversationDirectionalView()`, `getOverallBriefing()`, `getProcessedExecutionsToday()`, and `GET /conversations/:conversationId` now project durable `CommunicationActionItem` executions (`SENT`, `SANDBOX_SIMULATED`, `FAILED`) alongside `Message` rows across all channels (WhatsApp, Telegram, Email, Messenger, Instagram, SMS, Webchat). Sandbox executions remain strictly `SANDBOX_SIMULATED` (`externallyDelivered: false`, 0 fake `Message.OUTBOUND` rows) while remaining immediately retrievable after voice or visual execution and across session restarts.
-2. **Atomic Post-Execution State Synchronization:** `executeActionItem()` wraps execution persistence, `conversation.unreadCount: 0`, and `AuditLog` writes inside `prisma.$transaction(...)`. Voice and visual Approve & Send immediately sync `nextMemory`, render `SANDBOX SIMULATED` / `SENT` cards, invalidate React Query caches (`conversations`, `conversation`, `briefing`, `today`, `comm-actions`, `voice-caps`), and clear repetitive `"reply tayar karo"` suggestions when `hasSimulatedReplyAfterIncoming` or `hasLiveReplyAfterIncoming` is true (preserving `realExternalReplyStillOutstanding` honesty).
-3. **Complete Platform Coverage Briefing & Natural Roman Urdu Speech:** `get_overall_briefing` now reports all channels including **Telegram** (`Connected`, `Test/Demo Mode`, `Not Connected`, `Sync Failed`, `Restricted`), separates incoming/outgoing/simulated/failed counts, speaks natural Roman Urdu without `"1 today / 16 last 7d"` shorthand, and removes redundant `WHATSAPP · WHATSAPP` badges.
-4. **Unified Inbox Durable History Rendering:** `InboxView.tsx` now displays durable `SANDBOX_SIMULATED`, `FAILED`, and unsent draft execution records directly inside the conversation timeline.
-5. **Web Client-Side Recovery & Safe Service Worker (`sw.js` v2):** Fixed `public/sw.js` so it never intercepts HTML or Next.js chunk URLs (and never passes `undefined` to `event.respondWith`), and added `app/error.tsx` + `app/global-error.tsx` with one-shot stale-chunk auto-reload recovery.
-6. **Mandatory End-to-End Regression Suite (Scenarios A–F):** Verified `43/43` Vitest unit + PostgreSQL integration tests and `4/4` Playwright E2E scenarios, plus live `azure_openai / gpt-5.6-luna` reproduction against `http://localhost:4000`.
+## 15 Feature Groups Implemented & Verified
+1. **Dukan Foundation & Anti-Bloat UX:** Strictly 5 primary Dukan tabs (`Aaj`, `Messages`, `Bills & Rider`, `Khata`, `Dukan`), mobile 5-tab bottom nav, localized copy dictionary (`dukanCopy.ts`), max-2 proactive cards on `Aaj`, persistent `Bol Kar Kaam Karo`, read-aloud summaries, 375px mobile, RTL & dark mode.
+2. **TAZKO AI Soundbox:** Committed-event Socket.IO broadcast + Web Audio API chimes + SpeechSynthesis fallback, BroadcastChannel + localStorage multi-tab deduplication, quiet hours, volume/silent controls, and counter-privacy defaults ON (`hideRevenuePublic`, `hideCustomerNamePublic`, `hideAmountPublic`).
+3. **Four-Layer Payment Proof Verification Shield:** SHA-256 + 64-bit perceptual duplicate detection, business/partial-payment validation, editing-tool EXIF/XMP indicators (never definitive fraud claims), and independent trusted bank/wallet email corroboration with spoofed-sender detection and strict non-promotion (never promotes email corroboration to `PROVIDER_VERIFIED`).
+4. **Mutual Trust Ledger:** Entry-scoped opaque hashed customer Passbook links (`/passbook/[token]`), Confirm/Dispute without mutating Khata balances, expiry/revocation enforcement, shopkeeper dispute notifications & resolution.
+5. **Chat-to-Ledger Negotiation Sync:** Extracts `DISCOUNT_REQUEST`, `AGREED_DISCOUNT`, `RETURN`, `PAYMENT_PROMISE`, and `PARTIAL_PAYMENT_CLAIM` proposals with evidence quotes, optimistic `targetEntityVersion` locking (409 on stale), and strict rule that payment promises never become received cash.
+6. **Daily Cash Settlement (`Shaam Ka Hisab`) & Supplier Intelligence:** Decimal.js cash drawer reconciliation separating counter sales from rider cash collected vs handed over (zero double-counting), shortage/surplus detection, immutable supplier ledger with currency isolation, cost history, and Margin Guard rate suggestions (never silently auto-applied).
+7. **Boss on WhatsApp/Telegram & Durable Worker Automations:** Verified owner channel bindings (one-time verification code hash, private routing via existing `VoiceOrchestratorService`, zero Inbox leakage, third-party sends require visual approval) + 7 worker jobs enforcing tenant isolation, AI Firewall, quiet hours, opt-outs, and version integrity.
+8. **Predictive Reorder Radar & Smart Wasooli Timing:** Deterministic interval suggestions & evidence-based payment timing (requires >=3 historical payments, never fabricates salary dates, respects `wasooliOptOut`).
+9. **Cross-Language Voice-to-Voice Communication:** Preserves all numbers, prices, quantities, and dates via `verifyNumericPreservation` with mandatory outbound approval.
+10. **Smart Inventory Lite:** Decimal weight/volume stock quantities, atomic `FOR UPDATE` reservation preventing overselling, immutable `StockMovement` ledger, and low-stock alerts.
+11. **Customer Digital Ordering Link:** Public mobile catalog (`/shop/[slug]`) with server-side price/stock validation, idempotent order submission, and zero wholesale cost/supplier/customer leakage.
+12. **Smart Quotation & Invoice:** Itemized quotations with deterministic Decimal.js totals/tax/discount, conversion to Order & Invoice, and real downloadable `%PDF-1.4` generation.
+13. **Payment Allocation Engine:** Atomic partial payments, multi-invoice allocations, overpayments/advances, refunds, and audited reversals synced with Orders, Invoices, and Khata.
+14. **Product Alias Intelligence:** Multilingual/Roman Urdu aliases with explicit user approval and ambiguity detection (never silently merges incompatible brands/units).
+15. **Business Pulse:** Real-time deterministic financial & operational health integrated across Today (`Aaj`), Voice Assistant (`get_business_pulse`), and Boss commands.

@@ -1,6 +1,6 @@
 'use client';
 
-import { apiFetch } from '@/lib/api';
+import { API_URL, apiFetch } from '@/lib/api';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
@@ -241,7 +241,31 @@ export default function RiderPortalPage() {
                   )}
 
                   <div>
-                    <label className="block text-xs font-semibold mb-1">Optional Delivery Photo Proof / Reference</label>
+                    <label className="block text-xs font-semibold mb-1">📸 Delivery Photo Proof (Camera / Upload)</label>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="w-full text-xs mb-1.5"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        try {
+                          const form = new FormData();
+                          form.append('file', file);
+                          const resp = await fetch(`${API_URL}/api/v1/public/rider/${encodeURIComponent(token)}/proof`, {
+                            method: 'POST',
+                            body: form,
+                          });
+                          const j = await resp.json();
+                          if (!resp.ok) throw new Error(j.message || 'Proof upload failed');
+                          setProofPhotoUrl(j.proofPhotoUrl);
+                          setStatusMsg('📸 Delivery proof photo uploaded securely!');
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Proof upload failed');
+                        }
+                      }}
+                    />
                     <input
                       className="w-full px-3 py-2 text-sm tazko-input"
                       value={proofPhotoUrl}

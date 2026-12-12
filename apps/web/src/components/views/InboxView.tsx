@@ -1,6 +1,7 @@
 'use client';
 
 import type { AiHealthSnapshot } from '@/components/AiHealthIndicator';
+import { InboxNextGenStrip } from '@/components/views/NextGenCommandHub';
 import { API_URL, apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -620,6 +621,9 @@ export function InboxView({ workspace }: { workspace: WorkspaceSummary }) {
                   </div>
                 ))}
             </div>
+
+            {/* Chat-to-Ledger Negotiation Sync & Cross-Language Voice Bridge */}
+            <InboxNextGenStrip workspaceId={workspace.id} conversationId={activeConv.id} />
 
             {/* Composer */}
             <div className="p-3 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>

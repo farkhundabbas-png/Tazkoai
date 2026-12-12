@@ -8,6 +8,8 @@ export type NavView =
   | 'email'
   | 'orders'
   | 'khata'
+  | 'dukan_hub'
+  | 'nextgen'
   | 'ratelist'
   | 'riders'
   | 'brain'

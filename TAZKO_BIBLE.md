@@ -240,3 +240,14 @@ When resuming on another PC:
 ### 10.3 Real-Time Azure Voice Assistant & Advanced Conversational Chief of Staff
 - **Verified AI-VOICE Reuse:** Reuses verified GPT-5 temperature/token capability rules (`gpt-5.6-luna`, `gpt-5.6-terra`), zero-secret server-side Azure GA WebRTC SDP negotiation (`POST /openai/v1/realtime/client_secrets` → `/openai/v1/realtime/calls?webrtcfilter=on`), and "One Brain" grounding (`create_response: false`, `conversation: 'none'`, `output_modalities: ['audio']`).
 - **Hierarchical 3-Level Briefing & Session Memory:** Level 1 Overall Cross-Channel Briefing → Level 2 Platform/Account Briefing → Level 3 Thread/Conversation Drill-Down, Topic-Based Search, Explainable Priority Intelligence (blocking promo urgency traps), Contextual Next-Action Suggestions, Batch Reply Drafting, Voice Editing (auto-invalidating prior approvals), Persistent Idempotent Action Queue (`CommunicationActionItem`), Simple (Dukan) & Advanced (Executive) Voice Modes, and User-Controlled Daily Briefing Preferences.
+
+
+---
+
+## Next-Gen Unified Major Release Addendum (Implemented on `develop/tazko-production`)
+
+All 15 Next-Gen Conversation-to-Cash Operating System feature groups have been implemented on the shared TAZKO architecture (PostgreSQL + Prisma Decimal(14,2)/Decimal(14,3) + NestJS Fastify + Unified PostgreSQL Worker + Next.js 15 App Router):
+
+- **Preserved Core Platform & Security:** Single-brain Azure OpenAI (`gpt-5.6-luna`) + Azure Realtime + Gemini multi-provider architecture, Roman Urdu consistency, secure scoped hands-free voice confirmation (`VISUAL_ONLY` / `VOICE_SCOPED` / `BOTH`), canonical communication execution history (`SANDBOX_SIMULATED` vs `SENT`), AI Firewall, and strict multi-tenant isolation.
+- **Anti-Bloat Dukan Mode (5 Primary Tabs):** `Aaj`, `Messages`, `Bills & Rider`, `Khata`, and `Dukan` (plus mobile 5-tab bottom bar, max-2 proactive action cards on `Aaj`, `Bol Kar Kaam Karo`, and counter-private TAZKO AI Soundbox).
+- **Financial Foundation:** Four-Layer Payment Proof Verification Shield (`PaymentRecord`, `PaymentAllocation`, `PaymentEvidenceRecord`), Daily Cash Settlement (`DailyCashSettlement`, `CashDrawerMovement`) with zero rider/counter double-counting, Supplier Ledger & Margin Guard (`Supplier`, `SupplierLedgerEntry`), Smart Inventory Lite & Product Aliases (`StockMovement`, `ProductAlias`), Smart Quotations & Invoices (`Quotation`, `Invoice`, real `%PDF-1.4` export), Mutual Trust Ledger (`/passbook/[token]`), Customer Digital Ordering Link (`/shop/[slug]`), Chat-to-Ledger Proposals (`CommercialProposal`), Boss on WhatsApp/Telegram (`BossChannelBinding`), Cross-Language Voice Bridge (`VoiceTranslationRecord`), Predictive Reorder Radar, Smart Wasooli Timing, and Business Pulse.

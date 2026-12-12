@@ -107,8 +107,9 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     // 10-step DB-computed Pilot Setup Checklist
     await expect(page.getByText(/Pilot Setup Checklist/i)).toBeVisible();
 
-    // Channels Diagnostics
-    await page.getByRole('button', { name: /Apps|Channels/i }).first().click();
+    // Switch to Pro for Channels Diagnostics & Advanced Pro Checks
+    await page.getByRole('button', { name: /🏢 Pro/i }).click();
+    await page.getByRole('button', { name: /Channels/i }).first().click();
     await page.getByRole('button', { name: /🩺 Test/i }).first().click();
     await expect(page.getByText(/Channel Diagnostics/i)).toBeVisible();
 
@@ -158,5 +159,41 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     expect(manifestResp.status()).toBe(200);
     const swResp = await page.request.get('/sw.js');
     expect(swResp.status()).toBe(200);
+  });
+
+  test('5. Next-Gen Dukan 5-Tab Constitution, Max-2 Proactive Cards, Soundbox Privacy, Cash/Payment Hub, Public Shop Ordering & 375px Mobile', async ({ page }) => {
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await page.waitForURL('/');
+
+    // Ensure Dukan Mode is active & verify EXACTLY 5 primary tabs (Aaj, Messages, Bills & Rider, Khata, Dukan)
+    await page.getByRole('button', { name: /🏪 Dukan/i }).first().click();
+    await expect(page.getByTestId('dukan-primary-nav-item')).toHaveCount(5);
+
+    // Business Pulse visible & STRICTLY max 2 proactive action cards on Aaj
+    await expect(page.getByTestId('business-pulse-strip')).toBeVisible();
+    const cardCount = await page.getByTestId('proactive-action-card').count();
+    expect(cardCount).toBeLessThanOrEqual(2);
+
+    // Soundbox popover opens with public counter privacy enabled by default
+    await page.getByTestId('soundbox-toggle-btn').click();
+    await expect(page.getByTestId('soundbox-popover')).toBeVisible();
+    await page.getByTestId('soundbox-toggle-btn').click();
+
+    // Navigate to Dukan tab (#5) -> Cash, Shield & Tools
+    await page.getByTestId('dukan-primary-nav-item').nth(4).click();
+    await expect(page.getByText(/Four-Layer Payment Proof Verification Shield/i)).toBeVisible();
+
+    // Public Customer Digital Ordering Link loads cleanly without login
+    await page.goto('/shop/tazko-retail-demo');
+    await expect(page.getByText(/TAZKO Direct Shop Order/i)).toBeVisible();
+    await expect(page.getByText(/Available Products/i)).toBeVisible();
+
+    // Mobile 375px viewport check on Dukan Mode (bottom 5-tab nav visible, zero horizontal overflow)
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto('/');
+    await expect(page.getByTestId('dukan-mobile-bottom-nav')).toBeVisible();
+    const overflow375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+    expect(overflow375).toBe(false);
   });
 });

@@ -13,9 +13,14 @@ import { CommunicationController } from './modules/communication/communication.c
 import { CommunicationIntelligenceService } from './modules/communication/communication-intelligence.service.js';
 import { EmailConnectorsService } from './modules/email/email-connectors.service.js';
 import { EmailController } from './modules/email/email.controller.js';
+import { FinanceController } from './modules/finance/finance.controller.js';
+import { FinanceService } from './modules/finance/finance.service.js';
 import { HealthController } from './modules/health/health.controller.js';
 import { InboxController } from './modules/inbox/inbox.controller.js';
 import { KhataController } from './modules/khata/khata.controller.js';
+import { NextGenController } from './modules/nextgen/nextgen.controller.js';
+import { NextGenService } from './modules/nextgen/nextgen.service.js';
+import { PublicPortalController } from './modules/nextgen/public-portal.controller.js';
 import { StorageController } from './modules/storage/storage.controller.js';
 import { TranscriptNormalizerService } from './modules/voice/transcript-normalizer.service.js';
 import { VoiceOrchestratorService } from './modules/voice/voice-orchestrator.service.js';
@@ -35,6 +40,9 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     AiController,
     CommerceController,
     KhataController,
+    FinanceController,
+    NextGenController,
+    PublicPortalController,
     StorageController,
     VoiceController,
     AdminController,
@@ -47,6 +55,8 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     TranscriptNormalizerService,
     VoiceOrchestratorService,
     VoiceToolsService,
+    FinanceService,
+    NextGenService,
     { provide: APP_GUARD, useClass: TazkoAuthGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },
   ],

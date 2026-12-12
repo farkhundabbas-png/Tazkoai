@@ -277,6 +277,9 @@ model Workspace {
   isDemoSeeded           Boolean              @default(false)
   enabledModules         Json                 @default("[]")
   onboardingCompleted    Boolean              @default(false)
+  publicOrderingEnabled  Boolean              @default(true)
+  publicShopTagline      String?
+  soundboxConfigJson     Json                 @default("{}")
   createdAt              DateTime             @default(now())
   updatedAt              DateTime             @updatedAt
 
@@ -314,6 +317,22 @@ model Workspace {
   communicationActionItems CommunicationActionItem[]
   dailyBriefingPreferences DailyBriefingPreference[]
   voiceTurnDiagnostics   VoiceTurnDiagnostic[]
+  paymentRecords         PaymentRecord[]
+  paymentAllocations     PaymentAllocation[]
+  paymentEvidenceRecords PaymentEvidenceRecord[]
+  mutualLedgerLinks      MutualLedgerLink[]
+  commercialProposals    CommercialProposal[]
+  dailyCashSettlements   DailyCashSettlement[]
+  cashDrawerMovements    CashDrawerMovement[]
+  suppliers              Supplier[]
+  supplierLedgerEntries  SupplierLedgerEntry[]
+  stockMovements         StockMovement[]
+  productAliases         ProductAlias[]
+  quotations             Quotation[]
+  invoices               Invoice[]
+  bossChannelBindings    BossChannelBinding[]
+  soundboxEvents         SoundboxEvent[]
+  voiceTranslations      VoiceTranslationRecord[]
 }
 
 model WorkspaceMembership {
@@ -405,6 +424,11 @@ model Customer {
   orders            Order[]
   khataTransactions KhataTransaction[]
   commitments       Commitment[]
+  paymentRecords    PaymentRecord[]
+  mutualLedgerLinks MutualLedgerLink[]
+  commercialProposals CommercialProposal[]
+  quotations        Quotation[]
+  invoices          Invoice[]
 
   @@index([workspaceId])
   @@index([workspaceId, phone])
@@ -514,19 +538,30 @@ model MergeAudit {
 // ============================================================================
 
 model RateListItem {
-  id          String            @id @default(cuid())
-  workspaceId String
-  name        String
-  category    String            @default("General")
-  unit        String            @default("kg")
-  unitPrice   Decimal           @db.Decimal(14, 2)
-  aliases     String[]          @default([])
-  active      Boolean           @default(true)
-  createdAt   DateTime          @default(now())
-  updatedAt   DateTime          @updatedAt
+  id                   String            @id @default(cuid())
+  workspaceId          String
+  name                 String
+  category             String            @default("General")
+  brand                String?
+  sku                  String?
+  unit                 String            @default("kg")
+  unitPrice            Decimal           @db.Decimal(14, 2)
+  costPrice            Decimal?          @db.Decimal(14, 2)
+  minMarginPct         Decimal           @default(10.00) @db.Decimal(6, 2)
+  stockQty             Decimal           @default(0.000) @db.Decimal(14, 3)
+  reservedQty          Decimal           @default(0.000) @db.Decimal(14, 3)
+  lowStockThreshold    Decimal           @default(5.000) @db.Decimal(14, 3)
+  trackInventory       Boolean           @default(false)
+  publicCatalogVisible Boolean           @default(true)
+  aliases              String[]          @default([])
+  active               Boolean           @default(true)
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
 
-  workspace   Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  history     RateListHistory[]
+  workspace            Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  history              RateListHistory[]
+  stockMovements       StockMovement[]
+  productAliases       ProductAlias[]
 
   @@index([workspaceId, active])
 }
@@ -585,10 +620,15 @@ model Order {
   riderTokenExpiresAt       DateTime?
   proofPhotoUrl             String?
   deliveredGpsPin           String?
-  deliveredAt               DateTime?
-  deliveryIdempotencyKey    String?                   @unique
-  createdAt                 DateTime                  @default(now())
-  updatedAt                 DateTime                  @updatedAt
+  deliveredAt                DateTime?
+  deliveryIdempotencyKey     String?                   @unique
+  version                    Int                       @default(1)
+  paidAllocated              Decimal                   @default(0.00) @db.Decimal(14, 2)
+  sourceType                 String                    @default("STAFF") // STAFF | VOICE | CUSTOMER_LINK | QUOTATION
+  customerLinkIdempotencyKey String?
+  quotationId                String?
+  createdAt                  DateTime                  @default(now())
+  updatedAt                  DateTime                  @updatedAt
 
   workspace                 Workspace                 @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   customer                  Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -596,9 +636,11 @@ model Order {
   items                     OrderItem[]
   events                    OrderEvent[]
   khataTransactions         KhataTransaction[]
+  paymentAllocations        PaymentAllocation[]
 
   @@unique([workspaceId, orderNumber])
   @@index([workspaceId, status])
+  @@index([workspaceId, customerLinkIdempotencyKey])
   @@index([customerId])
 }
 
@@ -1306,4 +1348,424 @@ model Notification {
   user        User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([workspaceId, createdAt])
+}
+
+// ============================================================================
+// Next-Gen Financial Foundation: 4-Layer Payment Shield, Allocations, Mutual
+// Ledger, Commercial Proposals, Shaam Ka Hisab, Suppliers, Inventory, Quotes,
+// Invoices, Boss Assistant, Soundbox & Cross-Language Voice Bridge
+// ============================================================================
+
+model PaymentRecord {
+  id                     String    @id @default(cuid())
+  workspaceId            String
+  customerId             String
+  orderId                String?
+  invoiceId              String?
+  amount                 Decimal   @db.Decimal(14, 2)
+  currency               String    @default("PKR")
+  direction              String    @default("CREDIT") // CREDIT | DEBIT | REFUND
+  method                 String    @default("BANK_TRANSFER") // CASH | BANK_TRANSFER | EASYPAISA | JAZZCASH | CARD | OTHER
+  evidenceStatus         String    @default("CLAIMED_UNVERIFIED") // CLAIMED_UNVERIFIED | SUSPICIOUS | BANK_EMAIL_CORROBORATED | PROVIDER_VERIFIED | MANUALLY_CONFIRMED | REJECTED | REVERSED
+  externalReference      String?
+  normalizedReference    String?
+  receivingAccount       String?
+  transactionTimestamp   DateTime?
+  proofStorageKey        String?
+  proofSha256            String?
+  proofPerceptualHash    String?
+  riskScore              Int       @default(0)
+  riskFlagsJson          Json      @default("[]")
+  riskExplanation        String?
+  ocrExtractedJson       Json?
+  corroboratedEvidenceId String?
+  allocatedAmount        Decimal   @default(0.00) @db.Decimal(14, 2)
+  unallocatedAmount      Decimal   @default(0.00) @db.Decimal(14, 2)
+  idempotencyKey         String    @unique
+  actorUserId            String?
+  reversedPaymentId      String?
+  notes                  String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  workspace              Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  customer               Customer            @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  allocations            PaymentAllocation[]
+
+  @@index([workspaceId, evidenceStatus, createdAt])
+  @@index([workspaceId, proofSha256])
+  @@index([workspaceId, normalizedReference])
+}
+
+model PaymentAllocation {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  paymentId      String
+  orderId        String?
+  invoiceId      String?
+  customerId     String
+  amount         Decimal  @db.Decimal(14, 2)
+  currency       String   @default("PKR")
+  allocationType String   @default("PAYMENT") // PAYMENT | ADVANCE | OVERPAYMENT | REFUND | REVERSAL
+  idempotencyKey String   @unique
+  actorUserId    String?
+  note           String?
+  createdAt      DateTime @default(now())
+
+  workspace      Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  payment        PaymentRecord @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  order          Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  invoice        Invoice?      @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, orderId])
+  @@index([workspaceId, invoiceId])
+  @@index([paymentId])
+}
+
+model PaymentEvidenceRecord {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  source             String    @default("BANK_EMAIL") // BANK_EMAIL | WALLET_ALERT | PROVIDER_WEBHOOK | STATEMENT_IMPORT
+  trustedMailboxId   String?
+  senderAddress      String?
+  subject            String?
+  rawRef             String?
+  normalizedRef      String?
+  receivingAccount   String?
+  amount             Decimal   @db.Decimal(14, 2)
+  currency           String    @default("PKR")
+  direction          String    @default("CREDIT") // CREDIT | DEBIT
+  occurredAt         DateTime?
+  authenticityStatus String    @default("TRUSTED") // TRUSTED | UNTRUSTED_SENDER | SPOOF_SUSPECTED
+  allocatedAmount    Decimal   @default(0.00) @db.Decimal(14, 2)
+  remainingAmount    Decimal   @db.Decimal(14, 2)
+  fingerprintHash    String    @unique
+  matchedPaymentId   String?
+  rawExcerpt         String?
+  createdAt          DateTime  @default(now())
+
+  workspace          Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, normalizedRef])
+  @@index([workspaceId, amount, currency])
+}
+
+model MutualLedgerLink {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  customerId       String
+  scopeType        String    @default("ORDER") // ORDER | PAYMENT | KHATA_ENTRY | STATEMENT
+  scopeEntityId    String?
+  tokenHash        String    @unique
+  status           String    @default("ACTIVE") // ACTIVE | CONFIRMED | DISPUTED | REVOKED | EXPIRED
+  customerNote     String?
+  disputeReason    String?
+  resolutionNote   String?
+  resolvedByUserId String?
+  resolvedAt       DateTime?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  viewedCount      Int       @default(0)
+  lastViewedAt     DateTime?
+  createdByUserId  String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  workspace        Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  customer         Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, customerId, status])
+}
+
+model CommercialProposal {
+  id                  String    @id @default(cuid())
+  workspaceId         String
+  customerId          String
+  conversationId      String?
+  sourceMessageId     String?
+  orderId             String?
+  proposalType        String    // DISCOUNT_REQUEST | AGREED_DISCOUNT | RETURN | CREDIT_NOTE | PARTIAL_PAYMENT_CLAIM | PAYMENT_PROMISE | ADDRESS_UPDATE | COMMITMENT
+  termStatus          String    @default("REQUESTED") // REQUESTED | AGREED_CANDIDATE
+  amount              Decimal?  @db.Decimal(14, 2)
+  currency            String    @default("PKR")
+  summary             String
+  evidenceQuote       String
+  confidence          Float     @default(0.8)
+  targetEntityVersion Int?
+  status              String    @default("PENDING_REVIEW") // PENDING_REVIEW | APPROVED | APPLIED | REJECTED | EXPIRED
+  appliedResultJson   Json?
+  idempotencyKey      String    @unique
+  approvedByUserId    String?
+  appliedAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  workspace           Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  customer            Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, status, createdAt])
+  @@index([workspaceId, conversationId])
+}
+
+model DailyCashSettlement {
+  id                   String   @id @default(cuid())
+  workspaceId          String
+  settlementDate       String   // YYYY-MM-DD in workspace timezone
+  currency             String   @default("PKR")
+  openingCash          Decimal  @db.Decimal(14, 2)
+  counterCashSales     Decimal  @db.Decimal(14, 2)
+  cashCollections      Decimal  @db.Decimal(14, 2)
+  riderCashCollected   Decimal  @db.Decimal(14, 2)
+  riderCashHandedOver  Decimal  @db.Decimal(14, 2)
+  cashExpenses         Decimal  @db.Decimal(14, 2)
+  cashRefunds          Decimal  @db.Decimal(14, 2)
+  cashWithdrawals      Decimal  @db.Decimal(14, 2)
+  digitalPaymentsTotal Decimal  @db.Decimal(14, 2)
+  expectedCashInDrawer Decimal  @db.Decimal(14, 2)
+  actualCashCounted    Decimal  @db.Decimal(14, 2)
+  varianceAmount       Decimal  @db.Decimal(14, 2)
+  varianceStatus       String   // BALANCED | SHORTAGE | SURPLUS
+  breakdownJson        Json     @default("{}")
+  status               String   @default("CLOSED") // CLOSED | CORRECTED
+  correctionOfId       String?
+  notes                String?
+  closedByUserId       String
+  createdAt            DateTime @default(now())
+
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, settlementDate])
+}
+
+model CashDrawerMovement {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  movementType   String   // OPENING | EXPENSE | WITHDRAWAL | RIDER_HANDOVER | REFUND_CASH | ADJUSTMENT
+  amount         Decimal  @db.Decimal(14, 2)
+  currency       String   @default("PKR")
+  riderId        String?
+  orderId        String?
+  note           String
+  actorUserId    String
+  idempotencyKey String   @unique
+  occurredAt     DateTime @default(now())
+  createdAt      DateTime @default(now())
+
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, occurredAt])
+}
+
+model Supplier {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  name           String
+  phone          String?
+  email          String?
+  address        String?
+  currency       String   @default("PKR")
+  payableBalance Decimal  @default(0.00) @db.Decimal(14, 2)
+  paymentTerms   String?
+  notes          String?
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  workspace      Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  entries        SupplierLedgerEntry[]
+
+  @@index([workspaceId, active])
+}
+
+model SupplierLedgerEntry {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  supplierId       String
+  entryType        String    // INVOICE | PAYMENT | RETURN_CREDIT | ADJUSTMENT | REVERSAL
+  amount           Decimal   @db.Decimal(14, 2) // Positive increases payable; negative reduces payable
+  balanceAfter     Decimal   @db.Decimal(14, 2)
+  currency         String    @default("PKR")
+  invoiceNumber    String?
+  dueDate          DateTime?
+  proofStorageKey  String?
+  itemsJson        Json?
+  ocrExtractedJson Json?
+  status           String    @default("POSTED") // POSTED | REVERSED
+  idempotencyKey   String    @unique
+  actorUserId      String?
+  note             String?
+  createdAt        DateTime  @default(now())
+
+  workspace        Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  supplier         Supplier  @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, supplierId, createdAt])
+}
+
+model StockMovement {
+  id             String   @id @default(cuid())
+  workspaceId    String
+  rateListItemId String
+  movementType   String   // OPENING | STOCK_IN | STOCK_OUT | SUPPLIER_PURCHASE | ORDER_RESERVE | ORDER_FULFILL | ORDER_RELEASE | CUSTOMER_RETURN | SUPPLIER_RETURN | ADJUSTMENT
+  quantityDelta  Decimal  @db.Decimal(14, 3)
+  reservedDelta  Decimal  @default(0.000) @db.Decimal(14, 3)
+  stockAfter     Decimal  @db.Decimal(14, 3)
+  unitCost       Decimal? @db.Decimal(14, 2)
+  referenceType  String?
+  referenceId    String?
+  note           String?
+  actorUserId    String?
+  idempotencyKey String   @unique
+  createdAt      DateTime @default(now())
+
+  workspace      Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  rateListItem   RateListItem @relation(fields: [rateListItemId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, rateListItemId, createdAt])
+}
+
+model ProductAlias {
+  id               String   @id @default(cuid())
+  workspaceId      String
+  rateListItemId   String
+  alias            String
+  normalizedAlias  String
+  language         String   @default("ur-Latn")
+  approved         Boolean  @default(false)
+  source           String   @default("USER") // USER | AI_SUGGESTED | IMPORT
+  approvedByUserId String?
+  createdAt        DateTime @default(now())
+
+  workspace        Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  rateListItem     RateListItem @relation(fields: [rateListItemId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, normalizedAlias])
+  @@index([workspaceId, approved])
+}
+
+model Quotation {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  quoteNumber        String
+  customerId         String
+  conversationId     String?
+  status             String    @default("DRAFT") // DRAFT | SENT | ACCEPTED | CONVERTED | EXPIRED | REJECTED
+  currency           String    @default("PKR")
+  subtotal           Decimal   @db.Decimal(14, 2)
+  discount           Decimal   @default(0.00) @db.Decimal(14, 2)
+  taxRate            Decimal   @default(0.00) @db.Decimal(6, 2)
+  taxAmount          Decimal   @default(0.00) @db.Decimal(14, 2)
+  grandTotal         Decimal   @db.Decimal(14, 2)
+  paymentTerms       String?
+  validUntil         DateTime?
+  notes              String?
+  itemsJson          Json      @default("[]")
+  convertedOrderId   String?
+  convertedInvoiceId String?
+  version            Int       @default(1)
+  createdByUserId    String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  workspace          Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  customer           Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, quoteNumber])
+  @@index([workspaceId, status, createdAt])
+}
+
+model Invoice {
+  id              String    @id @default(cuid())
+  workspaceId     String
+  invoiceNumber   String
+  customerId      String
+  orderId         String?
+  quotationId     String?
+  status          String    @default("ISSUED") // ISSUED | PARTIALLY_PAID | PAID | CREDIT_NOTE | VOID
+  currency        String    @default("PKR")
+  subtotal        Decimal   @db.Decimal(14, 2)
+  discount        Decimal   @default(0.00) @db.Decimal(14, 2)
+  taxAmount       Decimal   @default(0.00) @db.Decimal(14, 2)
+  grandTotal      Decimal   @db.Decimal(14, 2)
+  paidAmount      Decimal   @default(0.00) @db.Decimal(14, 2)
+  balanceDue      Decimal   @db.Decimal(14, 2)
+  dueDate         DateTime?
+  paymentTerms    String?
+  itemsJson       Json      @default("[]")
+  notes           String?
+  version         Int       @default(1)
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  workspace       Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  customer        Customer            @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  allocations     PaymentAllocation[]
+
+  @@unique([workspaceId, invoiceNumber])
+  @@index([workspaceId, status, createdAt])
+}
+
+model BossChannelBinding {
+  id                   String    @id @default(cuid())
+  workspaceId          String
+  userId               String
+  channel              String    // WHATSAPP | TELEGRAM
+  externalSenderId     String
+  displayLabel         String?
+  verificationCodeHash String?
+  status               String    @default("PENDING_VERIFICATION") // PENDING_VERIFICATION | ACTIVE | REVOKED
+  verifiedAt           DateTime?
+  revokedAt            DateTime?
+  lastCommandAt        DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, channel, externalSenderId])
+  @@index([workspaceId, status])
+}
+
+model SoundboxEvent {
+  id                String   @id @default(cuid())
+  workspaceId       String
+  eventType         String   // PAYMENT_VERIFIED | CASH_SETTLED | CASH_SHORTAGE | RECEIPT_SUSPICIOUS | CUSTOMER_CONFIRMED | NEW_CUSTOMER_ORDER
+  severity          String   @default("SUCCESS") // SUCCESS | WARN | ALERT | INFO
+  amount            Decimal? @db.Decimal(14, 2)
+  currency          String?
+  customerName      String?
+  referenceId       String?
+  title             String
+  spokenTextPublic  String
+  spokenTextPrivate String
+  dedupeKey         String   @unique
+  createdAt         DateTime @default(now())
+
+  workspace         Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}
+
+model VoiceTranslationRecord {
+  id                   String   @id @default(cuid())
+  workspaceId          String
+  conversationId       String?
+  messageId            String?
+  direction            String   @default("INBOUND") // INBOUND | OUTBOUND
+  sourceLanguage       String
+  targetLanguage       String
+  originalText         String
+  translatedText       String
+  translatedAudioUrl   String?
+  preservedNumbersJson Json     @default("[]")
+  provider             String   @default("deterministic_fallback")
+  model                String   @default("none")
+  approvalRequired     Boolean  @default(true)
+  createdByUserId      String?
+  createdAt            DateTime @default(now())
+
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, conversationId, createdAt])
 }

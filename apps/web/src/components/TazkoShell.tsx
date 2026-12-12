@@ -7,9 +7,11 @@ import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
+import { SoundboxWidget } from './SoundboxProvider';
 import { VoiceAssistantModal } from './VoiceAssistantModal';
 import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
 import { InboxView } from './views/InboxView';
+import { BusinessPulseStrip, NextGenCommandHub } from './views/NextGenCommandHub';
 import { SmartEmailAndDnaView } from './views/SmartEmailAndDnaView';
 import {
   BrainView,
@@ -65,6 +67,7 @@ export function TazkoShell() {
   const [langSearch, setLangSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [dukanSubTab, setDukanSubTab] = useState<'hub' | 'ratelist' | 'riders' | 'channels' | 'settings'>('hub');
   const [isOffline, setIsOffline] = useState(false);
 
   useEffect(() => {
@@ -175,16 +178,28 @@ export function TazkoShell() {
     router.push('/login');
   }
 
-  const navItems: Array<{ id: NavView; icon: string; label: string; hideInDukan?: boolean; superAdminOnly?: boolean }> = [
-    { id: 'today', icon: '☀️', label: isDukan ? 'Aaj Ka Hisab' : 'Today' },
-    { id: 'inbox', icon: '💬', label: isDukan ? 'Messages' : 'Unified Inbox' },
-    { id: 'email', icon: '✉️', label: 'Smart Email & DNA', hideInDukan: true },
-    { id: 'orders', icon: '🧾', label: isDukan ? 'Orders & Parchi' : 'Orders' },
+  // ANTI-BLOAT UX CONSTITUTION:
+  // Dukan Mode has EXACTLY 5 primary navigation destinations (Aaj, Messages, Bills & Rider, Khata, Dukan).
+  // Business Pro preserves all advanced destinations plus unified Next-Gen Commerce & Cash OS.
+  const dukanPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
+    { id: 'today', icon: '☀️', label: 'Aaj' },
+    { id: 'inbox', icon: '💬', label: 'Messages' },
+    { id: 'orders', icon: '🧾', label: 'Bills & Rider' },
+    { id: 'khata', icon: '📒', label: 'Khata' },
+    { id: 'dukan_hub', icon: '🏪', label: 'Dukan' },
+  ];
+
+  const proNavItems: Array<{ id: NavView; icon: string; label: string; superAdminOnly?: boolean }> = [
+    { id: 'today', icon: '☀️', label: 'Today' },
+    { id: 'inbox', icon: '💬', label: 'Unified Inbox' },
+    { id: 'email', icon: '✉️', label: 'Smart Email & DNA' },
+    { id: 'nextgen', icon: '⚡', label: 'Cash & Commerce OS' },
+    { id: 'orders', icon: '🧾', label: 'Orders' },
     { id: 'khata', icon: '📒', label: 'Udhaar Khata' },
     { id: 'ratelist', icon: '📋', label: 'Rate List' },
     { id: 'riders', icon: '🛵', label: 'Riders' },
-    { id: 'brain', icon: '🧠', label: 'AI Brain', hideInDukan: true },
-    { id: 'channels', icon: '🔌', label: isDukan ? 'Apps' : 'Channels' },
+    { id: 'brain', icon: '🧠', label: 'AI Brain' },
+    { id: 'channels', icon: '🔌', label: 'Channels' },
     { id: 'contacts', icon: '👥', label: 'Contacts' },
     { id: 'commitments', icon: '🤝', label: 'Commitments' },
     { id: 'team', icon: '🛡️', label: 'Team' },
@@ -194,9 +209,9 @@ export function TazkoShell() {
     { id: 'admin', icon: '🏛️', label: 'Platform Admin', superAdminOnly: true },
   ];
 
-  const visibleNav = navItems.filter(
-    (item) => (!item.hideInDukan || !isDukan) && (!item.superAdminOnly || data.user.isSuperAdmin),
-  );
+  const visibleNav = isDukan
+    ? dukanPrimaryNav
+    : proNavItems.filter((item) => !item.superAdminOnly || data.user.isSuperAdmin);
 
   return (
     <div className="min-h-screen flex" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
@@ -269,18 +284,19 @@ export function TazkoShell() {
         </div>
 
         {/* Navigation */}
-        <nav className="flex-1 overflow-y-auto space-y-0.5">
+        <nav data-testid={isDukan ? 'dukan-primary-nav' : 'pro-primary-nav'} className="flex-1 overflow-y-auto space-y-0.5">
           {visibleNav.map((item) => {
             const active = activeView === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
+                data-testid={isDukan ? 'dukan-primary-nav-item' : `pro-nav-${item.id}`}
                 onClick={() => {
                   setActiveView(item.id);
                   setMobileNavOpen(false);
                 }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition"
+                className={`w-full flex items-center gap-2.5 px-3 ${isDukan ? 'py-3 text-sm font-bold' : 'py-2 text-xs font-semibold'} rounded-xl transition`}
                 style={{
                   background: active ? (isDukan ? 'var(--emerald-soft)' : 'var(--bg-active)') : 'transparent',
                   color: active ? (isDukan ? 'var(--emerald)' : 'var(--accent)') : 'var(--text-secondary)',
@@ -291,6 +307,26 @@ export function TazkoShell() {
               </button>
             );
           })}
+          {isDukan && (
+            <button
+              type="button"
+              onClick={() => setVoiceOpen(true)}
+              className="w-full mt-3 py-3 px-3 rounded-2xl bg-emerald-600 text-white font-extrabold text-sm shadow hover:bg-emerald-700 flex items-center justify-center gap-2"
+            >
+              <span>🎙️</span>
+              <span>Bol Kar Kaam Karo</span>
+            </button>
+          )}
+          {isDukan && data.user.isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveView('admin')}
+              className="w-full mt-2 py-2 px-3 rounded-xl border text-xs font-bold"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              🏛️ Platform Admin
+            </button>
+          )}
         </nav>
 
         {/* User Footer */}
@@ -351,8 +387,9 @@ export function TazkoShell() {
               }`}
             >
               <span aria-hidden="true">🎙️</span>
-              <span className="hidden md:inline">{isDukan ? 'Bol Kar Madad' : 'Voice AI'}</span>
+              <span className="hidden md:inline">{isDukan ? 'Bol Kar Kaam Karo' : 'Voice AI'}</span>
             </button>
+            <SoundboxWidget workspaceId={activeWorkspace.id} />
             <AiHealthIndicator workspace={activeWorkspace} />
             <button
               type="button"
@@ -382,12 +419,52 @@ export function TazkoShell() {
         )}
 
         {/* Active View */}
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          {activeView === 'today' && <TodayView workspace={activeWorkspace} />}
+        <main className={`flex-1 overflow-y-auto p-4 sm:p-6 ${isDukan ? 'pb-24 md:pb-6' : ''}`}>
+          {activeView === 'today' && (
+            <div className="space-y-4">
+              <BusinessPulseStrip
+                workspace={activeWorkspace}
+                onOpenVoice={() => setVoiceOpen(true)}
+                onNavigate={(v) => setActiveView(v as NavView)}
+              />
+              <TodayView workspace={activeWorkspace} />
+            </div>
+          )}
           {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
           {activeView === 'email' && <SmartEmailAndDnaView workspace={activeWorkspace} />}
+          {activeView === 'nextgen' && <NextGenCommandHub workspace={activeWorkspace} />}
           {activeView === 'orders' && <OrdersView workspace={activeWorkspace} />}
           {activeView === 'khata' && <KhataView workspace={activeWorkspace} />}
+          {activeView === 'dukan_hub' && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'hub', label: '🛡️ Cash, Shield & Tools' },
+                  { id: 'ratelist', label: '📋 Rate List' },
+                  { id: 'riders', label: '🛵 Riders' },
+                  { id: 'channels', label: '🔌 Apps' },
+                  { id: 'settings', label: '⚙️ Settings & AI' },
+                ].map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setDukanSubTab(sub.id as typeof dukanSubTab)}
+                    className={`px-3 py-2 rounded-xl text-xs font-extrabold border ${
+                      dukanSubTab === sub.id ? 'bg-emerald-600 text-white border-emerald-600' : ''
+                    }`}
+                    style={dukanSubTab === sub.id ? undefined : { background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    {sub.label}
+                  </button>
+                ))}
+              </div>
+              {dukanSubTab === 'hub' && <NextGenCommandHub workspace={activeWorkspace} />}
+              {dukanSubTab === 'ratelist' && <RateListView workspace={activeWorkspace} />}
+              {dukanSubTab === 'riders' && <RidersView workspace={activeWorkspace} />}
+              {dukanSubTab === 'channels' && <ChannelsView workspace={activeWorkspace} />}
+              {dukanSubTab === 'settings' && <SettingsView workspace={activeWorkspace} />}
+            </div>
+          )}
           {activeView === 'ratelist' && <RateListView workspace={activeWorkspace} />}
           {activeView === 'riders' && <RidersView workspace={activeWorkspace} />}
           {activeView === 'brain' && <BrainView workspace={activeWorkspace} />}
@@ -400,6 +477,32 @@ export function TazkoShell() {
           {activeView === 'settings' && <SettingsView workspace={activeWorkspace} />}
           {activeView === 'admin' && <PlatformAdminView />}
         </main>
+
+        {/* Mobile-First 5-Tab Bottom Navigation Bar in Dukan Mode */}
+        {isDukan && (
+          <nav
+            data-testid="dukan-mobile-bottom-nav"
+            className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid grid-cols-5 px-1 py-1.5 shadow-lg"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+          >
+            {dukanPrimaryNav.map((item) => {
+              const active = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`flex flex-col items-center justify-center py-1 rounded-xl text-[10px] font-extrabold ${
+                    active ? 'text-emerald-700 bg-emerald-50' : 'opacity-75'
+                  }`}
+                >
+                  <span className="text-base leading-none">{item.icon}</span>
+                  <span className="mt-0.5 truncate max-w-full">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
       </div>
 
       {/* Global Ask AI Chief of Staff Modal */}

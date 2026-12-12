@@ -160,6 +160,7 @@ const ALLOWED_LLM_TOOL_NAMES = [
   'request_approval_challenge',
   'update_voice_preferences',
   'get_daily_business_summary',
+  'get_business_pulse',
   'get_pending_orders',
   'get_outstanding_credit_balances',
   'get_rate_list_prices',
@@ -330,6 +331,7 @@ function buildAuthoritativeVoiceSystemPrompt(prefs: UserVoicePreferencesDto, rep
     '- request_approval_challenge: User explicitly asks to send a saved draft ("Wohi message bhej do", "Send it"). Args: { "recipientName"?: "..." }.',
     '- update_voice_preferences: Change language/transcript/voice/approval settings. Args: { "transcriptScript"?: "ROMAN_URDU"|"URDU_SCRIPT"|"ENGLISH"|"HINDI_SCRIPT"|"ORIGINAL", "aiResponseLanguage"?: "ur-Latn"|"en"|"urdu_script", "explainHindiFix"?: true|false }.',
     '- get_daily_business_summary: ONLY when user explicitly asks for today\'s sales/revenue/business summary.',
+    '- get_business_pulse: ONLY when user asks for full Business Pulse (verified payments, unverified claims, supplier payables, low stock, margin alerts, cash closing, quotations/invoices, reorders).',
     '- get_pending_orders: ONLY when user explicitly asks for orders/delivery status.',
     '- get_outstanding_credit_balances: ONLY when user explicitly asks for Udhaar/Khata balances.',
     '- get_rate_list_prices: ONLY when user explicitly asks for shop product/rate-list prices.',
@@ -377,6 +379,7 @@ function mapToolToIntent(toolName: AllowedLlmToolName, label?: string): VoiceInt
     case 'request_approval_challenge': return 'VISUAL_APPROVAL_REQUIRED';
     case 'update_voice_preferences': return 'LANGUAGE_PREFERENCE';
     case 'get_daily_business_summary': return 'BUSINESS_SUMMARY';
+    case 'get_business_pulse': return 'BUSINESS_SUMMARY';
     case 'get_pending_orders': return 'ORDERS';
     case 'get_outstanding_credit_balances': return 'CREDIT_LEDGER';
     case 'get_rate_list_prices': return 'RATE_LIST';
@@ -2897,6 +2900,61 @@ export class VoiceOrchestratorService {
           spokenFallback: shouldReplyEnglish
             ? `I have opened ${shortName}'s draft on screen — please tap Approve & Send (or enable Hands-Free Voice Sending in Voice Settings).${connectionNote}`
             : `Maine ${shortName} wala draft screen par khol diya hai — bhejne ke liye Approve & Send par click karein, ya Voice Settings mein hands-free voice sending on kar lein.${connectionNote}`,
+        };
+      }
+
+      case 'get_business_pulse': {
+        const startOfDay = new Date();
+        startOfDay.setHours(0, 0, 0, 0);
+        const [todayOrders, todayPayments, suppliers, trackedItems, latestSettlement, pendingDraftsCount, pendingPropsCount] =
+          await Promise.all([
+            prisma.order.findMany({ where: { workspaceId: params.workspaceId, createdAt: { gte: startOfDay }, status: { not: 'CANCELLED' } } }),
+            prisma.paymentRecord.findMany({ where: { workspaceId: params.workspaceId, createdAt: { gte: startOfDay } } }),
+            prisma.supplier.findMany({ where: { workspaceId: params.workspaceId, active: true } }),
+            prisma.rateListItem.findMany({ where: { workspaceId: params.workspaceId, active: true, trackInventory: true } }),
+            prisma.dailyCashSettlement.findFirst({ where: { workspaceId: params.workspaceId }, orderBy: { createdAt: 'desc' } }),
+            prisma.communicationActionItem.count({ where: { workspaceId: params.workspaceId, status: 'PENDING_REVIEW' } }),
+            prisma.commercialProposal.count({ where: { workspaceId: params.workspaceId, status: 'PENDING_REVIEW' } }),
+          ]);
+        const verifiedPay = todayPayments
+          .filter((p) => ['BANK_EMAIL_CORROBORATED', 'MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED'].includes(p.evidenceStatus))
+          .reduce((s, p) => s + Number(p.amount), 0);
+        const unverifiedClaims = todayPayments.filter((p) => ['CLAIMED_UNVERIFIED', 'SUSPICIOUS'].includes(p.evidenceStatus)).length;
+        const lowStockCount = trackedItems.filter((i) => Number(i.stockQty) - Number(i.reservedQty) <= Number(i.lowStockThreshold)).length;
+        const supplierPayable = suppliers.reduce((s, sup) => s + Number(sup.payableBalance), 0);
+        const salesTotal = todayOrders.reduce((s, o) => s + Number(o.grandTotal), 0);
+        toolsExecuted.push({ toolName: 'get_business_pulse', kind: 'READ_ONLY', ok: true });
+        visualCards = [
+          {
+            kind: 'business_pulse',
+            id: `pulse_${params.workspaceId}`,
+            title: `${params.workspaceName} — Business Pulse`,
+            channel: 'BUSINESS_PULSE',
+            priority: unverifiedClaims > 0 || lowStockCount > 0 ? 'IMPORTANT' : 'ROUTINE',
+            bodyPreview: `Sales Today: ${salesTotal.toFixed(2)} · Verified Payments: ${verifiedPay.toFixed(2)} · Unverified Claims: ${unverifiedClaims} · Supplier Payables: ${supplierPayable.toFixed(2)} · Low Stock: ${lowStockCount}`,
+          },
+        ];
+        const spokenFallback = shouldReplyEnglish
+          ? `Today's sales are ${salesTotal.toFixed(2)}, verified payments are ${verifiedPay.toFixed(2)} with ${unverifiedClaims} unverified claim(s), supplier payables are ${supplierPayable.toFixed(2)}, and ${lowStockCount} item(s) are low on stock.`
+          : `Aaj ki sales ${salesTotal.toFixed(2)} hain, verified payments ${verifiedPay.toFixed(2)} hain aur ${unverifiedClaims} unverified payment claims hain. Supplier payables ${supplierPayable.toFixed(2)} hain aur ${lowStockCount} items low stock par hain.`;
+        return {
+          prefs,
+          toolsExecuted,
+          actionItems,
+          visualCards,
+          nextActionSuggestions,
+          sourceReferences,
+          spokenFallback,
+          verifiedFacts: {
+            salesToday: salesTotal.toFixed(2),
+            verifiedPaymentsToday: verifiedPay.toFixed(2),
+            unverifiedPaymentClaimsCount: unverifiedClaims,
+            supplierPayableTotal: supplierPayable.toFixed(2),
+            lowStockCount,
+            pendingApprovalsCount: pendingDraftsCount + pendingPropsCount,
+            latestCashSettlementStatus: latestSettlement?.varianceStatus ?? 'NOT_CLOSED_YET',
+          },
+          synthesizeWithLlm: true,
         };
       }
 
