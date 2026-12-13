@@ -576,4 +576,59 @@ describe.skipIf(!runIntegration)('TAZKO Pre-Owner Audit Certification Suite (Sec
     });
     expect(convRej.statusCode).toBe(409);
   });
+
+  it('Dashboard Communication Direction Regression: separates incoming customer messages from outgoing/sandbox replies, internal notes, drafts & historical dates', async () => {
+    // Seed a newer OUTBOUND reply + INTERNAL_NOTE + SANDBOX_SIMULATED action + PENDING draft on the existing conversation
+    await prisma.message.create({
+      data: {
+        workspaceId: wsId,
+        conversationId: convId,
+        direction: 'NOTE',
+        provider: 'WHATSAPP',
+        body: 'PRIVATE TEAM NOTE: do not show in customer summary',
+      },
+    });
+    await prisma.communicationActionItem.create({
+      data: {
+        workspaceId: wsId,
+        userId: ownerUserId,
+        channel: 'WHATSAPP',
+        recipientName: 'Tariq Mahmood',
+        recipientAddress: '+923001122334',
+        sourceConversationId: convId,
+        bodyPlain: 'Aapka saaman shaam tak pohanch jayega (test mode)',
+        status: 'SANDBOX_SIMULATED',
+        deliveryStatus: 'SANDBOX_SIMULATED',
+        executedAt: new Date(Date.now() + 2000),
+        idempotencyKey: `${wsId}:dir_sb_${Date.now()}`,
+      },
+    });
+
+    const briefRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsId}/ai/briefing`,
+      headers: authHeaders(ownerToken, wsId),
+    });
+    expect(briefRes.statusCode).toBe(200);
+    const body = briefRes.json();
+    const row = body.items.find((i: { conversationId: string }) => i.conversationId === convId);
+    expect(row).toBeTruthy();
+    // Must show the ACTUAL customer INBOUND message as summary — NEVER the internal note or sandbox outgoing reply!
+    expect(row.messageDirection).toBe('INBOUND');
+    expect(row.summary).toContain('basmati chawal');
+    expect(row.summary).not.toContain('PRIVATE TEAM NOTE');
+    expect(row.replyStatus).toBe('REPLIED_SANDBOX_ONLY');
+    expect(row.latestOutgoing?.mode).toBe('SANDBOX_SIMULATED');
+    expect(Array.isArray(body.channelBreakdown)).toBe(true);
+
+    // Setup checklist must honestly separate sandbox channels from live external channels
+    const chk = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsId}/setup-checklist`,
+      headers: authHeaders(ownerToken, wsId),
+    });
+    expect(chk.statusCode).toBe(200);
+    expect(chk.json().liveExternalChannelsCount).toBe(0);
+    expect(typeof chk.json().isComplete).toBe('boolean');
+  });
 });

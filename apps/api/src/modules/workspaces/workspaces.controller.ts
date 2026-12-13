@@ -553,10 +553,12 @@ export class WorkspacesController {
   @RequirePermission('inbox:read')
   @Get(':workspaceId/setup-checklist')
   async getSetupChecklist(@Param('workspaceId') workspaceId: string) {
-    const [ws, channelsCount, messagesCount, briefingCalls, kbCount, rateCount, ordersCount, deliveredCount, khataCount] =
+    const [ws, liveExternalChannelsCount, sandboxChannelsCount, webchatCount, messagesCount, briefingCalls, kbCount, rateCount, ordersCount, deliveredCount, khataCount] =
       await Promise.all([
         prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
-        prisma.channelConnection.count({ where: { workspaceId, status: { in: ['CONNECTED', 'SANDBOX_MODE'] } } }),
+        prisma.channelConnection.count({ where: { workspaceId, status: 'CONNECTED', provider: { not: 'WEBCHAT' } } }),
+        prisma.channelConnection.count({ where: { workspaceId, status: 'SANDBOX_MODE' } }),
+        prisma.channelConnection.count({ where: { workspaceId, status: 'CONNECTED', provider: 'WEBCHAT' } }),
         prisma.message.count({ where: { workspaceId } }),
         prisma.aiUsageLog.count({ where: { workspaceId, feature: 'morning_briefing' } }),
         prisma.knowledgeDoc.count({ where: { workspaceId } }),
@@ -566,22 +568,36 @@ export class WorkspacesController {
         prisma.khataTransaction.count({ where: { workspaceId } }),
       ]);
 
+    const channelsConfigured = liveExternalChannelsCount + sandboxChannelsCount + webchatCount > 0;
+    const channelModeBadge =
+      liveExternalChannelsCount > 0 ? 'LIVE_CONNECTED' : sandboxChannelsCount > 0 ? 'SANDBOX_ONLY' : webchatCount > 0 ? 'WEBCHAT_ONLY' : 'NOT_CONNECTED';
     const hasAiProvider = Boolean(ws.aiEncryptedApiKey || process.env.GEMINI_API_KEY || process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY);
     const steps = [
-      { id: 1, title: 'Configure business profile', completed: Boolean(ws.name && ws.onboardingCompleted), targetView: 'settings' },
-      { id: 2, title: 'Configure live AI provider', completed: hasAiProvider, targetView: 'settings' },
-      { id: 3, title: 'Connect first messaging channel', completed: channelsCount > 0, targetView: 'channels' },
-      { id: 4, title: 'Send and receive a test message', completed: messagesCount > 0, targetView: 'inbox' },
-      { id: 5, title: 'Generate first AI briefing', completed: briefingCalls > 0, targetView: 'today' },
-      { id: 6, title: 'Upload knowledge documents', completed: kbCount > 0, targetView: 'brain' },
-      { id: 7, title: 'Import or add rate list items', completed: rateCount > 0, targetView: 'ratelist' },
-      { id: 8, title: 'Create and confirm first order', completed: ordersCount > 0, targetView: 'orders' },
-      { id: 9, title: 'Complete first rider delivery', completed: deliveredCount > 0, targetView: 'orders' },
-      { id: 10, title: 'Review first Khata statement / entry', completed: khataCount > 0, targetView: 'khata' },
+      { id: 1, title: 'Configure business profile', completed: Boolean(ws.name && ws.onboardingCompleted), targetView: 'settings', scope: 'CORE' },
+      { id: 2, title: 'Configure AI provider', completed: hasAiProvider, targetView: 'settings', scope: 'CORE' },
+      {
+        id: 3,
+        title: liveExternalChannelsCount > 0 ? 'Live external messaging channel connected' : 'Messaging channel configured (Sandbox / Webchat — Live credentials pending)',
+        completed: channelsConfigured,
+        targetView: 'channels',
+        scope: liveExternalChannelsCount > 0 ? 'LIVE' : 'SANDBOX',
+      },
+      { id: 4, title: 'Send and receive a test message', completed: messagesCount > 0, targetView: 'inbox', scope: 'SANDBOX' },
+      { id: 5, title: 'Generate first AI briefing', completed: briefingCalls > 0, targetView: 'today', scope: 'CORE' },
+      { id: 6, title: 'Upload knowledge documents', completed: kbCount > 0, targetView: 'brain', scope: 'CORE' },
+      { id: 7, title: 'Import or add rate list items', completed: rateCount > 0, targetView: 'ratelist', scope: 'CORE' },
+      { id: 8, title: 'Create and confirm first order', completed: ordersCount > 0, targetView: 'orders', scope: 'CORE' },
+      { id: 9, title: 'Complete first rider delivery', completed: deliveredCount > 0, targetView: 'orders', scope: 'CORE' },
+      { id: 10, title: 'Review first Khata statement / entry', completed: khataCount > 0, targetView: 'khata', scope: 'CORE' },
     ];
+    const completedCount = steps.filter((s) => s.completed).length;
     return {
-      completedCount: steps.filter((s) => s.completed).length,
+      completedCount,
       totalCount: steps.length,
+      isComplete: completedCount === steps.length,
+      liveExternalChannelsCount,
+      sandboxChannelsCount,
+      channelModeBadge,
       steps,
     };
   }

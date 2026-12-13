@@ -232,6 +232,16 @@ export function AiHealthIndicator({ workspace }: { workspace: WorkspaceSummary }
   }
 
   const visual = getStatusVisual(health);
+  const isDukan = workspace.mode === 'DUKAN';
+  const dukanSimpleLabel = !health
+    ? 'AI'
+    : health.overallStatus === 'AI_ACTIVE'
+      ? 'AI Ready'
+      : health.overallStatus === 'AI_PARTIALLY_ACTIVE'
+        ? 'AI Partial'
+        : health.overallStatus === 'AI_DISABLED'
+          ? 'AI Off'
+          : 'AI Setup';
   const budgetPct =
     health && health.usage.dailyBudgetUsd > 0
       ? Math.min(100, Math.round((health.usage.todaySpendUsd / health.usage.dailyBudgetUsd) * 100))
@@ -249,9 +259,9 @@ export function AiHealthIndicator({ workspace }: { workspace: WorkspaceSummary }
       >
         <span className={`w-2 h-2 rounded-full shrink-0 ${visual.dotClass}`} aria-hidden="true" />
         <span aria-hidden="true">{visual.icon}</span>
-        <span className="hidden sm:inline">{isLoading ? 'Checking AI...' : visual.shortLabel}</span>
+        <span className="hidden sm:inline">{isLoading ? 'Checking AI...' : isDukan ? dukanSimpleLabel : visual.shortLabel}</span>
         <span className="sm:hidden">
-          {health ? `AI ${health.passedCount}/${health.totalSupported}` : 'AI'}
+          {isDukan ? dukanSimpleLabel : health ? `AI ${health.passedCount}/${health.totalSupported}` : 'AI'}
         </span>
       </button>
 

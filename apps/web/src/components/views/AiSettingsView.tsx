@@ -254,8 +254,23 @@ function SearchableModelSelect({
 }
 
 export function AiSettingsView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
+  const { showToast, setActiveView } = useUiStore();
   const qc = useQueryClient();
+  const [checklistExpanded, setChecklistExpanded] = useState(false);
+
+  const { data: checklistData } = useQuery({
+    queryKey: ['setup-checklist', workspace.id],
+    queryFn: () =>
+      apiFetch<{
+        completedCount: number;
+        totalCount: number;
+        isComplete?: boolean;
+        liveExternalChannelsCount?: number;
+        sandboxChannelsCount?: number;
+        channelModeBadge?: string;
+        steps: Array<{ id: number; title: string; completed: boolean; targetView: string; scope?: string }>;
+      }>(`/api/v1/workspaces/${workspace.id}/setup-checklist`, { workspaceId: workspace.id }),
+  });
 
   const [name, setName] = useState(workspace.name);
   const [paymentAccountDetails, setPaymentAccountDetails] = useState(workspace.paymentAccountDetails ?? '');
@@ -1063,6 +1078,54 @@ export function AiSettingsView({ workspace }: { workspace: WorkspaceSummary }) {
               </table>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Pilot Setup & Onboarding Checklist History (Preserved in Settings so completed checklist never clutters the dashboard!) */}
+      {checklistData && (
+        <div data-testid="settings-pilot-checklist" className="tazko-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-sm">🚀 Pilot Setup &amp; Onboarding Checklist</h2>
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                {checklistData.liveExternalChannelsCount
+                  ? `${checklistData.liveExternalChannelsCount} live external channel(s) connected.`
+                  : 'Sandbox setup tracked separately from live WhatsApp/Telegram/Email credentials.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800">
+                {checklistData.completedCount} / {checklistData.totalCount} completed
+              </span>
+              <button
+                type="button"
+                onClick={() => setChecklistExpanded((v) => !v)}
+                className="px-2.5 py-1 rounded-lg border text-xs font-bold"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                {checklistExpanded ? 'Collapse ▲' : 'Inspect Steps ▼'}
+              </button>
+            </div>
+          </div>
+          {checklistExpanded && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+              {checklistData.steps.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setActiveView(s.targetView as Parameters<typeof setActiveView>[0])}
+                  className={`text-left p-2.5 rounded-xl border text-xs transition ${
+                    s.completed ? 'bg-emerald-50 border-emerald-200 text-emerald-950' : 'hover:border-indigo-400'
+                  }`}
+                  style={{ borderColor: s.completed ? undefined : 'var(--border-subtle)' }}
+                >
+                  <div className="font-bold">
+                    {s.completed ? '✅' : '⬜'} {s.id}. {s.title}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

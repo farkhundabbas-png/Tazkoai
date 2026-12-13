@@ -49,8 +49,11 @@ export interface UserSummary {
   preferredLanguage: string;
 }
 
+export type NextGenSection = 'payments' | 'cash' | 'suppliers' | 'inventory' | 'quotes' | 'passbook' | 'boss';
+
 interface UiState {
   activeView: NavView;
+  nextGenSection: NextGenSection;
   activeWorkspaceId: string | null;
   selectedConversationId: string | null;
   language: string;
@@ -59,6 +62,8 @@ interface UiState {
   langPickerOpen: boolean;
   toastMessage: string | null;
   setActiveView: (view: NavView) => void;
+  setNextGenSection: (section: NextGenSection) => void;
+  navigateToFeature: (view: NavView, section?: NextGenSection) => void;
   setActiveWorkspaceId: (id: string | null) => void;
   setSelectedConversationId: (id: string | null) => void;
   setLanguage: (code: string) => void;
@@ -70,6 +75,7 @@ interface UiState {
 
 export const useUiStore = create<UiState>((set) => ({
   activeView: 'today',
+  nextGenSection: 'payments',
   activeWorkspaceId: null,
   selectedConversationId: null,
   language: 'ur',
@@ -78,6 +84,9 @@ export const useUiStore = create<UiState>((set) => ({
   langPickerOpen: false,
   toastMessage: null,
   setActiveView: (activeView) => set({ activeView }),
+  setNextGenSection: (nextGenSection) => set({ nextGenSection }),
+  navigateToFeature: (activeView, section) =>
+    set((s) => ({ activeView, nextGenSection: section ?? s.nextGenSection })),
   setActiveWorkspaceId: (activeWorkspaceId) => set({ activeWorkspaceId, selectedConversationId: null }),
   setSelectedConversationId: (selectedConversationId) => set({ selectedConversationId }),
   setLanguage: (language) => {

@@ -10,9 +10,11 @@ import { useEffect, useState } from 'react';
 import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
 import { SoundboxWidget } from './SoundboxProvider';
 import { VoiceAssistantModal } from './VoiceAssistantModal';
+import { BusinessProDashboard } from './views/BusinessProDashboard';
 import { KhataView, OrdersView, RateListView, RidersView } from './views/CommerceViews';
+import { DukanDashboard } from './views/DukanDashboard';
 import { InboxView } from './views/InboxView';
-import { BusinessPulseStrip, NextGenCommandHub } from './views/NextGenCommandHub';
+import { NextGenCommandHub } from './views/NextGenCommandHub';
 import { SmartEmailAndDnaView } from './views/SmartEmailAndDnaView';
 import {
   BrainView,
@@ -25,7 +27,6 @@ import {
   SettingsView,
   TeamView,
 } from './views/PlatformViews';
-import { TodayView } from './views/TodayView';
 
 interface MeResponse {
   user: UserSummary;
@@ -38,6 +39,8 @@ export function TazkoShell() {
   const {
     activeView,
     setActiveView,
+    nextGenSection,
+    navigateToFeature,
     activeWorkspaceId,
     setActiveWorkspaceId,
     language,
@@ -322,16 +325,6 @@ export function TazkoShell() {
               </button>
             );
           })}
-          {isDukan && (
-            <button
-              type="button"
-              onClick={() => setVoiceOpen(true)}
-              className="w-full mt-3 py-3 px-3 rounded-2xl bg-emerald-600 text-white font-extrabold text-sm shadow hover:bg-emerald-700 flex items-center justify-center gap-2"
-            >
-              <span>🎙️</span>
-              <span>{dukanCopy.voiceCta}</span>
-            </button>
-          )}
           {isDukan && data.user.isSuperAdmin && (
             <button
               type="button"
@@ -433,64 +426,78 @@ export function TazkoShell() {
           </div>
         )}
 
-        {/* Active View */}
+        {/* Active View inside Unified Consistent Responsive Grid Container */}
         <main className={`flex-1 overflow-y-auto p-4 sm:p-6 ${isDukan ? 'pb-24 md:pb-6' : ''}`}>
-          {activeView === 'today' && (
-            <div className="space-y-4">
-              <BusinessPulseStrip
-                workspace={activeWorkspace}
-                onOpenVoice={() => setVoiceOpen(true)}
-                onNavigate={(v) => setActiveView(v as NavView)}
-              />
-              <TodayView workspace={activeWorkspace} />
-            </div>
-          )}
-          {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
-          {activeView === 'email' && <SmartEmailAndDnaView workspace={activeWorkspace} />}
-          {activeView === 'nextgen' && <NextGenCommandHub workspace={activeWorkspace} />}
-          {activeView === 'orders' && <OrdersView workspace={activeWorkspace} />}
-          {activeView === 'khata' && <KhataView workspace={activeWorkspace} />}
-          {activeView === 'dukan_hub' && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { id: 'hub', label: '🛡️ Cash, Shield & Tools' },
-                  { id: 'ratelist', label: '📋 Rate List' },
-                  { id: 'riders', label: '🛵 Riders' },
-                  { id: 'channels', label: '🔌 Apps' },
-                  { id: 'settings', label: '⚙️ Settings & AI' },
-                ].map((sub) => (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => setDukanSubTab(sub.id as typeof dukanSubTab)}
-                    className={`px-3 py-2 rounded-xl text-xs font-extrabold border ${
-                      dukanSubTab === sub.id ? 'bg-emerald-600 text-white border-emerald-600' : ''
-                    }`}
-                    style={dukanSubTab === sub.id ? undefined : { background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-                  >
-                    {sub.label}
-                  </button>
-                ))}
+          <div className="w-full max-w-[1480px] mx-auto">
+            {activeView === 'today' &&
+              (isDukan ? (
+                <DukanDashboard
+                  workspace={activeWorkspace}
+                  onOpenVoice={() => setVoiceOpen(true)}
+                  onNavigate={(view, section) => {
+                    if (view === 'dukan_hub') setDukanSubTab('hub');
+                    navigateToFeature(view, section);
+                  }}
+                />
+              ) : (
+                <BusinessProDashboard
+                  workspace={activeWorkspace}
+                  onOpenVoice={() => setVoiceOpen(true)}
+                  onOpenAskAi={() => setAskAiOpen(true)}
+                  onNavigate={(view, section) => navigateToFeature(view, section)}
+                />
+              ))}
+            {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
+            {activeView === 'email' && <SmartEmailAndDnaView workspace={activeWorkspace} />}
+            {activeView === 'nextgen' && (
+              <NextGenCommandHub key={nextGenSection} workspace={activeWorkspace} initialSection={nextGenSection} />
+            )}
+            {activeView === 'orders' && <OrdersView workspace={activeWorkspace} />}
+            {activeView === 'khata' && <KhataView workspace={activeWorkspace} />}
+            {activeView === 'dukan_hub' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'hub', label: '🛡️ Cash, Shield & Tools' },
+                    { id: 'ratelist', label: '📋 Rate List' },
+                    { id: 'riders', label: '🛵 Riders' },
+                    { id: 'channels', label: '🔌 Apps' },
+                    { id: 'settings', label: '⚙️ Settings & AI' },
+                  ].map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => setDukanSubTab(sub.id as typeof dukanSubTab)}
+                      className={`px-3 py-2 rounded-xl text-xs font-extrabold border ${
+                        dukanSubTab === sub.id ? 'bg-emerald-600 text-white border-emerald-600' : ''
+                      }`}
+                      style={dukanSubTab === sub.id ? undefined : { background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      {sub.label}
+                    </button>
+                  ))}
+                </div>
+                {dukanSubTab === 'hub' && (
+                  <NextGenCommandHub key={nextGenSection} workspace={activeWorkspace} initialSection={nextGenSection} />
+                )}
+                {dukanSubTab === 'ratelist' && <RateListView workspace={activeWorkspace} />}
+                {dukanSubTab === 'riders' && <RidersView workspace={activeWorkspace} />}
+                {dukanSubTab === 'channels' && <ChannelsView workspace={activeWorkspace} />}
+                {dukanSubTab === 'settings' && <SettingsView workspace={activeWorkspace} />}
               </div>
-              {dukanSubTab === 'hub' && <NextGenCommandHub workspace={activeWorkspace} />}
-              {dukanSubTab === 'ratelist' && <RateListView workspace={activeWorkspace} />}
-              {dukanSubTab === 'riders' && <RidersView workspace={activeWorkspace} />}
-              {dukanSubTab === 'channels' && <ChannelsView workspace={activeWorkspace} />}
-              {dukanSubTab === 'settings' && <SettingsView workspace={activeWorkspace} />}
-            </div>
-          )}
-          {activeView === 'ratelist' && <RateListView workspace={activeWorkspace} />}
-          {activeView === 'riders' && <RidersView workspace={activeWorkspace} />}
-          {activeView === 'brain' && <BrainView workspace={activeWorkspace} />}
-          {activeView === 'channels' && <ChannelsView workspace={activeWorkspace} />}
-          {activeView === 'contacts' && <ContactsView workspace={activeWorkspace} />}
-          {activeView === 'commitments' && <CommitmentsView workspace={activeWorkspace} />}
-          {activeView === 'team' && <TeamView workspace={activeWorkspace} />}
-          {activeView === 'reports' && <ReportsView workspace={activeWorkspace} />}
-          {activeView === 'notifications' && <NotificationsView workspace={activeWorkspace} />}
-          {activeView === 'settings' && <SettingsView workspace={activeWorkspace} />}
-          {activeView === 'admin' && <PlatformAdminView />}
+            )}
+            {activeView === 'ratelist' && <RateListView workspace={activeWorkspace} />}
+            {activeView === 'riders' && <RidersView workspace={activeWorkspace} />}
+            {activeView === 'brain' && <BrainView workspace={activeWorkspace} />}
+            {activeView === 'channels' && <ChannelsView workspace={activeWorkspace} />}
+            {activeView === 'contacts' && <ContactsView workspace={activeWorkspace} />}
+            {activeView === 'commitments' && <CommitmentsView workspace={activeWorkspace} />}
+            {activeView === 'team' && <TeamView workspace={activeWorkspace} />}
+            {activeView === 'reports' && <ReportsView workspace={activeWorkspace} />}
+            {activeView === 'notifications' && <NotificationsView workspace={activeWorkspace} />}
+            {activeView === 'settings' && <SettingsView workspace={activeWorkspace} />}
+            {activeView === 'admin' && <PlatformAdminView />}
+          </div>
         </main>
 
         {/* Mobile-First 5-Tab Bottom Navigation Bar in Dukan Mode */}

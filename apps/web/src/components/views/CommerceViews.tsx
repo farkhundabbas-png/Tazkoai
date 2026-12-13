@@ -11,7 +11,7 @@ import { useState } from 'react';
 // ============================================================================
 
 export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
+  const { showToast, navigateToFeature } = useUiStore();
   const qc = useQueryClient();
 
   const [orderText, setOrderText] = useState('2 kilo aata, 1 kilo chawal aur 3 litre oil');
@@ -189,7 +189,7 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
   }
 
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>
@@ -199,7 +199,22 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
             Voice/Text → Workspace Rate List Match → Decimal Billing → Printable Bill Parchi → Scoped Rider Portal
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigateToFeature(workspace.mode === 'DUKAN' ? 'dukan_hub' : 'nextgen', 'payments')}
+            className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-900"
+          >
+            🛡️ Verify Payment Proof
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateToFeature(workspace.mode === 'DUKAN' ? 'dukan_hub' : 'nextgen', 'quotes')}
+            className="px-3 py-2 rounded-xl text-xs font-bold border"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+          >
+            📄 Quotes &amp; Invoices
+          </button>
           {riders.length > 0 && (
             <select className="px-2.5 py-2 rounded-xl text-xs font-semibold tazko-input" value={selectedRiderId || riders[0]?.id || ''} onChange={(e) => setSelectedRiderId(e.target.value)}>
               {riders.map((r) => (
@@ -404,7 +419,7 @@ export function OrdersView({ workspace }: { workspace: WorkspaceSummary }) {
 // ============================================================================
 
 export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
+  const { showToast, navigateToFeature } = useUiStore();
   const qc = useQueryClient();
 
   const [entryCustomerId, setEntryCustomerId] = useState('');
@@ -508,29 +523,38 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
   }
 
   return (
-    <div className="space-y-6 max-w-6xl mx-auto">
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>
             📒 Udhaar Khata & Polite AI Wasooli
           </h1>
           <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-            Row-locked decimal credit ledger — zero floating-point drift, immutable reversals, Paper Khata OCR scan
+            Row-locked decimal credit ledger — zero floating-point drift, immutable reversals, Paper Khata OCR &amp; Mutual Passbook
           </p>
         </div>
-        <label className="px-3.5 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer whitespace-nowrap">
-          📸 Scan Paper Khata
-          <input
-            type="file"
-            className="hidden"
-            accept="image/*"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) void scanPaperKhata(f);
-              e.target.value = '';
-            }}
-          />
-        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigateToFeature(workspace.mode === 'DUKAN' ? 'dukan_hub' : 'nextgen', 'passbook')}
+            className="px-3.5 py-2 rounded-xl text-xs font-bold border border-indigo-300 bg-indigo-50 text-indigo-900 whitespace-nowrap"
+          >
+            🔗 Share Customer Passbook
+          </button>
+          <label className="px-3.5 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer whitespace-nowrap">
+            📸 Scan Paper Khata
+            <input
+              type="file"
+              className="hidden"
+              accept="image/*"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void scanPaperKhata(f);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        </div>
       </div>
 
       {data && (
@@ -678,7 +702,7 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
 // ============================================================================
 
 export function RateListView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
+  const { showToast, navigateToFeature } = useUiStore();
   const qc = useQueryClient();
 
   const [name, setName] = useState('');
@@ -753,10 +777,17 @@ export function RateListView({ workspace }: { workspace: WorkspaceSummary }) {
   }
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto">
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>📋 Shop Rate List & Multilingual Aliases</h1>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigateToFeature(workspace.mode === 'DUKAN' ? 'dukan_hub' : 'nextgen', 'inventory')}
+            className="px-3 py-2 rounded-xl text-xs font-bold border border-indigo-300 bg-indigo-50 text-indigo-900"
+          >
+            📦 Stock &amp; Aliases
+          </button>
           <label className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-300 bg-emerald-50 text-emerald-800 cursor-pointer">
             📸 Scan Rate List Photo
             <input

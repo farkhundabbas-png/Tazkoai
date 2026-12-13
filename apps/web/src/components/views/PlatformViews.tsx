@@ -488,7 +488,7 @@ export function BrainView({ workspace }: { workspace: WorkspaceSummary }) {
 // ============================================================================
 
 export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
-  const { showToast } = useUiStore();
+  const { showToast, navigateToFeature } = useUiStore();
   const qc = useQueryClient();
   const [configuringProvider, setConfiguringProvider] = useState<string | null>(null);
   const [credToken, setCredToken] = useState('');
@@ -594,7 +594,7 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
   const widgetUrl = typeof window !== 'undefined' ? `${window.location.origin}/widget/${workspace.id}` : `/widget/${workspace.id}`;
 
   return (
-    <div className="space-y-5 max-w-6xl mx-auto">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>🔌 Official Messaging Connectors</h1>
@@ -602,9 +602,18 @@ export function ChannelsView({ workspace }: { workspace: WorkspaceSummary }) {
             Official APIs only. Credentials encrypted at rest (AES-256-GCM). Status honestly reflects Connected, Sandbox Mode, Not Configured, or Approval Required.
           </p>
         </div>
-        <a href={widgetUrl} target="_blank" rel="noreferrer" className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white">
-          💬 Open Live Webchat Widget ↗
-        </a>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigateToFeature(workspace.mode === 'DUKAN' ? 'dukan_hub' : 'nextgen', 'boss')}
+            className="px-3.5 py-2 rounded-xl text-xs font-bold border border-indigo-300 bg-indigo-50 text-indigo-900"
+          >
+            🤖 Boss on WA / Telegram
+          </button>
+          <a href={widgetUrl} target="_blank" rel="noreferrer" className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white">
+            💬 Open Live Webchat Widget ↗
+          </a>
+        </div>
       </div>
 
       {/* Live Embed Snippet */}

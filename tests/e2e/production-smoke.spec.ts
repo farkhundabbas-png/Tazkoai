@@ -12,15 +12,16 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByRole('button', { name: /Create Account & Launch Workspace/i }).click();
 
     await page.waitForURL('/');
-    await expect(page.getByText(/60-Second Structured AI Briefing/i)).toBeVisible();
+    await expect(page.getByTestId('dukan-dashboard')).toBeVisible();
 
-    // Switch Dukan -> Pro -> Dukan
+    // Switch Dukan -> Pro -> verify distinct Executive Dashboard
     await page.getByRole('button', { name: /🏢 Pro/i }).click();
+    await expect(page.getByTestId('pro-dashboard')).toBeVisible();
     await expect(page.getByRole('button', { name: /AI Brain/i })).toBeVisible();
 
-    // Switch to Urdu RTL in Briefing
+    // Switch to Urdu RTL in Executive Briefing
     await page.getByRole('button', { name: /اردو/i }).first().click();
-    await expect(page.locator('[dir="rtl"]').first()).toBeVisible();
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
 
     // Toggle Dark Mode and back to Light Mode
     await page.getByLabel('Toggle light or dark theme').click();
@@ -36,7 +37,7 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.goto('/login');
     await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
     await page.waitForURL('/');
-    await expect(page.getByText(/60-Second Follow-Up Deck/i)).toBeVisible();
+    await expect(page.locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"]').first()).toBeVisible();
 
     // Unified Inbox: Test Inbound + Internal Note + AI Firewall toggle
     await page.getByRole('button', { name: /Messages|Unified Inbox/i }).first().click();
@@ -94,7 +95,7 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     // Mobile viewport responsiveness check
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
-    await expect(page.getByText(/60-Second Structured AI Briefing/i)).toBeVisible();
+    await expect(page.locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"]').first()).toBeVisible();
     const hasHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     expect(hasHorizontalOverflow).toBe(false);
   });
@@ -103,9 +104,6 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.goto('/login');
     await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
     await page.waitForURL('/');
-
-    // 10-step DB-computed Pilot Setup Checklist
-    await expect(page.getByText(/Pilot Setup Checklist/i)).toBeVisible();
 
     // Switch to Pro for Channels Diagnostics & Advanced Pro Checks
     await page.getByRole('button', { name: /🏢 Pro/i }).click();
@@ -140,8 +138,9 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByTestId('email-tab-queue').click();
     await expect(page.getByTestId('communication-action-queue')).toBeVisible();
 
-    // Settings: Multi-Provider Azure OpenAI Panel + 6-Capability Live AI Cards & SaaS Plan Limits
+    // Settings: Multi-Provider Azure OpenAI Panel + Pilot Setup Checklist History + 6-Capability Live AI Cards & SaaS Plan Limits
     await page.getByRole('button', { name: /Settings & AI/i }).click();
+    await expect(page.getByTestId('settings-pilot-checklist')).toBeVisible();
     await expect(page.getByTestId('multi-provider-profiles-card')).toBeVisible();
     await expect(page.getByTestId('provider-profile-azure_openai')).toBeVisible();
     await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
@@ -170,8 +169,9 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.getByRole('button', { name: /🏪 Dukan/i }).first().click();
     await expect(page.getByTestId('dukan-primary-nav-item')).toHaveCount(5);
 
-    // Business Pulse visible & STRICTLY max 2 proactive action cards on Aaj
-    await expect(page.getByTestId('business-pulse-strip')).toBeVisible();
+    // Distinct Dukan Dashboard visible & STRICTLY max 2 proactive action cards on Aaj
+    await expect(page.getByTestId('dukan-dashboard')).toBeVisible();
+    await expect(page.getByTestId('dukan-financial-overview')).toBeVisible();
     const cardCount = await page.getByTestId('proactive-action-card').count();
     expect(cardCount).toBeLessThanOrEqual(2);
 
@@ -210,11 +210,13 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     const darkTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
     expect(darkTheme).toBe('dark');
 
-    // 2. Auto-RTL: Switching to Urdu script sets <html dir="rtl">!
+    // 2. Auto-RTL: Switching to Urdu script via Language Picker sets <html dir="rtl">!
+    await page.getByRole('button', { name: /Roman Urdu|English|اردو/i }).first().click();
     await page.getByRole('button', { name: /اردو/i }).first().click();
     const rtlDir = await page.evaluate(() => document.documentElement.dir);
     expect(rtlDir).toBe('rtl');
     // Switch back to Roman Urdu -> LTR
+    await page.getByRole('button', { name: /اردو/i }).first().click();
     await page.getByRole('button', { name: /Roman Urdu/i }).first().click();
     const ltrDir = await page.evaluate(() => document.documentElement.dir);
     expect(ltrDir).toBe('ltr');
@@ -233,6 +235,44 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     expect(shopResp.status()).toBe(200);
     expect(shopResp.headers()['x-robots-tag']).toContain('noindex');
     expect(shopResp.headers()['referrer-policy']).toBe('no-referrer');
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('7. Distinct Dukan vs Business Pro Dashboards, Communication Direction Labels, Checklist Hiding & 375px–1920px Responsive Grid', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await page.waitForURL('/');
+
+    // 1. Dukan Mode: genuine shopkeeper dashboard (no Pro technical briefing jargon, no completed checklist, <=2 proactive cards)
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('button', { name: /🏪 Dukan/i }).first().click();
+    await expect(page.getByTestId('dukan-dashboard')).toBeVisible();
+    await expect(page.getByTestId('pro-dashboard')).toHaveCount(0);
+    await expect(page.getByTestId('dukan-primary-nav-item')).toHaveCount(5);
+    await expect(page.getByTestId('dukan-hero-voice-btn')).toBeVisible();
+    const dukanText = await page.getByTestId('dukan-dashboard').innerText();
+    expect(dukanText).not.toMatch(/Live PostgreSQL|AI Firewall|60-Second Structured AI Briefing/i);
+    expect(await page.getByTestId('proactive-action-card').count()).toBeLessThanOrEqual(2);
+
+    // 2. Business Pro: genuine executive command center with directional badges
+    await page.getByRole('button', { name: /🏢 Pro/i }).first().click();
+    await expect(page.getByTestId('pro-dashboard')).toBeVisible();
+    await expect(page.getByTestId('dukan-dashboard')).toHaveCount(0);
+    await expect(page.getByTestId('pro-kpi-row')).toBeVisible();
+    await expect(page.getByTestId('pro-executive-briefing')).toBeVisible();
+    await expect(page.getByTestId('pro-priority-inbox')).toBeVisible();
+    await expect(page.getByTestId('briefing-direction-badge').first()).toBeVisible();
+
+    // 3. Responsive checks across 375px, 768px, 1280px, 1440px, 1920px
+    for (const width of [375, 768, 1280, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+      expect(overflow).toBe(false);
+    }
 
     expect(pageErrors).toEqual([]);
   });

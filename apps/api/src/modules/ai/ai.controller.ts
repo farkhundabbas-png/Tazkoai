@@ -1414,7 +1414,10 @@ export class AiController {
     });
     const lockedIds = lockedConvs.map((c) => c.id);
 
-    const [conversations, commitments, pendingOrders, khataCustomers] = await Promise.all([
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    const [conversations, commitments, pendingOrders, khataCustomers, pendingDrafts, recentExecutions] = await Promise.all([
       prisma.conversation.findMany({
         where: {
           workspaceId,
@@ -1427,7 +1430,7 @@ export class AiController {
         include: {
           customer: true,
           assignedAgent: { select: { id: true, name: true } },
-          messages: { orderBy: { createdAt: 'desc' }, take: 3 },
+          messages: { orderBy: { createdAt: 'desc' }, take: 12 },
         },
         orderBy: [{ unreadCount: 'desc' }, { lastMessageAt: 'desc' }],
         take: 25,
@@ -1457,37 +1460,162 @@ export class AiController {
         orderBy: { khataBalance: 'desc' },
         take: 15,
       }),
+      prisma.communicationActionItem.findMany({
+        where: {
+          workspaceId,
+          status: { in: ['PENDING_REVIEW', 'APPROVED'] },
+          ...(lockedIds.length > 0 ? { OR: [{ sourceConversationId: null }, { sourceConversationId: { notIn: lockedIds } }] } : {}),
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 20,
+      }),
+      prisma.communicationActionItem.findMany({
+        where: {
+          workspaceId,
+          status: { in: ['SANDBOX_SIMULATED', 'SENT', 'FAILED'] },
+          ...(lockedIds.length > 0 ? { OR: [{ sourceConversationId: null }, { sourceConversationId: { notIn: lockedIds } }] } : {}),
+        },
+        orderBy: { executedAt: 'desc' },
+        take: 40,
+      }),
     ]);
 
+    // CANONICAL DIRECTIONAL SEPARATION:
+    // Incoming customer messages are NEVER confused with outgoing replies, sandbox runs, internal notes, or drafts.
     const items = conversations.map((c) => {
-      const latestMsg = c.messages[0];
+      const latestInbound = c.messages.find((m) => m.direction === 'INBOUND') ?? null;
+      const latestOutbound = c.messages.find((m) => m.direction === 'OUTBOUND') ?? null;
+      const latestExec = recentExecutions.find((ex) => ex.sourceConversationId === c.id) ?? null;
+      const pendingDraft = pendingDrafts.find((d) => d.sourceConversationId === c.id) ?? null;
       const latestOrder = pendingOrders.find((o) => o.customerId === c.customerId);
+
+      const inboundAt = latestInbound?.createdAt?.getTime() ?? 0;
+      const liveOutAt =
+        latestOutbound && latestOutbound.deliveryStatus !== 'FAILED' && latestOutbound.deliveryStatus !== 'BLOCKED_WINDOW'
+          ? latestOutbound.createdAt.getTime()
+          : 0;
+      const isSandboxExec = Boolean(
+        latestExec && (latestExec.status === 'SANDBOX_SIMULATED' || latestExec.deliveryStatus === 'SANDBOX_SIMULATED'),
+      );
+      const sandboxExecAt = isSandboxExec ? (latestExec?.executedAt ?? latestExec?.updatedAt)?.getTime() ?? 0 : 0;
+      const liveExecAt =
+        latestExec && !isSandboxExec && latestExec.status === 'SENT'
+          ? (latestExec.executedAt ?? latestExec.updatedAt)?.getTime() ?? 0
+          : 0;
+      const latestLiveReplyAt = Math.max(liveOutAt, liveExecAt);
+
+      let replyStatus: 'AWAITING_REPLY' | 'REPLIED_LIVE' | 'REPLIED_SANDBOX_ONLY' | 'DRAFT_READY' | 'NO_INBOUND_YET';
+      if (!latestInbound) {
+        replyStatus = pendingDraft ? 'DRAFT_READY' : 'NO_INBOUND_YET';
+      } else if (latestLiveReplyAt > inboundAt) {
+        replyStatus = 'REPLIED_LIVE';
+      } else if (sandboxExecAt > inboundAt) {
+        replyStatus = 'REPLIED_SANDBOX_ONLY';
+      } else if (pendingDraft) {
+        replyStatus = 'DRAFT_READY';
+      } else {
+        replyStatus = 'AWAITING_REPLY';
+      }
+
+      const inboundText = latestInbound ? (latestInbound.transcript ?? latestInbound.body) : null;
+      const outgoingMode: 'LIVE_SENT' | 'SANDBOX_SIMULATED' | 'FAILED' | 'NONE' = latestExec
+        ? isSandboxExec
+          ? 'SANDBOX_SIMULATED'
+          : latestExec.status === 'FAILED'
+            ? 'FAILED'
+            : 'LIVE_SENT'
+        : latestOutbound
+          ? latestOutbound.deliveryStatus === 'FAILED'
+            ? 'FAILED'
+            : 'LIVE_SENT'
+          : 'NONE';
+
+      const outgoingText = latestExec?.bodyPlain ?? latestOutbound?.body ?? null;
+      const outgoingAt = latestExec?.executedAt ?? latestExec?.updatedAt ?? latestOutbound?.createdAt ?? null;
+      const isFromToday = Boolean(latestInbound && latestInbound.createdAt >= startOfToday);
+
       const statusBadge =
         c.priority === 'URGENT'
           ? 'URGENT'
           : latestOrder
             ? 'ORDER_PENDING'
-            : Number(c.customer.khataBalance) > 0
-              ? 'PAYMENT_DUE'
-              : c.unreadCount > 0
-                ? 'NEEDS_REPLY'
-                : 'ACTIVE';
+            : replyStatus === 'AWAITING_REPLY' && c.unreadCount > 0
+              ? 'NEEDS_REPLY'
+              : Number(c.customer.khataBalance) > 0
+                ? 'PAYMENT_DUE'
+                : replyStatus === 'REPLIED_SANDBOX_ONLY'
+                  ? 'TEST_REPLIED'
+                  : 'ACTIVE';
+
+      // Summary ALWAYS prioritizes the customer's actual incoming message, never silently masquerading an outgoing reply!
+      const summary = inboundText
+        ? inboundText
+        : outgoingText
+          ? `[${outgoingMode === 'SANDBOX_SIMULATED' ? 'Test Mode Outgoing' : 'Outgoing Reply'}] ${outgoingText}`
+          : 'No customer message yet';
+
+      const messageDirection: 'INBOUND' | 'OUTBOUND' | 'SANDBOX_OUTBOUND' = inboundText
+        ? 'INBOUND'
+        : outgoingMode === 'SANDBOX_SIMULATED'
+          ? 'SANDBOX_OUTBOUND'
+          : 'OUTBOUND';
 
       return {
         conversationId: c.id,
-        sourceMessageId: latestMsg?.id ?? null,
+        sourceMessageId: latestInbound?.id ?? latestOutbound?.id ?? null,
         customerId: c.customerId,
         customerName: c.customer.name,
         channel: c.primaryChannel,
         assignedAgentName: c.assignedAgent?.name ?? 'Unassigned',
         statusBadge,
-        summary: c.aiSummary ?? latestMsg?.transcript ?? latestMsg?.body ?? c.lastMessagePreview ?? 'Open conversation',
+        messageDirection,
+        replyStatus,
+        isFromToday,
+        summary,
+        latestInboundMessage: latestInbound
+          ? {
+              id: latestInbound.id,
+              body: inboundText ?? '',
+              createdAt: latestInbound.createdAt.toISOString(),
+              isToday: isFromToday,
+            }
+          : null,
+        latestOutgoing: outgoingText
+          ? {
+              body: outgoingText,
+              createdAt: outgoingAt?.toISOString() ?? null,
+              mode: outgoingMode,
+            }
+          : null,
+        pendingDraft: pendingDraft
+          ? {
+              id: pendingDraft.id,
+              body: pendingDraft.bodyPlain,
+              version: pendingDraft.version,
+              updatedAt: pendingDraft.updatedAt.toISOString(),
+            }
+          : null,
         khataBalance: c.customer.khataBalance.toString(),
         pendingOrderTotal: latestOrder?.grandTotal.toString() ?? null,
         unreadCount: c.unreadCount,
         lastMessageAt: c.lastMessageAt,
       };
     });
+
+    // Real DB channel breakdown for Business Pro Executive Dashboard
+    const channelMap = new Map<string, { channel: string; conversations: number; unread: number; awaitingReply: number }>();
+    for (const it of items) {
+      const cur = channelMap.get(it.channel) ?? { channel: it.channel, conversations: 0, unread: 0, awaitingReply: 0 };
+      cur.conversations += 1;
+      cur.unread += it.unreadCount;
+      if (it.replyStatus === 'AWAITING_REPLY' || it.replyStatus === 'DRAFT_READY') cur.awaitingReply += 1;
+      channelMap.set(it.channel, cur);
+    }
+    const channelBreakdown = Array.from(channelMap.values()).sort((a, b) => b.conversations - a.conversations);
+    const unreadIncomingCount = items.reduce((sum, i) => sum + i.unreadCount, 0);
+    const requiresAttentionCount = items.filter(
+      (i) => i.statusBadge === 'URGENT' || i.replyStatus === 'AWAITING_REPLY' || i.statusBadge === 'ORDER_PENDING',
+    ).length;
 
     const totalOutstandingKhata = khataCustomers.reduce((sum, c) => sum + Number(c.khataBalance), 0);
 
@@ -1568,11 +1696,26 @@ export class AiController {
       },
       stats: {
         prioritizedConversations: items.length,
+        unreadIncomingCount,
+        requiresAttentionCount,
+        pendingDraftsCount: pendingDrafts.length,
         openCommitments: commitments.length,
         overdueCommitments: commitments.filter((c) => c.status === 'OVERDUE').length,
         pendingOrdersCount: pendingOrders.length,
         totalOutstandingKhata: totalOutstandingKhata.toFixed(2),
       },
+      channelBreakdown,
+      pendingDrafts: pendingDrafts.slice(0, 8).map((d) => ({
+        id: d.id,
+        channel: d.channel,
+        recipientName: d.recipientName,
+        subject: d.subject,
+        bodyPlain: d.bodyPlain,
+        status: d.status,
+        version: d.version,
+        sourceConversationId: d.sourceConversationId,
+        updatedAt: d.updatedAt.toISOString(),
+      })),
       items,
       commitments,
       pendingOrders,
@@ -1597,7 +1740,7 @@ export class AiController {
       },
       include: {
         customer: { include: { orders: { where: { status: { notIn: ['CANCELLED'] } }, take: 1, orderBy: { createdAt: 'desc' } } } },
-        messages: { orderBy: { createdAt: 'desc' }, take: 2 },
+        messages: { where: { direction: 'INBOUND' }, orderBy: { createdAt: 'desc' }, take: 2 },
       },
       orderBy: [{ priority: 'desc' }, { lastMessageAt: 'asc' }],
       take: 10,
