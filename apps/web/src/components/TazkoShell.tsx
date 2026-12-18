@@ -15,6 +15,7 @@ import { KhataView, OrdersView, RateListView, RidersView } from './views/Commerc
 import { DukanDashboard } from './views/DukanDashboard';
 import { InboxView } from './views/InboxView';
 import { NextGenCommandHub } from './views/NextGenCommandHub';
+import { PersonalMailView, type PersonalMailTab } from './views/PersonalMailView';
 import { SmartEmailAndDnaView } from './views/SmartEmailAndDnaView';
 import {
   BrainView,
@@ -148,10 +149,11 @@ export function TazkoShell() {
   }
 
   const isDukan = activeWorkspace.mode === 'DUKAN';
+  const isPersonalMail = activeWorkspace.mode === 'PERSONAL_MAIL';
   const currentLang = getLanguageByCode(language);
   const dukanCopy = getDukanCopy(language);
 
-  async function switchWorkspaceMode(mode: 'PRO' | 'DUKAN') {
+  async function switchWorkspaceMode(mode: 'PRO' | 'DUKAN' | 'PERSONAL_MAIL') {
     if (!activeWorkspace || activeWorkspace.mode === mode) return;
     try {
       await apiFetch(`/api/v1/workspaces/${activeWorkspace.id}`, {
@@ -159,10 +161,23 @@ export function TazkoShell() {
         workspaceId: activeWorkspace.id,
         body: { mode },
       });
-      if (mode === 'DUKAN' && !['today', 'inbox', 'orders', 'khata', 'dukan_hub', 'admin'].includes(activeView)) {
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem('tazko_offline_briefing_v1');
+      }
+      if (mode === 'PERSONAL_MAIL') {
+        setActiveView('mail_talk');
+      } else if (mode === 'DUKAN' && !['today', 'inbox', 'orders', 'khata', 'dukan_hub', 'admin'].includes(activeView)) {
+        setActiveView('today');
+      } else if (mode === 'PRO' && activeView.startsWith('mail_')) {
         setActiveView('today');
       }
-      showToast(`Switched to ${mode === 'DUKAN' ? '🏪 Simple Dukan Mode' : '🏢 Business Pro Mode'} (zero data loss)`);
+      const modeLabel =
+        mode === 'PERSONAL_MAIL'
+          ? '✉️ Personal Mail Mode (4-Tab Chief of Staff)'
+          : mode === 'DUKAN'
+            ? '🏪 Simple Dukan Mode'
+            : '🏢 Business Pro Mode';
+      showToast(`Switched to ${modeLabel} (zero data loss)`);
       void qc.invalidateQueries({ queryKey: ['me'] });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to switch workspace mode');
@@ -193,12 +208,21 @@ export function TazkoShell() {
   async function logout() {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     window.localStorage.removeItem('tazko_token');
+    window.localStorage.removeItem('tazko_offline_briefing_v1');
     router.push('/login');
   }
 
   // ANTI-BLOAT UX CONSTITUTION:
+  // Personal Mail Mode has EXACTLY 4 primary navigation destinations (Talk, Smart Inbox, Calendar, My DNA).
   // Dukan Mode has EXACTLY 5 primary navigation destinations (Aaj, Messages, Bills & Rider, Khata, Dukan).
-  // Business Pro preserves all advanced destinations plus unified Next-Gen Commerce & Cash OS.
+  // Business Pro preserves all advanced destinations plus unified Next-Gen Commerce & Executive Mail OS.
+  const mailPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
+    { id: 'mail_talk', icon: '🎙️', label: 'Talk' },
+    { id: 'mail_inbox', icon: '📥', label: 'Smart Inbox' },
+    { id: 'mail_calendar', icon: '📅', label: 'Calendar' },
+    { id: 'mail_dna', icon: '🧬', label: 'My DNA' },
+  ];
+
   const dukanPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
     { id: 'today', icon: '☀️', label: dukanCopy.tabs.today },
     { id: 'inbox', icon: '💬', label: dukanCopy.tabs.messages },
@@ -227,9 +251,20 @@ export function TazkoShell() {
     { id: 'admin', icon: '🏛️', label: 'Platform Admin', superAdminOnly: true },
   ];
 
-  const visibleNav = isDukan
-    ? dukanPrimaryNav
-    : proNavItems.filter((item) => !item.superAdminOnly || data.user.isSuperAdmin);
+  const visibleNav = isPersonalMail
+    ? mailPrimaryNav
+    : isDukan
+      ? dukanPrimaryNav
+      : proNavItems.filter((item) => !item.superAdminOnly || data.user.isSuperAdmin);
+
+  const effectiveMailTab: PersonalMailTab =
+    activeView === 'mail_inbox'
+      ? 'inbox'
+      : activeView === 'mail_calendar'
+        ? 'calendar'
+        : activeView === 'mail_dna'
+          ? 'dna'
+          : 'talk';
 
   return (
     <div className="min-h-screen flex" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
@@ -250,10 +285,14 @@ export function TazkoShell() {
                 TAZKO{' '}
                 <span
                   className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                    isDukan ? 'bg-emerald-100 text-emerald-800' : 'bg-indigo-100 text-indigo-700'
+                    isPersonalMail
+                      ? 'bg-violet-100 text-violet-800'
+                      : isDukan
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-indigo-100 text-indigo-700'
                   }`}
                 >
-                  {isDukan ? 'Dukan' : 'Pro'}
+                  {isPersonalMail ? 'Mail' : isDukan ? 'Dukan' : 'Pro'}
                 </span>
               </div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -279,45 +318,88 @@ export function TazkoShell() {
           ))}
         </select>
 
-        {/* 1-Click Pro <-> Dukan Adaptive Switch */}
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl mb-3" style={{ background: 'var(--bg-subtle)' }}>
+        {/* 1-Click Three-Mode Adaptive Switch (Personal Mail / Dukan / Business Pro) */}
+        <div
+          data-testid="three-mode-switcher"
+          className="grid grid-cols-3 gap-1 p-1 rounded-xl mb-3"
+          style={{ background: 'var(--bg-subtle)' }}
+        >
           <button
             type="button"
-            onClick={() => switchWorkspaceMode('PRO')}
-            className={`py-1.5 rounded-lg text-xs font-bold transition ${
-              !isDukan ? 'bg-indigo-600 text-white shadow' : ''
+            data-testid="mode-switch-mail"
+            onClick={() => switchWorkspaceMode('PERSONAL_MAIL')}
+            className={`py-1.5 rounded-lg text-[11px] font-bold transition ${
+              isPersonalMail ? 'bg-violet-600 text-white shadow' : ''
             }`}
           >
-            🏢 Pro
+            ✉️ Mail
           </button>
           <button
             type="button"
+            data-testid="mode-switch-dukan"
             onClick={() => switchWorkspaceMode('DUKAN')}
-            className={`py-1.5 rounded-lg text-xs font-bold transition ${
+            className={`py-1.5 rounded-lg text-[11px] font-bold transition ${
               isDukan ? 'bg-emerald-600 text-white shadow' : ''
             }`}
           >
             🏪 Dukan
           </button>
+          <button
+            type="button"
+            data-testid="mode-switch-pro"
+            onClick={() => switchWorkspaceMode('PRO')}
+            className={`py-1.5 rounded-lg text-[11px] font-bold transition ${
+              !isDukan && !isPersonalMail ? 'bg-indigo-600 text-white shadow' : ''
+            }`}
+          >
+            🏢 Pro
+          </button>
         </div>
 
         {/* Navigation */}
-        <nav data-testid={isDukan ? 'dukan-primary-nav' : 'pro-primary-nav'} className="flex-1 overflow-y-auto space-y-0.5">
+        <nav
+          data-testid={
+            isPersonalMail
+              ? 'mail-primary-nav'
+              : isDukan
+                ? 'dukan-primary-nav'
+                : 'pro-primary-nav'
+          }
+          className="flex-1 overflow-y-auto space-y-0.5"
+        >
           {visibleNav.map((item) => {
-            const active = activeView === item.id;
+            const active = isPersonalMail
+              ? (activeView.startsWith('mail_') ? activeView === item.id : item.id === 'mail_talk')
+              : activeView === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                data-testid={isDukan ? 'dukan-primary-nav-item' : `pro-nav-${item.id}`}
+                data-testid={
+                  isPersonalMail
+                    ? 'mail-primary-nav-item'
+                    : isDukan
+                      ? 'dukan-primary-nav-item'
+                      : `pro-nav-${item.id}`
+                }
                 onClick={() => {
                   setActiveView(item.id);
                   setMobileNavOpen(false);
                 }}
-                className={`w-full flex items-center gap-2.5 px-3 ${isDukan ? 'py-3 text-sm font-bold' : 'py-2 text-xs font-semibold'} rounded-xl transition`}
+                className={`w-full flex items-center gap-2.5 px-3 ${isDukan || isPersonalMail ? 'py-3 text-sm font-bold' : 'py-2 text-xs font-semibold'} rounded-xl transition`}
                 style={{
-                  background: active ? (isDukan ? 'var(--emerald-soft)' : 'var(--bg-active)') : 'transparent',
-                  color: active ? (isDukan ? 'var(--emerald)' : 'var(--accent)') : 'var(--text-secondary)',
+                  background: active
+                    ? isPersonalMail
+                      ? 'var(--bg-active)'
+                      : isDukan
+                        ? 'var(--emerald-soft)'
+                        : 'var(--bg-active)'
+                    : 'transparent',
+                  color: active
+                    ? isDukan
+                      ? 'var(--emerald)'
+                      : 'var(--accent)'
+                    : 'var(--text-secondary)',
                 }}
               >
                 <span>{item.icon}</span>
@@ -325,7 +407,7 @@ export function TazkoShell() {
               </button>
             );
           })}
-          {isDukan && data.user.isSuperAdmin && (
+          {(isDukan || isPersonalMail) && data.user.isSuperAdmin && (
             <button
               type="button"
               onClick={() => setActiveView('admin')}
@@ -427,8 +509,16 @@ export function TazkoShell() {
         )}
 
         {/* Active View inside Unified Consistent Responsive Grid Container */}
-        <main className={`flex-1 overflow-y-auto p-4 sm:p-6 ${isDukan ? 'pb-24 md:pb-6' : ''}`}>
+        <main className={`flex-1 overflow-y-auto p-4 sm:p-6 ${isDukan || isPersonalMail ? 'pb-24 md:pb-6' : ''}`}>
           <div className="w-full max-w-[1480px] mx-auto">
+            {isPersonalMail && activeView !== 'admin' ? (
+              <PersonalMailView
+                workspace={activeWorkspace}
+                activeTab={effectiveMailTab}
+                onOpenVoice={() => setVoiceOpen(true)}
+              />
+            ) : (
+              <>
             {activeView === 'today' &&
               (isDukan ? (
                 <DukanDashboard
@@ -448,7 +538,9 @@ export function TazkoShell() {
                 />
               ))}
             {activeView === 'inbox' && <InboxView workspace={activeWorkspace} />}
-            {activeView === 'email' && <SmartEmailAndDnaView workspace={activeWorkspace} />}
+            {activeView === 'email' && (
+              <SmartEmailAndDnaView workspace={activeWorkspace} onOpenVoice={() => setVoiceOpen(true)} />
+            )}
             {activeView === 'nextgen' && (
               <NextGenCommandHub key={nextGenSection} workspace={activeWorkspace} initialSection={nextGenSection} />
             )}
@@ -497,8 +589,36 @@ export function TazkoShell() {
             {activeView === 'notifications' && <NotificationsView workspace={activeWorkspace} />}
             {activeView === 'settings' && <SettingsView workspace={activeWorkspace} />}
             {activeView === 'admin' && <PlatformAdminView />}
+              </>
+            )}
           </div>
         </main>
+
+        {/* Mobile-First 4-Tab Bottom Navigation Bar in Personal Mail Mode */}
+        {isPersonalMail && (
+          <nav
+            data-testid="mail-mobile-bottom-nav"
+            className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid grid-cols-4 px-1 py-1.5 shadow-lg"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
+          >
+            {mailPrimaryNav.map((item) => {
+              const active = activeView.startsWith('mail_') ? activeView === item.id : item.id === 'mail_talk';
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveView(item.id)}
+                  className={`flex flex-col items-center justify-center py-1 rounded-xl text-[10px] font-extrabold ${
+                    active ? 'text-violet-700 bg-violet-50' : 'opacity-75'
+                  }`}
+                >
+                  <span className="text-base leading-none">{item.icon}</span>
+                  <span className="mt-0.5 truncate max-w-full">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
 
         {/* Mobile-First 5-Tab Bottom Navigation Bar in Dukan Mode */}
         {isDukan && (
@@ -674,7 +794,7 @@ export function TazkoShell() {
 
       {/* Toast */}
       {toastMessage && (
-        <div className={`fixed ${isDukan ? 'bottom-20 md:bottom-4' : 'bottom-4'} right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl max-w-[calc(100vw-32px)]`}>
+        <div className={`fixed ${isDukan || isPersonalMail ? 'bottom-20 md:bottom-4' : 'bottom-4'} right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs font-semibold shadow-xl max-w-[calc(100vw-32px)]`}>
           {toastMessage}
         </div>
       )}

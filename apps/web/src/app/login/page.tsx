@@ -4,7 +4,7 @@ import { apiFetch } from '@/lib/api';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
-type BusinessCategory = 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES';
+type BusinessCategory = 'PERSONAL' | 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES';
 
 const BUSINESS_CARDS: Array<{
   id: BusinessCategory;
@@ -13,6 +13,13 @@ const BUSINESS_CARDS: Array<{
   modeLabel: string;
   desc: string;
 }> = [
+  {
+    id: 'PERSONAL',
+    emoji: '✉️',
+    title: 'Personal Mail & Executive Chief of Staff',
+    modeLabel: 'Personal Mail Mode',
+    desc: 'Private voice-first Email, Calendar scheduling, Attachment X-Ray, Vault & DNA',
+  },
   {
     id: 'RETAIL_SHOP',
     emoji: '🏪',

@@ -322,4 +322,68 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('Scenario 9: Three-Mode Personal Mail (4-tab UX, mode switching, calendar, guardrails, offline cache & mobile 375px)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await expect(page.getByTestId('three-mode-switcher')).toBeVisible({ timeout: 20000 });
+
+    // 1. Switch to Personal Mail mode -> MUST show EXACTLY 4 primary tabs (Talk, Smart Inbox, Calendar, My DNA)
+    await page.getByTestId('mode-switch-mail').click();
+    await expect(page.getByTestId('mail-primary-nav')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('mail-primary-nav-item')).toHaveCount(4);
+    await expect(page.getByTestId('personal-mail-view-talk')).toBeVisible();
+    await expect(page.getByTestId('mail-hero-talk-btn')).toBeVisible();
+    await expect(page.getByTestId('offline-cache-card')).toBeVisible();
+
+    // 2. Navigate Smart Inbox -> verify Outbound Guardrails warn on forgotten attachment
+    await page.getByTestId('mail-primary-nav-item').nth(1).click();
+    await expect(page.getByTestId('personal-mail-view-inbox')).toBeVisible();
+    await page
+      .getByPlaceholder(/test forgotten attachment/i)
+      .fill('Please see the attached invoice ASAP!');
+    await page.getByTestId('run-guardrails-btn').click();
+    await expect(page.getByTestId('guardrail-warnings-list')).toContainText(/attachment|FORGOTTEN_ATTACHMENT/i, {
+      timeout: 10000,
+    });
+
+    // 3. Navigate Calendar tab -> verify OAuth & Sandbox calendar connect UI
+    await page.getByTestId('mail-primary-nav-item').nth(2).click();
+    await expect(page.getByTestId('personal-mail-view-calendar')).toBeVisible();
+    await expect(page.getByTestId('add-sandbox-calendar-btn')).toBeVisible();
+
+    // 4. Navigate My DNA tab -> verify Vault & Relationship Memory UI
+    await page.getByTestId('mail-primary-nav-item').nth(3).click();
+    await expect(page.getByTestId('personal-mail-view-dna')).toBeVisible();
+
+    // 5. Verify 375px mobile viewport in Personal Mail mode has 4-tab bottom nav & zero horizontal overflow
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(page.getByTestId('mail-mobile-bottom-nav')).toBeVisible();
+    const overflowMail375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+    expect(overflowMail375).toBe(false);
+
+    // 6. Switch back to desktop & switch PERSONAL_MAIL -> DUKAN (5 tabs) -> PRO (Executive Mail inside Smart Email & DNA)
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByTestId('mode-switch-dukan').click();
+    await expect(page.getByTestId('dukan-primary-nav')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('dukan-primary-nav-item')).toHaveCount(5);
+
+    await page.getByTestId('mode-switch-pro').click();
+    await expect(page.getByTestId('pro-primary-nav')).toBeVisible({ timeout: 15000 });
+    await page.getByTestId('pro-nav-email').click();
+    await expect(page.getByTestId('email-tab-executive')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('email-tab-calendar')).toBeVisible();
+    await expect(page.getByTestId('email-tab-vault')).toBeVisible();
+
+    // Restore Dukan mode for demo workspace cleanliness
+    await page.getByTestId('mode-switch-dukan').click();
+    await expect(page.getByTestId('dukan-primary-nav')).toBeVisible({ timeout: 15000 });
+
+    expect(pageErrors).toEqual([]);
+  });
 });

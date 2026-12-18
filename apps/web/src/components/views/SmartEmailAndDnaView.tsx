@@ -4,6 +4,7 @@ import { apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { PersonalMailView } from './PersonalMailView';
 
 interface EmailAccount {
   id: string;
@@ -146,11 +147,17 @@ const PRIORITY_COLORS: Record<string, string> = {
   LOW: 'bg-zinc-100 text-zinc-500 border-zinc-200',
 };
 
-export function SmartEmailAndDnaView({ workspace }: { workspace: WorkspaceSummary }) {
+export function SmartEmailAndDnaView({
+  workspace,
+  onOpenVoice,
+}: {
+  workspace: WorkspaceSummary;
+  onOpenVoice?: () => void;
+}) {
   const { showToast } = useUiStore();
   const qc = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState<'inbox' | 'composer' | 'accounts' | 'dna' | 'queue'>('inbox');
+  const [activeTab, setActiveTab] = useState<'inbox' | 'composer' | 'accounts' | 'dna' | 'queue' | 'executive' | 'calendar' | 'vault'>('inbox');
   const [filterAccountId, setFilterAccountId] = useState<string>('');
   const [filterPriority, setFilterPriority] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -486,6 +493,9 @@ export function SmartEmailAndDnaView({ workspace }: { workspace: WorkspaceSummar
               ['accounts', `🔐 Accounts (${accounts.length})`],
               ['dna', `🧬 Communication DNA (${dnaProfiles.length})`],
               ['queue', `⚡ Action Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
+              ['executive', '🎙️ Executive Brief & Guardrails'],
+              ['calendar', '📅 Calendar & Slots'],
+              ['vault', '🧳 Vault & Screener'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -1098,6 +1108,33 @@ export function SmartEmailAndDnaView({ workspace }: { workspace: WorkspaceSummar
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'executive' && (
+        <PersonalMailView
+          workspace={workspace}
+          activeTab="inbox"
+          onOpenVoice={() => onOpenVoice?.()}
+          embeddedInPro
+        />
+      )}
+
+      {activeTab === 'calendar' && (
+        <PersonalMailView
+          workspace={workspace}
+          activeTab="calendar"
+          onOpenVoice={() => onOpenVoice?.()}
+          embeddedInPro
+        />
+      )}
+
+      {activeTab === 'vault' && (
+        <PersonalMailView
+          workspace={workspace}
+          activeTab="dna"
+          onOpenVoice={() => onOpenVoice?.()}
+          embeddedInPro
+        />
       )}
     </div>
   );

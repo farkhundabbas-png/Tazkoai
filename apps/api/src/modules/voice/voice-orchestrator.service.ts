@@ -193,6 +193,16 @@ const ALLOWED_LLM_TOOL_NAMES = [
   'get_rate_list_prices',
   'search_knowledge_base',
   'verify_business_claim',
+  'get_calendar_schedule',
+  'find_free_meeting_slots',
+  'propose_meeting_invite',
+  'get_pre_meeting_briefing',
+  'get_waiting_on_radar',
+  'ask_attachment_xray',
+  'get_thread_three_line_summary',
+  'get_personal_vault',
+  'get_contact_relationship_memory',
+  'get_sender_screener_and_security',
 ] as const;
 
 type AllowedLlmToolName = (typeof ALLOWED_LLM_TOOL_NAMES)[number];
@@ -391,6 +401,16 @@ function buildAuthoritativeVoiceSystemPrompt(prefs: UserVoicePreferencesDto, rep
     '- get_rate_list_prices: Active workspace Rate List products and unit prices. Args: { "query"?: "..." }.',
     '- search_knowledge_base: Workspace Knowledge Base policies and FAQs. Args: { "query": "..." }.',
     '- verify_business_claim: Authoritatively verify whether a message was actually sent externally, a payment was received/verified, or an order was delivered. Args: { "claimType": "MESSAGE_DELIVERY"|"PAYMENT_RECEIVED"|"ORDER_DELIVERY", "customerName"?: "...", "channel"?: "...", "orderNumber"?: "..." }.',
+    '- get_calendar_schedule: Check today, tomorrow, or next 7 days meetings & pending meeting proposals. Args: { "range"?: "today"|"tomorrow"|"7d", "date"?: "YYYY-MM-DD" }.',
+    '- find_free_meeting_slots: Check working-hours free/busy availability slots in the user timezone. Args: { "date"?: "YYYY-MM-DD", "durationMinutes"?: 30|60 }.',
+    '- propose_meeting_invite: Propose a calendar meeting invite for EXPLICIT user approval (never auto-books). Args: { "title": "...", "attendeeEmail"?: "...", "attendeeName"?: "...", "startAt"?: "ISO", "endAt"?: "ISO" }.',
+    '- get_pre_meeting_briefing: Prepare a pre-meeting briefing combining authorized emails, chats, and commitments for the next or named meeting. Args: { "query"?: "..." }.',
+    '- get_waiting_on_radar: List sent emails awaiting a reply from others and overdue follow-ups.',
+    '- ask_attachment_xray: Grounded Q&A over PDF/contract email attachments with verbatim citations. Args: { "filenameQuery"?: "...", "question": "..." }.',
+    '- get_thread_three_line_summary: 3-line executive thread summary (Action Needed, Key Decisions, Open Questions). Args: { "query"?: "..." }.',
+    '- get_personal_vault: Travel, flights, hotel bookings, subscriptions, and bills extracted from authorized emails. Args: { "category"?: "ALL"|"TRAVEL"|"BOOKING"|"SUBSCRIPTION"|"BILL" }.',
+    '- get_contact_relationship_memory: Authorized cross-channel relationship history with a person. Args: { "query": "..." }.',
+    '- get_sender_screener_and_security: First-time sender gatekeeper queue, newsletter noise, sender impersonation & suspicious bank-change alerts.',
     '',
     'OUTPUT STRICT JSON ONLY:',
     '{',
@@ -458,6 +478,16 @@ function mapToolToIntent(toolName: AllowedLlmToolName, label?: string): VoiceInt
     case 'get_rate_list_prices': return 'RATE_LIST';
     case 'search_knowledge_base': return 'KNOWLEDGE_BASE';
     case 'verify_business_claim': return 'FACTUAL_VERIFICATION';
+    case 'get_calendar_schedule': return 'CALENDAR_SCHEDULE';
+    case 'find_free_meeting_slots': return 'CALENDAR_AVAILABILITY';
+    case 'propose_meeting_invite': return 'MEETING_PROPOSAL';
+    case 'get_pre_meeting_briefing': return 'PRE_MEETING_BRIEFING';
+    case 'get_waiting_on_radar': return 'WAITING_ON_RADAR';
+    case 'ask_attachment_xray': return 'ATTACHMENT_XRAY';
+    case 'get_thread_three_line_summary': return 'THREAD_THREE_LINE_SUMMARY';
+    case 'get_personal_vault': return 'PERSONAL_VAULT';
+    case 'get_contact_relationship_memory': return 'RELATIONSHIP_MEMORY';
+    case 'get_sender_screener_and_security': return 'SENDER_SECURITY_SCREENER';
   }
 }
 
@@ -1382,6 +1412,31 @@ export class VoiceOrchestratorService {
             orderNumber: decision.extracted?.topic,
           },
         };
+      case 'CALENDAR_SCHEDULE':
+        return {
+          toolName: 'get_calendar_schedule',
+          toolArgs: {
+            range: /\b(kal|tomorrow)\b/i.test(normalizedTranscript) ? 'tomorrow' : /\b(week|7\s*days|hafta)\b/i.test(normalizedTranscript) ? '7d' : 'today',
+          },
+        };
+      case 'CALENDAR_AVAILABILITY':
+        return { toolName: 'find_free_meeting_slots', toolArgs: { durationMinutes: 30 } };
+      case 'MEETING_PROPOSAL':
+        return { toolName: 'propose_meeting_invite', toolArgs: { title: normalizedTranscript.slice(0, 80) } };
+      case 'PRE_MEETING_BRIEFING':
+        return { toolName: 'get_pre_meeting_briefing', toolArgs: { query: decision.extracted?.query } };
+      case 'WAITING_ON_RADAR':
+        return { toolName: 'get_waiting_on_radar', toolArgs: {} };
+      case 'ATTACHMENT_XRAY':
+        return { toolName: 'ask_attachment_xray', toolArgs: { question: normalizedTranscript } };
+      case 'THREAD_THREE_LINE_SUMMARY':
+        return { toolName: 'get_thread_three_line_summary', toolArgs: {} };
+      case 'PERSONAL_VAULT':
+        return { toolName: 'get_personal_vault', toolArgs: { category: 'ALL' } };
+      case 'RELATIONSHIP_MEMORY':
+        return { toolName: 'get_contact_relationship_memory', toolArgs: { query: decision.extracted?.query ?? normalizedTranscript } };
+      case 'SENDER_SECURITY_SCREENER':
+        return { toolName: 'get_sender_screener_and_security', toolArgs: {} };
       case 'ORDERS':
         return { toolName: 'get_pending_orders', toolArgs: {} };
       case 'CUSTOMERS':
@@ -3129,7 +3184,17 @@ export class VoiceOrchestratorService {
       case 'get_overdue_customer_payments':
       case 'get_rate_list_prices':
       case 'search_knowledge_base':
-      case 'verify_business_claim': {
+      case 'verify_business_claim':
+      case 'get_calendar_schedule':
+      case 'find_free_meeting_slots':
+      case 'propose_meeting_invite':
+      case 'get_pre_meeting_briefing':
+      case 'get_waiting_on_radar':
+      case 'ask_attachment_xray':
+      case 'get_thread_three_line_summary':
+      case 'get_personal_vault':
+      case 'get_contact_relationship_memory':
+      case 'get_sender_screener_and_security': {
         const forwardedArgs =
           params.toolName === 'search_knowledge_base'
             ? { query: String(params.toolArgs.query ?? params.normalizedTranscript) }
@@ -3604,6 +3669,194 @@ export class VoiceOrchestratorService {
           const spokenFallback = isEnglish
             ? `In ${String(d.range ?? 'the selected period')}, you had ${Number(d.totalIncoming ?? 0)} incoming message(s), ${Number(d.totalOutgoingLive ?? 0)} live sent, ${Number(d.totalSandboxSimulated ?? 0)} test-mode simulated, and ${Number(d.unreadConversationsCount ?? 0)} unread conversation(s).`
             : `${String(d.range ?? 'Is muddat')} mein ${Number(d.totalIncoming ?? 0)} incoming messages, ${Number(d.totalOutgoingLive ?? 0)} live sent, ${Number(d.totalSandboxSimulated ?? 0)} test mode simulated, aur ${Number(d.unreadConversationsCount ?? 0)} unread conversations hain.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_calendar_schedule') {
+          const evs = (d.events as Array<{ title: string; startAt: string }>) ?? [];
+          const props = (d.pendingProposals as Array<{ title: string }>) ?? [];
+          visualCards.push({
+            kind: 'calendar',
+            id: 'cal_sched',
+            title: `Calendar — ${String(d.label ?? 'Today')} (${evs.length} event${evs.length === 1 ? '' : 's'})`,
+            channel: 'CALENDAR',
+            priority: evs.length > 0 ? 'IMPORTANT' : 'ROUTINE',
+            bodyPreview: evs.slice(0, 3).map((e) => e.title).join(' · ') || 'No scheduled meetings in this window.',
+          });
+          const spokenFallback =
+            evs.length > 0
+              ? isEnglish
+                ? `You have ${evs.length} meeting(s) for ${String(d.label ?? 'today')}, starting with ${evs[0]!.title}.`
+                : `${String(d.label ?? 'Aaj')} aapki ${evs.length} meetings hain, sabse pehli "${evs[0]!.title}" hai.`
+              : isEnglish
+                ? `Your calendar is clear for ${String(d.label ?? 'today')}${props.length > 0 ? ` (${props.length} meeting proposal waiting for approval)` : ''}.`
+                : `${String(d.label ?? 'Aaj')} aapka calendar khali hai${props.length > 0 ? ` (${props.length} meeting proposal approval ke liye pending hai)` : ''}.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'find_free_meeting_slots') {
+          const slots = (d.availableSlots as Array<{ label: string }>) ?? [];
+          visualCards.push({
+            kind: 'calendar_slots',
+            id: 'cal_slots',
+            title: `Available Slots — ${String(d.dateKey ?? 'Today')} (${String(d.timezone ?? '')})`,
+            channel: 'CALENDAR',
+            priority: 'ROUTINE',
+            bodyPreview: slots.slice(0, 3).map((s) => s.label).join(' · ') || 'No open working-hour slots left.',
+          });
+          const spokenFallback =
+            slots.length > 0
+              ? isEnglish
+                ? `I found ${slots.length} open slot(s), starting with ${slots[0]!.label}.`
+                : `Aapke paas ${slots.length} khali slots hain — sabse pehla ${slots[0]!.label} hai.`
+              : isEnglish
+                ? 'No open working-hour slots are available on that date.'
+                : 'Is tarikh par working hours mein koi khali slot nahi hai.';
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'propose_meeting_invite') {
+          const prop = (d.proposal as { id: string; title: string; proposedStartAt: string }) ?? null;
+          const conflict = Boolean(d.conflictDetected);
+          visualCards.push({
+            kind: 'meeting_proposal',
+            id: prop?.id ?? 'mtg_prop',
+            title: `Meeting Proposal Ready (Approval Required)`,
+            channel: 'CALENDAR',
+            priority: conflict ? 'URGENT' : 'IMPORTANT',
+            bodyPreview: `${prop?.title ?? 'Meeting'} · ${conflict ? 'Warning: overlaps an existing event!' : 'Pending your explicit approval in Calendar.'}`,
+          });
+          const spokenFallback = isEnglish
+            ? `I have prepared a meeting proposal for "${prop?.title ?? 'your meeting'}". Please review and approve it in Calendar before booking.`
+            : `Maine "${prop?.title ?? 'meeting'}" ka proposal tayar kar diya hai. Book karne se pehle Calendar mein review aur approve kar lein.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_pre_meeting_briefing') {
+          if (!d.found) {
+            return {
+              spokenFallback: isEnglish ? String(d.message ?? 'No upcoming meeting found.') : 'Abhi koi aane wali meeting nahi mili.',
+              visualCards,
+              nextActionSuggestions,
+            };
+          }
+          const ev = d.event as { title: string; startAt: string };
+          const threads = (d.relatedEmailThreads as Array<{ subject: string }>) ?? [];
+          const comms = (d.openCommitments as Array<{ summary: string }>) ?? [];
+          visualCards.push({
+            kind: 'pre_meeting_briefing',
+            id: `brief_${ev.title}`,
+            title: `Pre-Meeting Brief — ${ev.title}`,
+            channel: 'CALENDAR',
+            priority: 'IMPORTANT',
+            bodyPreview: `${threads.length} related email thread(s) · ${comms.length} open commitment(s).`,
+          });
+          const spokenFallback = isEnglish
+            ? `For your upcoming meeting "${ev.title}", I found ${threads.length} related email thread(s) and ${comms.length} open commitment(s).`
+            : `Aapki agli meeting "${ev.title}" ke liye ${threads.length} related email threads aur ${comms.length} open commitments mili hain.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_waiting_on_radar') {
+          const count = Number(d.itemsCount ?? 0);
+          const overdue = Number(d.overdueCount ?? 0);
+          const items = (d.items as Array<{ recipientEmail: string; subject: string; hoursWaiting: number }>) ?? [];
+          visualCards.push({
+            kind: 'waiting_on',
+            id: 'waiting_on_radar',
+            title: `Waiting-On Radar (${count} total · ${overdue} overdue)`,
+            channel: 'EMAIL',
+            priority: overdue > 0 ? 'IMPORTANT' : 'ROUTINE',
+            bodyPreview: items.slice(0, 3).map((i) => `${i.recipientEmail} (${i.hoursWaiting}h)`).join(' · ') || 'No unanswered sent emails.',
+          });
+          const spokenFallback =
+            count > 0
+              ? isEnglish
+                ? `You are waiting on ${count} email reply(ies) (${overdue} overdue), led by ${items[0]!.recipientEmail} on "${items[0]!.subject}".`
+                : `Aap ${count} emails ke jawab ka intezar kar rahe hain (${overdue} overdue hain), sabse pehle ${items[0]!.recipientEmail} ("${items[0]!.subject}").`
+              : isEnglish
+                ? 'Nobody owes you an overdue email reply right now.'
+                : 'Abhi koi overdue sent email jawab ke intezar mein nahi hai.';
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'ask_attachment_xray') {
+          const citations = (d.citations as Array<{ sourceFilename: string; paragraphIndex: number; quote: string }>) ?? [];
+          visualCards.push({
+            kind: 'attachment_xray',
+            id: String(d.attachmentId ?? 'att_xray'),
+            title: `Attachment X-Ray — ${String(d.filename ?? 'Document')}`,
+            channel: 'EMAIL',
+            priority: 'IMPORTANT',
+            bodyPreview: citations[0] ? `Para ${citations[0].paragraphIndex}: "${citations[0].quote}"` : String(d.answer ?? ''),
+          });
+          return { spokenFallback: String(d.answer ?? ''), visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_thread_three_line_summary') {
+          const s = d.threeLineSummary as { actionNeeded: string; keyDecisions: string[]; openQuestions: string[] };
+          visualCards.push({
+            kind: 'three_line_summary',
+            id: String(d.threadId ?? 'thread_3l'),
+            title: `3-Line Summary — ${String(d.subject ?? 'Thread')}`,
+            channel: 'EMAIL',
+            priority: 'IMPORTANT',
+            bodyPreview: `Action: ${s.actionNeeded} · Decisions: ${s.keyDecisions.length} · Open Questions: ${s.openQuestions.length}`,
+          });
+          const spokenFallback = isEnglish
+            ? `Action needed: ${s.actionNeeded}. Key decisions: ${s.keyDecisions[0] ?? 'None'}. Open questions: ${s.openQuestions[0] ?? 'None'}.`
+            : `Zaroori kaam: ${s.actionNeeded}. Ahem faislay: ${s.keyDecisions[0] ?? 'Koi nahi'}. Baqi sawal: ${s.openQuestions[0] ?? 'Koi nahi'}.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_personal_vault') {
+          const count = Number(d.count ?? 0);
+          const items = (d.items as Array<{ category: string; title: string; amount: string | null }>) ?? [];
+          visualCards.push({
+            kind: 'personal_vault',
+            id: 'personal_vault',
+            title: `Personal Vault (${count} item${count === 1 ? '' : 's'})`,
+            channel: 'VAULT',
+            priority: 'ROUTINE',
+            bodyPreview: items.slice(0, 3).map((i) => `[${i.category}] ${i.title}${i.amount ? ` (${i.amount})` : ''}`).join(' · ') || 'No travel, bookings, subscriptions, or bills extracted yet.',
+          });
+          const spokenFallback =
+            count > 0
+              ? isEnglish
+                ? `Your Personal Vault has ${count} item(s), including ${items[0]!.title}.`
+                : `Aapke Personal Vault mein ${count} items hain, jin mein "${items[0]!.title}" shamil hai.`
+              : isEnglish
+                ? 'Your Personal Vault has no travel, booking, subscription, or bill items yet.'
+                : 'Aapke Personal Vault mein abhi koi travel, booking, subscription ya bill record nahi hai.';
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_contact_relationship_memory') {
+          const eCount = Number(d.authorizedEmailsCount ?? 0);
+          const chats = (d.chatAndBusinessRecords as Array<{ name: string }>) ?? [];
+          visualCards.push({
+            kind: 'relationship_memory',
+            id: `rel_${String(d.query ?? '')}`,
+            title: `Relationship Memory — ${String(d.query ?? '')}`,
+            channel: 'MEMORY',
+            priority: 'ROUTINE',
+            bodyPreview: `${eCount} authorized email(s) · ${chats.length} matched business/chat contact(s).`,
+          });
+          const spokenFallback = isEnglish
+            ? `For ${String(d.query ?? 'this contact')}, I found ${eCount} authorized email(s) and ${chats.length} chat/business record(s).`
+            : `${String(d.query ?? 'Is contact')} ke saath ${eCount} authorized emails aur ${chats.length} chat ya business records maujood hain.`;
+          return { spokenFallback, visualCards, nextActionSuggestions };
+        }
+        if (toolName === 'get_sender_screener_and_security') {
+          const alertsCount = Number(d.securityAlertsCount ?? 0);
+          const firstCount = Number(d.firstTimeSendersCount ?? 0);
+          visualCards.push({
+            kind: 'security_screener',
+            id: 'sender_security',
+            title: `Email Security (${alertsCount} alert${alertsCount === 1 ? '' : 's'}) · Screener (${firstCount} new sender${firstCount === 1 ? '' : 's'})`,
+            channel: 'SECURITY',
+            priority: alertsCount > 0 ? 'URGENT' : 'ROUTINE',
+            bodyPreview: `${alertsCount} impersonation/bank-change alert(s), ${firstCount} first-time sender(s), ${Number(d.noiseNewslettersCount ?? 0)} newsletter(s).`,
+          });
+          const spokenFallback =
+            alertsCount > 0
+              ? isEnglish
+                ? `Warning: I found ${alertsCount} high-risk email security alert(s) and ${firstCount} first-time sender(s) to review.`
+                : `Khabardar: ${alertsCount} security alerts (impersonation ya bank change risk) aur ${firstCount} naye senders review ke liye hain.`
+              : isEnglish
+                ? `No impersonation or bank-change alerts found. You have ${firstCount} first-time sender(s) in your screener.`
+                : `Koi impersonation ya bank-change alert nahi mila. Screener mein ${firstCount} naye senders hain.`;
           return { spokenFallback, visualCards, nextActionSuggestions };
         }
         const spokenFallback = isEnglish

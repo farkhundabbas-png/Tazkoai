@@ -7,6 +7,10 @@ export type NavView =
   | 'today'
   | 'inbox'
   | 'email'
+  | 'mail_talk'
+  | 'mail_inbox'
+  | 'mail_calendar'
+  | 'mail_dna'
   | 'orders'
   | 'khata'
   | 'dukan_hub'
@@ -27,8 +31,9 @@ export interface WorkspaceSummary {
   id: string;
   name: string;
   slug: string;
-  mode: 'PRO' | 'DUKAN';
-  businessCategory: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES';
+  mode: 'PRO' | 'DUKAN' | 'PERSONAL_MAIL';
+  businessCategory: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES' | 'PERSONAL' | 'PERSONAL_EXECUTIVE';
+  isPersonalPrivate?: boolean;
   defaultLanguage: string;
   currency: string;
   aiTrustMode: 'COPILOT' | 'AFTER_HOURS' | 'SMART_AUTOPILOT';
@@ -87,7 +92,16 @@ export const useUiStore = create<UiState>((set) => ({
   setNextGenSection: (nextGenSection) => set({ nextGenSection }),
   navigateToFeature: (activeView, section) =>
     set((s) => ({ activeView, nextGenSection: section ?? s.nextGenSection })),
-  setActiveWorkspaceId: (activeWorkspaceId) => set({ activeWorkspaceId, selectedConversationId: null }),
+  setActiveWorkspaceId: (activeWorkspaceId) => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem('tazko_offline_briefing_v1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    set({ activeWorkspaceId, selectedConversationId: null });
+  },
   setSelectedConversationId: (selectedConversationId) => set({ selectedConversationId }),
   setLanguage: (language) => {
     if (typeof document !== 'undefined') {

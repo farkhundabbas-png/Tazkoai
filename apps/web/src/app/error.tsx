@@ -2,7 +2,7 @@
 
 import { useEffect } from 'react';
 
-export default function AppErrorBoundary({
+export default function GlobalError({
   error,
   reset,
 }: {
@@ -10,44 +10,47 @@ export default function AppErrorBoundary({
   reset: () => void;
 }) {
   useEffect(() => {
-    const msg = error?.message ?? '';
+    const msg = error?.message || '';
     if (
-      typeof window !== 'undefined' &&
-      (msg.includes('ChunkLoadError') || msg.includes('Loading chunk') || msg.includes('Failed to fetch dynamically imported module'))
+      msg.includes('ChunkLoadError') ||
+      msg.includes('Loading chunk') ||
+      msg.includes('Failed to fetch dynamically imported module')
     ) {
-      const key = 'tazko_chunk_reload_once';
+      const key = 'tazko_error_boundary_reload_v1';
       if (!window.sessionStorage.getItem(key)) {
-        window.sessionStorage.setItem(key, '1');
+        window.sessionStorage.setItem(key, String(Date.now()));
         window.location.reload();
       }
     }
   }, [error]);
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-6" style={{ background: 'var(--bg-app)', color: 'var(--text-primary)' }}>
-      <div className="tazko-card max-w-md w-full p-6 space-y-4 text-center shadow-lg">
-        <div className="w-12 h-12 mx-auto rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-2xl font-bold">
-          ⚡
-        </div>
-        <h2 className="text-lg font-extrabold">TAZKO Workspace Recovery</h2>
-        <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-          The page encountered a temporary client interruption or updated build assets. Your workspace data and drafts are safely preserved in PostgreSQL.
+    <div className="min-h-screen flex items-center justify-center p-6 bg-slate-50 text-slate-900">
+      <div className="max-w-md w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 text-center">
+        <div className="text-3xl">⚡</div>
+        <h2 className="text-lg font-extrabold">TAZKO recovered from a browser update</h2>
+        <p className="text-xs text-slate-600">
+          {error?.message
+            ? `Error: ${error.message}`
+            : 'A client-side rendering issue occurred. Reloading cleanly restores your workspace without data loss.'}
         </p>
         <div className="flex items-center justify-center gap-2 pt-1">
           <button
             type="button"
             onClick={() => reset()}
-            className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
+            className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold hover:bg-slate-50"
           >
-            ↻ Retry View
+            Try Again
           </button>
           <button
             type="button"
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 rounded-xl border text-xs font-bold"
-            style={{ borderColor: 'var(--border-strong)' }}
+            onClick={() => {
+              window.sessionStorage.removeItem('tazko_error_boundary_reload_v1');
+              window.location.reload();
+            }}
+            className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
           >
-            Reload App
+            Reload Workspace
           </button>
         </div>
       </div>

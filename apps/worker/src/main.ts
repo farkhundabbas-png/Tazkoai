@@ -235,7 +235,8 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
           : null;
         if (
           !action ||
-          action.status !== 'APPROVED' ||
+          !['APPROVED', 'SCHEDULED'].includes(action.status) ||
+          !action.approvedAt ||
           expired ||
           linkedConv?.aiFirewallLocked ||
           (expectedVersion > 0 && action.version !== expectedVersion)

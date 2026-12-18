@@ -107,11 +107,15 @@ export class TazkoAuthGuard implements CanActivate {
 
     const membership = await prisma.workspaceMembership.findUnique({
       where: { workspaceId_userId: { workspaceId, userId: auth.userId } },
-      include: { workspace: { select: { id: true, isSuspended: true } } },
+      include: { workspace: { select: { id: true, isSuspended: true, isPersonalPrivate: true, ownerUserId: true } } },
     });
 
     if (!membership) {
       throw new ForbiddenException('Cross-workspace access denied');
+    }
+
+    if (membership.workspace.isPersonalPrivate && membership.workspace.ownerUserId && membership.workspace.ownerUserId !== auth.userId) {
+      throw new ForbiddenException('Private personal workspace is restricted strictly to its owner');
     }
 
     if (membership.workspace.isSuspended && !auth.isSuperAdmin) {

@@ -29,7 +29,8 @@ const RegisterSchema = z.object({
   password: z.string().min(8).max(128),
   phone: z.string().max(32).optional(),
   workspaceName: z.string().min(2).max(120).optional(),
-  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES']).optional(),
+  mode: z.enum(['PRO', 'DUKAN', 'PERSONAL_MAIL']).optional(),
+  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES', 'PERSONAL', 'PERSONAL_EXECUTIVE']).optional(),
 });
 
 const LoginSchema = z.object({
@@ -71,8 +72,15 @@ export class AuthController {
     }
 
     const passwordHash = hashPassword(data.password);
-    const category = data.businessCategory ?? 'ONLINE_BRAND';
-    const mode = category === 'RETAIL_SHOP' || category === 'WHOLESALER' ? 'DUKAN' : 'PRO';
+    const category = data.businessCategory ?? (data.mode === 'PERSONAL_MAIL' ? 'PERSONAL' : 'ONLINE_BRAND');
+    const mode =
+      data.mode ??
+      (category === 'PERSONAL' || category === 'PERSONAL_EXECUTIVE'
+        ? 'PERSONAL_MAIL'
+        : category === 'RETAIL_SHOP' || category === 'WHOLESALER'
+          ? 'DUKAN'
+          : 'PRO');
+    const isPersonalPrivate = mode === 'PERSONAL_MAIL';
 
     const result = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
@@ -102,11 +110,15 @@ export class AuthController {
             slug: slugify(data.workspaceName),
             mode,
             businessCategory: category,
+            isPersonalPrivate,
+            ownerUserId: isPersonalPrivate ? user.id : null,
             onboardingCompleted: true,
             enabledModules:
-              mode === 'DUKAN'
-                ? ['today', 'inbox', 'orders', 'khata', 'ratelist', 'riders', 'channels', 'reports']
-                : ['today', 'inbox', 'orders', 'khata', 'brain', 'channels', 'contacts', 'commitments', 'team', 'reports'],
+              mode === 'PERSONAL_MAIL'
+                ? ['mail_talk', 'mail_inbox', 'mail_calendar', 'mail_dna']
+                : mode === 'DUKAN'
+                  ? ['today', 'inbox', 'orders', 'khata', 'ratelist', 'riders', 'channels', 'reports']
+                  : ['today', 'inbox', 'orders', 'khata', 'brain', 'channels', 'contacts', 'commitments', 'team', 'reports'],
             memberships: {
               create: { userId: user.id, role: 'OWNER' },
             },
@@ -224,6 +236,10 @@ export class AuthController {
   async logout(@Req() req: AuthenticatedRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     if (req.auth?.sessionId) {
       await prisma.session.deleteMany({ where: { id: req.auth.sessionId } });
+    }
+    // MANDATORY PRIVACY CLEANUP: wipe user's opt-in offline briefing caches on logout!
+    if (req.auth?.userId) {
+      await prisma.offlineBriefingCache.deleteMany({ where: { ownerUserId: req.auth.userId } });
     }
     reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
     return { ok: true };

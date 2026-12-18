@@ -56,6 +56,16 @@ export type VoiceIntent =
   | 'CHANNELS_STATUS'
   | 'COMM_ANALYTICS'
   | 'FACTUAL_VERIFICATION'
+  | 'CALENDAR_SCHEDULE'
+  | 'CALENDAR_AVAILABILITY'
+  | 'MEETING_PROPOSAL'
+  | 'PRE_MEETING_BRIEFING'
+  | 'WAITING_ON_RADAR'
+  | 'ATTACHMENT_XRAY'
+  | 'THREAD_THREE_LINE_SUMMARY'
+  | 'PERSONAL_VAULT'
+  | 'RELATIONSHIP_MEMORY'
+  | 'SENDER_SECURITY_SCREENER'
   | 'ORDERS'
   | 'CUSTOMERS'
   | 'CREDIT_LEDGER'
@@ -458,6 +468,40 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
   }
   if (/\b(communication\s+analytics|message\s+analytics|inbox\s+report|communication\s+report)\b/i.test(lower)) {
     return { intent: 'COMM_ANALYTICS', confidence: 0.95 };
+  }
+
+  // 18c. Personal Mail & Executive Calendar Intents (strictly scoped to authorized user data)
+  if (/\b(pre[\s-]*meeting|meeting\s+brief|meeting\s+se\s+pehle|agli\s+meeting\s+ki\s+tayari|next\s+meeting\s+brief)\b/i.test(lower)) {
+    return { intent: 'PRE_MEETING_BRIEFING', confidence: 0.96, extracted: { query: text } };
+  }
+  if (/\b(free\s+slots?|when\s+am\s+i\s+free|kab\s+free\s+hoon|availability|khali\s+waqt|slot\s+batao)\b/i.test(lower)) {
+    return { intent: 'CALENDAR_AVAILABILITY', confidence: 0.96 };
+  }
+  if (/\b(schedule\s+(?:a\s+)?meeting|book\s+(?:a\s+)?meeting|meeting\s+set\s+karo|meeting\s+invite|propose\s+(?:a\s+)?meeting)\b/i.test(lower)) {
+    return { intent: 'MEETING_PROPOSAL', confidence: 0.95, extracted: { query: text } };
+  }
+  if (/\b(calendar|meetings?\s+(?:today|tomorrow|aaj|kal|this\s+week)|aaj\s+ki\s+meetings?|kal\s+ki\s+meetings?|my\s+schedule)\b/i.test(lower)) {
+    const range = /\b(kal|tomorrow)\b/i.test(lower) ? 'yesterday' : /\b(week|7\s*days|hafta)\b/i.test(lower) ? '7d' : 'today';
+    return { intent: 'CALENDAR_SCHEDULE', confidence: 0.96, extracted: { range, query: text } };
+  }
+  if (/\b(waiting[\s-]*on|kis\s+ka\s+reply\s+pending|who\s+hasn'?t\s+replied|kisne\s+jawab\s+nahi\s+diya|awaiting\s+reply\s+from)\b/i.test(lower)) {
+    return { intent: 'WAITING_ON_RADAR', confidence: 0.96 };
+  }
+  if (/\b(attachment|contract|pdf|x[\s-]*ray|clause|auto[\s-]*renew|termination\s+clause|document\s+mein\s+kya)\b/i.test(lower)) {
+    return { intent: 'ATTACHMENT_XRAY', confidence: 0.95, extracted: { query: text } };
+  }
+  if (/\b(three[\s-]*line|3[\s-]*line|teen\s+line|decisions\s+and\s+questions|thread\s+summary)\b/i.test(lower)) {
+    return { intent: 'THREAD_THREE_LINE_SUMMARY', confidence: 0.95, extracted: { query: text } };
+  }
+  if (/\b(vault|flights?|boarding|hotel\s+booking|subscriptions?|utility\s+bills?|upcoming\s+travel|bookings?\s+batao)\b/i.test(lower)) {
+    return { intent: 'PERSONAL_VAULT', confidence: 0.95, extracted: { query: text } };
+  }
+  if (/\b(relationship\s+memory|history\s+with|saari\s+baat\s*cheet|cross[\s-]*channel\s+history)\b/i.test(lower)) {
+    const m = text.match(/(?:with|se|of)\s+([A-Za-z0-9._@ -]{2,40})/i);
+    return { intent: 'RELATIONSHIP_MEMORY', confidence: 0.95, extracted: { query: m?.[1]?.trim() ?? text } };
+  }
+  if (/\b(impersonation|phishing|suspicious\s+email|bank\s+change\s+alert|first[\s-]*time\s+sender|screener|security\s+alerts?|unsubscribe\s+list)\b/i.test(lower)) {
+    return { intent: 'SENDER_SECURITY_SCREENER', confidence: 0.96 };
   }
 
   // 19. Explicit Full-Platform Business Queries (Dukan + Business Pro — narrow explicit phrases, NEVER fires on car battery!)

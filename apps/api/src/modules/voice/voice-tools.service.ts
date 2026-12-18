@@ -8,6 +8,8 @@ import { Decimal } from 'decimal.js';
 import { z } from 'zod';
 import { resolveWorkspaceDateRange } from '../../common/workspace-time.js';
 import { BusinessAnalyticsService } from '../analytics/business-analytics.service.js';
+import { CalendarService } from '../executive-mail/calendar.service.js';
+import { ExecutiveMailService } from '../executive-mail/executive-mail.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -200,6 +202,88 @@ export const BUSINESS_VOICE_TOOL_SCHEMAS: Array<{
       required: ['claimType'],
     },
   },
+  // ---- 10 EXECUTIVE PERSONAL MAIL & CALENDAR VOICE TOOLS ----
+  {
+    type: 'function',
+    name: 'get_calendar_schedule',
+    kind: 'READ_ONLY',
+    description: 'Check today, tomorrow, or next 7 days calendar meetings and pending meeting proposals.',
+    parameters: { type: 'object', properties: { range: { type: 'string', enum: ['today', 'tomorrow', '7d'] }, date: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'find_free_meeting_slots',
+    kind: 'READ_ONLY',
+    description: 'Check free/busy availability and find open meeting slots within working hours in the user timezone.',
+    parameters: { type: 'object', properties: { date: { type: 'string' }, durationMinutes: { type: 'number' }, timezone: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'propose_meeting_invite',
+    kind: 'PROPOSED_ACTION',
+    description: 'Propose a calendar meeting invite for explicit user approval (NEVER auto-books without approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        attendeeEmail: { type: 'string' },
+        attendeeName: { type: 'string' },
+        startAt: { type: 'string' },
+        endAt: { type: 'string' },
+        timezone: { type: 'string' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_pre_meeting_briefing',
+    kind: 'READ_ONLY',
+    description: 'Prepare a pre-meeting briefing for the next or named meeting combining authorized emails, chats, and commitments.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_waiting_on_radar',
+    kind: 'READ_ONLY',
+    description: 'List people/emails you are waiting on a reply from and overdue follow-ups.',
+    parameters: { type: 'object', properties: { slaHours: { type: 'number' } } },
+  },
+  {
+    type: 'function',
+    name: 'ask_attachment_xray',
+    kind: 'READ_ONLY',
+    description: 'Answer grounded questions about PDF/document/contract email attachments with verbatim citations.',
+    parameters: { type: 'object', properties: { filenameQuery: { type: 'string' }, question: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_thread_three_line_summary',
+    kind: 'READ_ONLY',
+    description: 'Generate a 3-line executive email thread summary: Action Needed, Key Decisions, and Open Questions.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_personal_vault',
+    kind: 'READ_ONLY',
+    description: 'List private Travel, Bookings, Subscriptions, and Bills extracted from authorized emails.',
+    parameters: { type: 'object', properties: { category: { type: 'string', enum: ['ALL', 'TRAVEL', 'BOOKING', 'SUBSCRIPTION', 'BILL'] } } },
+  },
+  {
+    type: 'function',
+    name: 'get_contact_relationship_memory',
+    kind: 'READ_ONLY',
+    description: 'Retrieve authorized cross-channel history (emails, chats, commitments, orders) for a specific person.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  },
+  {
+    type: 'function',
+    name: 'get_sender_screener_and_security',
+    kind: 'READ_ONLY',
+    description: 'Check first-time sender gatekeeper queue, noise newsletters, impersonation risks, and suspicious bank-change alerts.',
+    parameters: { type: 'object', properties: {} },
+  },
   {
     type: 'function',
     name: 'get_outstanding_credit_balances',
@@ -359,7 +443,11 @@ export const BUSINESS_VOICE_TOOL_SCHEMAS: Array<{
 
 @Injectable()
 export class VoiceToolsService {
-  constructor(@Inject(BusinessAnalyticsService) private readonly analytics: BusinessAnalyticsService) {}
+  constructor(
+    @Inject(BusinessAnalyticsService) private readonly analytics: BusinessAnalyticsService,
+    @Inject(CalendarService) private readonly calendar: CalendarService,
+    @Inject(ExecutiveMailService) private readonly execMail: ExecutiveMailService,
+  ) {}
 
   private assertPerm(role: WorkspaceRole, perm: Parameters<typeof hasPermission>[1]) {
     if (!hasPermission(role, perm)) {
@@ -1233,6 +1321,171 @@ export class VoiceToolsService {
                   createdAt: latest.createdAt,
                 }
               : null,
+          },
+        };
+      }
+
+      case 'get_calendar_schedule': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const rawRange = typeof rawArgs.range === 'string' ? rawArgs.range.toLowerCase() : 'today';
+        const range = rawRange === 'tomorrow' || rawRange === '7d' ? rawRange : 'today';
+        const dateKey = typeof rawArgs.date === 'string' ? rawArgs.date : undefined;
+        const data = await this.calendar.listSchedule({
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          role: ctx.role,
+          range,
+          dateKey,
+        });
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'find_free_meeting_slots': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const dateKey = typeof rawArgs.date === 'string' ? rawArgs.date : undefined;
+        const durationMinutes = typeof rawArgs.durationMinutes === 'number' ? rawArgs.durationMinutes : 30;
+        const timezone = typeof rawArgs.timezone === 'string' ? rawArgs.timezone : undefined;
+        const data = await this.calendar.findAvailabilitySlots({
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          role: ctx.role,
+          dateKey,
+          durationMinutes,
+          timezone,
+        });
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'propose_meeting_invite': {
+        this.assertPerm(ctx.role, 'inbox:reply');
+        const title = String(rawArgs.title ?? 'Meeting').trim() || 'Meeting';
+        const attendeeEmail = typeof rawArgs.attendeeEmail === 'string' && rawArgs.attendeeEmail.includes('@') ? rawArgs.attendeeEmail : undefined;
+        const attendeeName = typeof rawArgs.attendeeName === 'string' ? rawArgs.attendeeName : undefined;
+        // Default to next available 30-min slot if exact times weren't supplied
+        let startIso = typeof rawArgs.startAt === 'string' ? rawArgs.startAt : '';
+        let endIso = typeof rawArgs.endAt === 'string' ? rawArgs.endAt : '';
+        if (!startIso || !endIso) {
+          const avail = await this.calendar.findAvailabilitySlots({
+            workspaceId: ctx.workspaceId,
+            userId: ctx.userId,
+            role: ctx.role,
+            durationMinutes: 30,
+          });
+          if (avail.availableSlots[0]) {
+            startIso = avail.availableSlots[0].startAt;
+            endIso = avail.availableSlots[0].endAt;
+          } else {
+            const s = new Date(Date.now() + 2 * 60 * 60 * 1000);
+            const e = new Date(s.getTime() + 30 * 60 * 1000);
+            startIso = s.toISOString();
+            endIso = e.toISOString();
+          }
+        }
+        const res = await this.calendar.proposeMeeting({
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          role: ctx.role,
+          title,
+          attendees: attendeeEmail ? [{ email: attendeeEmail, name: attendeeName }] : [],
+          proposedStartAt: startIso,
+          proposedEndAt: endIso,
+          timezone: typeof rawArgs.timezone === 'string' ? rawArgs.timezone : ws.timezone || 'Asia/Karachi',
+        });
+        return { toolName, kind: 'PROPOSED_ACTION', ok: true, data: res };
+      }
+
+      case 'get_pre_meeting_briefing': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const query = typeof rawArgs.query === 'string' ? rawArgs.query : undefined;
+        const data = await this.calendar.getPreMeetingBriefing({
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          role: ctx.role,
+          query,
+        });
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_waiting_on_radar': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const slaHours = typeof rawArgs.slaHours === 'number' ? rawArgs.slaHours : 24;
+        const data = await this.execMail.getWaitingOnRadar(ctx.workspaceId, ctx.userId, ctx.role, slaHours);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'ask_attachment_xray': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const filenameQuery = typeof rawArgs.filenameQuery === 'string' ? rawArgs.filenameQuery.trim().toLowerCase() : '';
+        const question = typeof rawArgs.question === 'string' ? rawArgs.question : '';
+        const { attachments } = await this.execMail.listAuthorizedAttachments(ctx.workspaceId, ctx.userId, ctx.role);
+        const match =
+          (filenameQuery
+            ? attachments.find((a) => `${a.filename} ${a.subject}`.toLowerCase().includes(filenameQuery))
+            : null) ?? attachments.find((a) => a.hasExtractedText) ?? attachments[0];
+        if (!match) {
+          return { toolName, kind: 'READ_ONLY', ok: false, error: 'No authorized email attachments found to inspect.' };
+        }
+        const data = await this.execMail.analyzeAndAskAttachment({
+          workspaceId: ctx.workspaceId,
+          userId: ctx.userId,
+          role: ctx.role,
+          attachmentId: match.id,
+          question,
+        });
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_thread_three_line_summary': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const q = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+        const accountIds = await this.execMail.getAccessibleEmailAccountIds(ctx.workspaceId, ctx.userId, ctx.role);
+        if (accountIds.length === 0) {
+          return { toolName, kind: 'READ_ONLY', ok: false, error: 'No connected email accounts available.' };
+        }
+        const thread = await prisma.emailThread.findFirst({
+          where: {
+            workspaceId: ctx.workspaceId,
+            accountId: { in: accountIds },
+            ...(q ? { OR: [{ subject: { contains: q, mode: 'insensitive' } }, { snippet: { contains: q, mode: 'insensitive' } }] } : {}),
+          },
+          orderBy: { lastMessageAt: 'desc' },
+        });
+        if (!thread) return { toolName, kind: 'READ_ONLY', ok: false, error: 'No matching authorized email thread found.' };
+        const data = await this.execMail.getThreeLineThreadSummary(ctx.workspaceId, ctx.userId, ctx.role, thread.id);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_personal_vault': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const category = typeof rawArgs.category === 'string' ? rawArgs.category : 'ALL';
+        const data = await this.execMail.extractAndListVaultItems(ctx.workspaceId, ctx.userId, ctx.role, category);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_contact_relationship_memory': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const query = String(rawArgs.query ?? '').trim();
+        if (!query) return { toolName, kind: 'READ_ONLY', ok: false, error: 'Contact name or email is required.' };
+        const data = await this.execMail.getContactRelationshipMemory(ctx.workspaceId, ctx.userId, ctx.role, query);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_sender_screener_and_security': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const [screener, security] = await Promise.all([
+          this.execMail.getSenderScreenerQueue(ctx.workspaceId, ctx.userId, ctx.role),
+          this.execMail.scanInboundSecurityAlerts(ctx.workspaceId, ctx.userId, ctx.role),
+        ]);
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            firstTimeSendersCount: screener.firstTimeSenders.length,
+            firstTimeSenders: screener.firstTimeSenders.slice(0, 6),
+            noiseNewslettersCount: screener.noiseNewsletters.length,
+            securityAlertsCount: security.alerts.length,
+            securityAlerts: security.alerts.slice(0, 6),
           },
         };
       }

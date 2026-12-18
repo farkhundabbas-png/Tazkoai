@@ -14,6 +14,9 @@ import { CommunicationController } from './modules/communication/communication.c
 import { CommunicationIntelligenceService } from './modules/communication/communication-intelligence.service.js';
 import { EmailConnectorsService } from './modules/email/email-connectors.service.js';
 import { EmailController } from './modules/email/email.controller.js';
+import { CalendarService } from './modules/executive-mail/calendar.service.js';
+import { ExecutiveMailController } from './modules/executive-mail/executive-mail.controller.js';
+import { ExecutiveMailService } from './modules/executive-mail/executive-mail.service.js';
 import { FinanceController } from './modules/finance/finance.controller.js';
 import { FinanceService } from './modules/finance/finance.service.js';
 import { HealthController } from './modules/health/health.controller.js';
@@ -36,6 +39,7 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     WorkspacesController,
     ChannelsController,
     EmailController,
+    ExecutiveMailController,
     CommunicationController,
     InboxController,
     AiController,
@@ -52,6 +56,8 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     RealtimeService,
     StorageService,
     EmailConnectorsService,
+    CalendarService,
+    ExecutiveMailService,
     CommunicationIntelligenceService,
     TranscriptNormalizerService,
     VoiceOrchestratorService,

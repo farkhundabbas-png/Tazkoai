@@ -11,7 +11,8 @@ const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789a
 
 const CreateWorkspaceSchema = z.object({
   name: z.string().min(2).max(120),
-  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES']),
+  mode: z.enum(['PRO', 'DUKAN', 'PERSONAL_MAIL']).optional(),
+  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES', 'PERSONAL', 'PERSONAL_EXECUTIVE']),
   defaultLanguage: z.string().default('ur'),
   currency: z.string().default('PKR'),
   paymentAccountDetails: z.string().max(300).optional(),
@@ -19,8 +20,8 @@ const CreateWorkspaceSchema = z.object({
 
 const UpdateWorkspaceSchema = z.object({
   name: z.string().min(2).max(120).optional(),
-  mode: z.enum(['PRO', 'DUKAN']).optional(),
-  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES']).optional(),
+  mode: z.enum(['PRO', 'DUKAN', 'PERSONAL_MAIL']).optional(),
+  businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES', 'PERSONAL', 'PERSONAL_EXECUTIVE']).optional(),
   defaultLanguage: z.string().min(2).max(20).optional(),
   currency: z.string().min(2).max(8).optional(),
   aiTrustMode: z.enum(['COPILOT', 'AFTER_HOURS', 'SMART_AUTOPILOT']).optional(),
@@ -45,15 +46,27 @@ const UpdateWorkspaceSchema = z.object({
   onboardingCompleted: z.boolean().optional(),
 });
 
-function modulesForCategory(category: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES') {
-  if (category === 'RETAIL_SHOP' || category === 'WHOLESALER') {
+function modulesForCategory(
+  category: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES' | 'PERSONAL' | 'PERSONAL_EXECUTIVE',
+  explicitMode?: 'PRO' | 'DUKAN' | 'PERSONAL_MAIL',
+) {
+  if (explicitMode === 'PERSONAL_MAIL' || category === 'PERSONAL' || category === 'PERSONAL_EXECUTIVE') {
+    return {
+      mode: 'PERSONAL_MAIL' as const,
+      isPersonalPrivate: true,
+      modules: ['mail_talk', 'mail_inbox', 'mail_calendar', 'mail_dna'],
+    };
+  }
+  if (explicitMode === 'DUKAN' || category === 'RETAIL_SHOP' || category === 'WHOLESALER') {
     return {
       mode: 'DUKAN' as const,
+      isPersonalPrivate: false,
       modules: ['today', 'inbox', 'orders', 'khata', 'ratelist', 'riders', 'channels', 'reports'],
     };
   }
   return {
     mode: 'PRO' as const,
+    isPersonalPrivate: false,
     modules: ['today', 'inbox', 'orders', 'khata', 'brain', 'channels', 'contacts', 'commitments', 'team', 'reports'],
   };
 }
@@ -95,7 +108,7 @@ export class WorkspacesController {
   @Post()
   async createWorkspace(@Req() req: AuthenticatedRequest, @Body() body: unknown) {
     const data = CreateWorkspaceSchema.parse(body);
-    const preset = modulesForCategory(data.businessCategory);
+    const preset = modulesForCategory(data.businessCategory, data.mode);
     const slugBase = data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'tazko';
     const slug = `${slugBase}-${Math.random().toString(36).slice(2, 7)}`;
 
@@ -106,6 +119,8 @@ export class WorkspacesController {
           slug,
           mode: preset.mode,
           businessCategory: data.businessCategory,
+          isPersonalPrivate: preset.isPersonalPrivate,
+          ownerUserId: preset.isPersonalPrivate ? req.auth!.userId : null,
           defaultLanguage: data.defaultLanguage,
           currency: data.currency,
           paymentAccountDetails: data.paymentAccountDetails,

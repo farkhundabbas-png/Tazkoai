@@ -426,7 +426,7 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
   const [entryType, setEntryType] = useState<'PAYMENT_COLLECTION' | 'CREDIT_SALE'>('PAYMENT_COLLECTION');
   const [entryAmount, setEntryAmount] = useState('');
   const [entryNote, setEntryNote] = useState('');
-  const [wasooliPreview, setWasooliPreview] = useState<{ customerName: string; messageDraft: string; rtl: boolean } | null>(null);
+  const [wasooliPreview, setWasooliPreview] = useState<{ customerId?: string; customerName: string; messageDraft: string; rtl: boolean } | null>(null);
 
   const { data } = useQuery({
     queryKey: ['khata', workspace.id],
@@ -516,9 +516,30 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
         `/api/v1/workspaces/${workspace.id}/khata/wasooli-reminder`,
         { method: 'POST', workspaceId: workspace.id, body: { customerId, language } },
       );
-      setWasooliPreview(res);
+      setWasooliPreview({ ...res, customerId });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Wasooli reminder blocked');
+    }
+  }
+
+  async function queueWasooliForApproval() {
+    if (!wasooliPreview) return;
+    const customer = customers.find((c) => c.id === wasooliPreview.customerId);
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/communication/actions`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: {
+          channel: 'WHATSAPP',
+          recipientName: wasooliPreview.customerName,
+          recipientAddress: customer?.phone || wasooliPreview.customerName,
+          bodyPlain: wasooliPreview.messageDraft,
+          aiGenerated: true,
+        },
+      });
+      showToast('✓ Wasooli draft queued for explicit approval in Action Queue (never auto-sent).');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to queue Wasooli draft');
     }
   }
 
@@ -547,6 +568,7 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
               type="file"
               className="hidden"
               accept="image/*"
+              capture="environment"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) void scanPaperKhata(f);
@@ -605,9 +627,18 @@ export function KhataView({ workspace }: { workspace: WorkspaceSummary }) {
 
       {wasooliPreview && (
         <div className="tazko-card p-4 bg-emerald-50 border-emerald-200 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-bold text-sm text-emerald-900">🙏 Polite AI Wasooli Draft for {wasooliPreview.customerName} (Requires Human Approval)</span>
-            <button type="button" onClick={() => setWasooliPreview(null)} className="text-xs font-bold">✕ Close</button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={queueWasooliForApproval}
+                className="px-3 py-1 rounded-lg bg-emerald-700 text-white text-xs font-bold"
+              >
+                ✓ Queue for Approval
+              </button>
+              <button type="button" onClick={() => setWasooliPreview(null)} className="text-xs font-bold">✕ Close</button>
+            </div>
           </div>
           <pre dir={wasooliPreview.rtl ? 'rtl' : 'ltr'} className="p-3 rounded-xl bg-white border border-emerald-200 text-sm whitespace-pre-wrap font-sans text-slate-900">
             {wasooliPreview.messageDraft}
@@ -794,6 +825,7 @@ export function RateListView({ workspace }: { workspace: WorkspaceSummary }) {
               type="file"
               className="hidden"
               accept="image/*"
+              capture="environment"
               onChange={(e) => {
                 const f = e.target.files?.[0];
                 if (f) void scanRateListPhoto(f);
