@@ -14,6 +14,7 @@ import { decryptSecret, frameUntrustedContent, hashToken } from '@tazko/security
 import { roundMoney, type WorkspaceRole } from '@tazko/shared';
 import { Decimal } from 'decimal.js';
 import crypto from 'node:crypto';
+import { BusinessAnalyticsService } from '../analytics/business-analytics.service.js';
 import { FinanceService } from '../finance/finance.service.js';
 import { VoiceOrchestratorService } from '../voice/voice-orchestrator.service.js';
 
@@ -23,6 +24,7 @@ export class NextGenService {
 
   constructor(
     @Inject(FinanceService) private readonly finance: FinanceService,
+    @Inject(BusinessAnalyticsService) private readonly analytics: BusinessAnalyticsService,
     @Inject(VoiceOrchestratorService) private readonly voiceOrchestrator: VoiceOrchestratorService,
   ) {}
 
@@ -1776,154 +1778,15 @@ export class NextGenService {
   // ============================================================================
 
   async getBusinessPulse(workspaceId: string) {
-    const ws = await prisma.workspace.findUnique({ where: { id: workspaceId } });
-    if (!ws) throw new NotFoundException('Workspace not found');
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-
-    const [
-      todayOrders,
-      pendingOrdersCount,
-      udhaarAgg,
-      todayPayments,
-      suppliers,
-      unreadConversationsCount,
-      marginAlertsRes,
-      trackedItems,
-      latestSettlement,
-      pendingProposalsCount,
-      pendingDraftsCount,
-      openQuotationsCount,
-      openInvoicesCount,
-      reorderRadar,
-    ] = await Promise.all([
-      prisma.order.findMany({
-        where: { workspaceId, createdAt: { gte: startOfDay }, status: { not: 'CANCELLED' } },
-        select: { grandTotal: true, cashCollected: true, digitalCollected: true },
-      }),
-      prisma.order.count({
-        where: { workspaceId, status: { in: ['DRAFT', 'PENDING_CONFIRMATION', 'CONFIRMED', 'PREPARING', 'READY_FOR_DISPATCH', 'OUT_FOR_DELIVERY'] } },
-      }),
-      prisma.customer.aggregate({
-        where: { workspaceId, khataBalance: { gt: 0 } },
-        _sum: { khataBalance: true },
-      }),
-      prisma.paymentRecord.findMany({
-        where: { workspaceId, createdAt: { gte: startOfDay } },
-        select: { amount: true, evidenceStatus: true },
-      }),
-      prisma.supplier.findMany({ where: { workspaceId, active: true }, select: { currency: true, payableBalance: true } }),
-      prisma.conversation.count({ where: { workspaceId, unreadCount: { gt: 0 }, status: { in: ['OPEN', 'PENDING'] } } }),
-      this.finance.getMarginAlerts(workspaceId),
-      prisma.rateListItem.findMany({
-        where: { workspaceId, active: true, trackInventory: true },
-        select: { stockQty: true, reservedQty: true, lowStockThreshold: true },
-      }),
-      prisma.dailyCashSettlement.findFirst({ where: { workspaceId }, orderBy: { createdAt: 'desc' } }),
-      prisma.commercialProposal.count({ where: { workspaceId, status: 'PENDING_REVIEW' } }),
-      prisma.communicationActionItem.count({ where: { workspaceId, status: 'PENDING_REVIEW' } }),
-      prisma.quotation.count({ where: { workspaceId, status: { in: ['DRAFT', 'SENT', 'ACCEPTED'] } } }),
-      prisma.invoice.count({ where: { workspaceId, status: { in: ['ISSUED', 'PARTIALLY_PAID'] } } }),
-      this.getReorderRadar(workspaceId),
-    ]);
-
-    const salesToday = todayOrders.reduce((s, o) => s.plus(o.grandTotal.toString()), new Decimal(0));
-    const cashReceiptsToday = todayOrders.reduce((s, o) => s.plus(o.cashCollected.toString()), new Decimal(0));
-    const digitalReceiptsToday = todayOrders.reduce((s, o) => s.plus(o.digitalCollected.toString()), new Decimal(0));
-    const verifiedPaymentsToday = todayPayments
-      .filter((p) => ['BANK_EMAIL_CORROBORATED', 'MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED'].includes(p.evidenceStatus))
-      .reduce((s, p) => s.plus(p.amount.toString()), new Decimal(0));
-    const unverifiedPaymentClaims = todayPayments.filter((p) =>
-      ['CLAIMED_UNVERIFIED', 'SUSPICIOUS'].includes(p.evidenceStatus),
-    );
-    const suspiciousReceiptsCount = todayPayments.filter((p) => p.evidenceStatus === 'SUSPICIOUS').length;
-    const pendingCustomerUdhaar = new Decimal(udhaarAgg._sum.khataBalance?.toString() ?? '0');
-
-    const supplierPayablesByCurrency: Record<string, string> = {};
-    for (const sup of suppliers) {
-      const prev = new Decimal(supplierPayablesByCurrency[sup.currency] ?? '0');
-      supplierPayablesByCurrency[sup.currency] = roundMoney(prev.plus(sup.payableBalance.toString()));
-    }
-
-    const lowStockCount = trackedItems.filter((i) =>
-      Decimal.max(0, new Decimal(i.stockQty.toString()).minus(i.reservedQty.toString())).lte(i.lowStockThreshold.toString()),
-    ).length;
-
-    return {
-      workspaceName: ws.name,
-      currency: ws.currency,
-      salesToday: roundMoney(salesToday),
-      cashReceiptsToday: roundMoney(cashReceiptsToday),
-      digitalReceiptsToday: roundMoney(digitalReceiptsToday),
-      verifiedPaymentsToday: roundMoney(verifiedPaymentsToday),
-      unverifiedPaymentClaimsCount: unverifiedPaymentClaims.length,
-      suspiciousReceiptsCount,
-      pendingCustomerUdhaar: roundMoney(pendingCustomerUdhaar),
-      supplierPayablesByCurrency,
-      unreadConversationsCount,
-      pendingOrdersCount,
-      lowStockCount,
-      marginAlertsCount: marginAlertsRes.alerts.length,
-      reorderOpportunitiesCount: reorderRadar.opportunities.length,
-      openQuotationsCount,
-      openInvoicesCount,
-      pendingApprovalsCount: pendingProposalsCount + pendingDraftsCount,
-      latestCashSettlement: latestSettlement
-        ? {
-            settlementDate: latestSettlement.settlementDate,
-            varianceStatus: latestSettlement.varianceStatus,
-            varianceAmount: roundMoney(latestSettlement.varianceAmount.toString()),
-            actualCashCounted: roundMoney(latestSettlement.actualCashCounted.toString()),
-          }
-        : null,
-    };
+    return this.analytics.getBusinessPulse(workspaceId);
   }
 
   async getReorderRadar(workspaceId: string) {
-    const orders = await prisma.order.findMany({
-      where: { workspaceId, status: { not: 'CANCELLED' } },
-      include: {
-        customer: { select: { id: true, name: true } },
-        items: { select: { name: true, quantity: true } },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 300,
-    });
-    const opportunities = computePredictiveReorderRadar(
-      orders.map((o) => ({
-        customerId: o.customerId,
-        customerName: o.customer.name,
-        createdAt: o.createdAt,
-        grandTotal: roundMoney(o.grandTotal.toString()),
-        items: o.items.map((i) => ({ name: i.name, quantity: i.quantity.toString() })),
-      })),
-    );
-    return { opportunities };
+    return this.analytics.getReorderRadar(workspaceId);
   }
 
   async getSmartWasooliRadar(workspaceId: string) {
-    const customers = await prisma.customer.findMany({
-      where: { workspaceId, khataBalance: { gt: 0 } },
-      include: {
-        khataTransactions: {
-          where: { type: 'PAYMENT_COLLECTION' },
-          orderBy: { createdAt: 'desc' },
-          take: 12,
-        },
-      },
-      orderBy: { khataBalance: 'desc' },
-      take: 30,
-    });
-    const candidates = customers.map((c) =>
-      computeSmartWasooliTiming({
-        customerId: c.id,
-        customerName: c.name,
-        outstandingBalance: c.khataBalance.toString(),
-        wasooliOptOut: c.wasooliOptOut,
-        paymentDates: c.khataTransactions.map((t) => t.createdAt),
-      }),
-    );
-    return { candidates };
+    return this.analytics.getSmartWasooliRadar(workspaceId);
   }
 
   async scheduleWorkerJob(params: {

@@ -582,14 +582,14 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Security, Concurrency, Storage, RAG & Widg
     });
     expect(crossProfiles.statusCode).toBe(403);
 
-    // 9. Voice Assistant Business Tool Registry (24 tools) + Safe Confirmation Flow + Ambiguity Protection
+    // 9. Voice Assistant Full-Platform Business Tool Registry (35+ tools) + Safe Confirmation Flow + Ambiguity Protection
     const voiceCaps = await app.inject({
       method: 'GET',
       url: `/api/v1/workspaces/${wsA}/voice/capabilities`,
       headers: { authorization: `Bearer ${tokenA}` },
     });
     expect(voiceCaps.statusCode).toBe(200);
-    expect(voiceCaps.json().availableTools.length).toBe(24);
+    expect(voiceCaps.json().availableTools.length).toBeGreaterThanOrEqual(35);
 
     // Ambiguous "Ali" (Ali Khan + Ali Raza exist) MUST fail cleanly without proposing wrong recipient!
     const ambigTool = await app.inject({

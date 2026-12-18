@@ -1,11 +1,13 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { calculateOrderTotals, matchOrderTextToRateList } from '@tazko/commerce';
 import { getConnector } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
 import { decryptSecret, generateSecureToken, hashToken } from '@tazko/security';
-import { hasPermission, type WorkspaceRole } from '@tazko/shared';
+import { hasPermission, roundMoney, type WorkspaceRole } from '@tazko/shared';
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
+import { resolveWorkspaceDateRange } from '../../common/workspace-time.js';
+import { BusinessAnalyticsService } from '../analytics/business-analytics.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -95,8 +97,108 @@ export const BUSINESS_VOICE_TOOL_SCHEMAS: Array<{
     type: 'function',
     name: 'get_daily_sales',
     kind: 'READ_ONLY',
-    description: 'Compute deterministic daily sales, cash collected, and credit added for today.',
+    description: 'Compute deterministic sales, revenue, payment breakdown, and verified gross profit for today, yesterday, 7d, 30d, or custom dates.',
+    parameters: {
+      type: 'object',
+      properties: {
+        range: { type: 'string', description: 'today | yesterday | 7d | 30d | custom | YYYY-MM-DD' },
+        from: { type: 'string', description: 'Optional YYYY-MM-DD start date' },
+        to: { type: 'string', description: 'Optional YYYY-MM-DD end date' },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_cash_register_status',
+    kind: 'READ_ONLY',
+    description: 'Get cash register / counter balance, opening cash, rider-held cash, pending rider cash handovers, expected closing cash (Shaam Ka Hisab), and recent closings.',
+    parameters: { type: 'object', properties: { date: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_inventory_status',
+    kind: 'READ_ONLY',
+    description: 'Check product inventory, low-stock items, out-of-stock items, and available stock quantities.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        filter: { type: 'string', enum: ['ALL', 'LOW_STOCK', 'OUT_OF_STOCK'] },
+      },
+    },
+  },
+  {
+    type: 'function',
+    name: 'get_supplier_payables',
+    kind: 'READ_ONLY',
+    description: 'Check supplier balances, multi-currency payables, and overdue supplier bills.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_payment_shield_status',
+    kind: 'READ_ONLY',
+    description: 'Check Payment Shield proofs: verified bank payments vs unverified customer claims vs suspicious receipts.',
+    parameters: { type: 'object', properties: { customerQuery: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_soundbox_history',
+    kind: 'READ_ONLY',
+    description: 'Check recent TAZKO AI Soundbox verified transaction announcements and privacy settings.',
+    parameters: { type: 'object', properties: { limit: { type: 'number' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_quotations_and_invoices',
+    kind: 'READ_ONLY',
+    description: 'Check open quotations, issued or partially-paid invoices, and unpaid invoice balances.',
+    parameters: { type: 'object', properties: { customerQuery: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'get_reorder_and_wasooli_radar',
+    kind: 'READ_ONLY',
+    description: 'Get Predictive Reorder Radar customer restock opportunities and Smart Wasooli collection timing recommendations.',
     parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
+    name: 'get_followup_summary',
+    kind: 'READ_ONLY',
+    description: 'Get Follow-Up Deck items: customers awaiting replies, overdue promises, and pending follow-ups.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
+    name: 'get_connected_channels_status',
+    kind: 'READ_ONLY',
+    description: 'List all messaging and email channels with exact live, test/sandbox, disconnected, or approval-gated status.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
+    name: 'get_communication_analytics',
+    kind: 'READ_ONLY',
+    description: 'Get communication reports and analytics: incoming vs outgoing vs sandbox messages by channel and unread/draft metrics.',
+    parameters: { type: 'object', properties: { range: { type: 'string' } } },
+  },
+  {
+    type: 'function',
+    name: 'verify_business_claim',
+    kind: 'READ_ONLY',
+    description: 'Verify factual assertions about whether a message was actually sent externally, whether a payment was verified, or whether an order was delivered.',
+    parameters: {
+      type: 'object',
+      properties: {
+        claimType: { type: 'string', enum: ['MESSAGE_DELIVERY', 'PAYMENT_RECEIVED', 'ORDER_DELIVERY'] },
+        customerName: { type: 'string' },
+        channel: { type: 'string' },
+        orderNumber: { type: 'string' },
+        amount: { type: 'number' },
+      },
+      required: ['claimType'],
+    },
   },
   {
     type: 'function',
@@ -257,6 +359,8 @@ export const BUSINESS_VOICE_TOOL_SCHEMAS: Array<{
 
 @Injectable()
 export class VoiceToolsService {
+  constructor(@Inject(BusinessAnalyticsService) private readonly analytics: BusinessAnalyticsService) {}
+
   private assertPerm(role: WorkspaceRole, perm: Parameters<typeof hasPermission>[1]) {
     if (!hasPermission(role, perm)) {
       throw new ForbiddenException(`Role ${role} lacks required permission "${perm}" for this voice tool.`);
@@ -309,31 +413,40 @@ export class VoiceToolsService {
     switch (toolName) {
       case 'get_daily_business_summary': {
         this.assertPerm(ctx.role, 'inbox:read');
-        const startOfDay = new Date();
-        startOfDay.setHours(0, 0, 0, 0);
-        const [unreadCount, openConvs, todayOrders, pendingOrders, khataAgg, overdueCommitments] = await Promise.all([
-          prisma.conversation.count({ where: { workspaceId: ctx.workspaceId, aiFirewallLocked: false, unreadCount: { gt: 0 } } }),
+        const [pulse, openConvs, overdueCommitments, activeDebtorsCount] = await Promise.all([
+          this.analytics.getBusinessPulse(ctx.workspaceId),
           prisma.conversation.count({ where: { workspaceId: ctx.workspaceId, aiFirewallLocked: false, status: { in: ['OPEN', 'PENDING'] } } }),
-          prisma.order.findMany({ where: { workspaceId: ctx.workspaceId, createdAt: { gte: startOfDay }, status: { not: 'CANCELLED' } } }),
-          prisma.order.count({ where: { workspaceId: ctx.workspaceId, status: { in: ['DRAFT', 'PENDING_CONFIRMATION', 'CONFIRMED', 'PREPARING', 'READY_FOR_DISPATCH', 'ASSIGNED_TO_RIDER', 'OUT_FOR_DELIVERY'] } } }),
-          prisma.customer.aggregate({ where: { workspaceId: ctx.workspaceId, khataBalance: { gt: 0 } }, _sum: { khataBalance: true }, _count: true }),
           prisma.commitment.count({ where: { workspaceId: ctx.workspaceId, status: 'OVERDUE' } }),
+          prisma.customer.count({ where: { workspaceId: ctx.workspaceId, khataBalance: { gt: 0 } } }),
         ]);
-        const todaySales = todayOrders.reduce((acc, o) => acc.plus(o.grandTotal.toString()), new Decimal(0)).toFixed(2);
         return {
           toolName,
           kind: 'READ_ONLY',
           ok: true,
           data: {
-            workspaceName: ws.name,
-            currency: ws.currency,
-            unreadConversations: unreadCount,
+            workspaceName: pulse.workspaceName,
+            currency: pulse.currency,
+            timezone: pulse.timezone,
+            dateKey: pulse.dateKey,
+            unreadConversations: pulse.unreadConversationsCount,
             openConversations: openConvs,
-            todayOrdersCount: todayOrders.length,
-            todaySalesTotal: todaySales,
-            pendingOrdersCount: pendingOrders,
-            outstandingKhataTotal: Number(khataAgg._sum.khataBalance ?? 0).toFixed(2),
-            activeDebtorsCount: khataAgg._count,
+            todayOrdersCount: pulse.ordersTodayCount,
+            todaySalesTotal: pulse.salesToday,
+            cashReceiptsToday: pulse.cashReceiptsToday,
+            digitalReceiptsToday: pulse.digitalReceiptsToday,
+            verifiedPaymentsToday: pulse.verifiedPaymentsToday,
+            unverifiedPaymentClaimsCount: pulse.unverifiedPaymentClaimsCount,
+            cashInDrawerExpected: pulse.cashInDrawerExpected,
+            riderCashCollectedToday: pulse.riderCashCollectedToday,
+            riderCashPendingHandover: pulse.riderCashPendingHandover,
+            pendingOrdersCount: pulse.pendingOrdersCount,
+            overdueDeliveriesCount: pulse.overdueDeliveriesCount,
+            outstandingKhataTotal: pulse.pendingCustomerUdhaar,
+            highestDebtor: pulse.highestDebtor,
+            activeDebtorsCount,
+            supplierPayablesByCurrency: pulse.supplierPayablesByCurrency,
+            lowStockCount: pulse.lowStockCount,
+            outOfStockCount: pulse.outOfStockCount,
             overdueCommitments,
           },
         };
@@ -453,6 +566,7 @@ export class VoiceToolsService {
 
       case 'get_pending_orders': {
         this.assertPerm(ctx.role, 'orders:read');
+        const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
         const orders = await prisma.order.findMany({
           where: {
             workspaceId: ctx.workspaceId,
@@ -461,21 +575,30 @@ export class VoiceToolsService {
           },
           include: { customer: { select: { name: true, phone: true } }, rider: { select: { name: true } }, items: true },
           orderBy: { createdAt: 'desc' },
-          take: 15,
+          take: 20,
         });
+        const mapped = orders.map((o) => ({
+          orderNumber: o.orderNumber,
+          customerName: o.customer.name,
+          sourceChannel: o.sourceChannel,
+          status: o.status,
+          paymentStatus: o.paymentStatus,
+          grandTotal: `${o.currency} ${roundMoney(o.grandTotal.toString())}`,
+          rider: o.rider?.name ?? 'Unassigned',
+          itemsCount: o.items.length,
+          isOverdueDelivery: o.createdAt < cutoff24h,
+          createdAt: o.createdAt,
+        }));
         return {
           toolName,
           kind: 'READ_ONLY',
           ok: true,
-          data: orders.map((o) => ({
-            orderNumber: o.orderNumber,
-            customerName: o.customer.name,
-            status: o.status,
-            paymentStatus: o.paymentStatus,
-            grandTotal: `${o.currency} ${o.grandTotal.toString()}`,
-            rider: o.rider?.name ?? 'Unassigned',
-            itemsCount: o.items.length,
-          })),
+          data: {
+            pendingCount: mapped.length,
+            overdueDeliveriesCount: mapped.filter((o) => o.isOverdueDelivery).length,
+            publicShopOrdersCount: mapped.filter((o) => o.sourceChannel === 'WEBCHAT').length,
+            orders: mapped,
+          },
         };
       }
 
@@ -517,49 +640,70 @@ export class VoiceToolsService {
 
       case 'get_daily_sales': {
         this.assertPerm(ctx.role, 'orders:read');
-        const startOfDay = new Date();
-        startOfDay.setHours(0, 0, 0, 0);
-        const orders = await prisma.order.findMany({
-          where: { workspaceId: ctx.workspaceId, createdAt: { gte: startOfDay }, status: { not: 'CANCELLED' } },
-        });
-        const total = orders.reduce((s, o) => s.plus(o.grandTotal.toString()), new Decimal(0));
-        const cash = orders.reduce((s, o) => s.plus(o.cashCollected.toString()), new Decimal(0));
-        const udhaar = orders.reduce((s, o) => s.plus(o.udhaarAdded.toString()), new Decimal(0));
-        return {
-          toolName,
-          kind: 'READ_ONLY',
-          ok: true,
-          data: {
-            currency: ws.currency,
-            ordersToday: orders.length,
-            deliveredCount: orders.filter((o) => o.status === 'DELIVERED').length,
-            grossSales: total.toFixed(2),
-            cashCollected: cash.toFixed(2),
-            udhaarAdded: udhaar.toFixed(2),
-          },
-        };
+        const range = typeof rawArgs.range === 'string' ? rawArgs.range : 'today';
+        const from = typeof rawArgs.from === 'string' ? rawArgs.from : undefined;
+        const to = typeof rawArgs.to === 'string' ? rawArgs.to : undefined;
+        const summary = await this.analytics.getSalesAndRevenueSummary(ctx.workspaceId, range, from, to);
+        return { toolName, kind: 'READ_ONLY', ok: true, data: summary };
       }
 
       case 'get_outstanding_credit_balances': {
         this.assertPerm(ctx.role, 'khata:read');
-        const customers = await prisma.customer.findMany({
-          where: { workspaceId: ctx.workspaceId, khataBalance: { gt: 0 } },
-          orderBy: { khataBalance: 'desc' },
-          take: 15,
-        });
-        const total = customers.reduce((s, c) => s.plus(c.khataBalance.toString()), new Decimal(0));
+        const [customers, totalAgg, paymentPromises, recentPartials] = await Promise.all([
+          prisma.customer.findMany({
+            where: { workspaceId: ctx.workspaceId, khataBalance: { gt: 0 } },
+            orderBy: { khataBalance: 'desc' },
+            take: 15,
+          }),
+          prisma.customer.aggregate({
+            where: { workspaceId: ctx.workspaceId, khataBalance: { gt: 0 } },
+            _sum: { khataBalance: true },
+            _count: true,
+          }),
+          prisma.commitment.findMany({
+            where: { workspaceId: ctx.workspaceId, owner: 'THEIRS', status: { in: ['UPCOMING', 'OVERDUE', 'PENDING_CONFIRMATION'] } },
+            include: { customer: { select: { name: true, khataBalance: true } } },
+            orderBy: { dueAt: 'asc' },
+            take: 8,
+          }),
+          prisma.khataTransaction.findMany({
+            where: { workspaceId: ctx.workspaceId, type: 'PAYMENT_COLLECTION' },
+            include: { customer: { select: { name: true, khataBalance: true } } },
+            orderBy: { createdAt: 'desc' },
+            take: 6,
+          }),
+        ]);
+        const total = new Decimal(totalAgg._sum.khataBalance?.toString() ?? '0');
+        const highest = customers[0]
+          ? { name: customers[0].name, phone: customers[0].phone, khataBalance: roundMoney(customers[0].khataBalance.toString()) }
+          : null;
         return {
           toolName,
           kind: 'READ_ONLY',
           ok: true,
           data: {
             currency: ws.currency,
-            totalReceivable: total.toFixed(2),
+            totalReceivable: roundMoney(total),
+            debtorsCount: totalAgg._count,
+            highestDebtor: highest,
             customers: customers.map((c) => ({
               name: c.name,
               phone: c.phone,
-              khataBalance: c.khataBalance.toString(),
-              creditLimit: c.creditLimit.toString(),
+              khataBalance: roundMoney(c.khataBalance.toString()),
+              creditLimit: roundMoney(c.creditLimit.toString()),
+              overLimit: Number(c.creditLimit) > 0 && Number(c.khataBalance) > Number(c.creditLimit),
+            })),
+            paymentPromises: paymentPromises.map((p) => ({
+              customerName: p.customer.name,
+              summary: p.summary,
+              status: p.status,
+              dueAt: p.dueAt,
+            })),
+            recentPartialPayments: recentPartials.map((t) => ({
+              customerName: t.customer.name,
+              amount: roundMoney(new Decimal(t.amount.toString()).abs()),
+              remainingBalance: roundMoney(t.customer.khataBalance.toString()),
+              createdAt: t.createdAt,
             })),
           },
         };
@@ -686,6 +830,410 @@ export class VoiceToolsService {
             role: m.role,
             openAssignedConversations: countMap.get(m.user.id) ?? 0,
           })),
+        };
+      }
+
+      case 'get_cash_register_status': {
+        this.assertPerm(ctx.role, 'khata:read');
+        const dateKey = typeof rawArgs.date === 'string' ? rawArgs.date : undefined;
+        const data = await this.analytics.getCashRegisterAndRiderStatus(ctx.workspaceId, dateKey);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_inventory_status': {
+        this.assertPerm(ctx.role, 'orders:read');
+        const query = typeof rawArgs.query === 'string' ? rawArgs.query : undefined;
+        const rawFilter = typeof rawArgs.filter === 'string' ? rawArgs.filter.toUpperCase() : 'ALL';
+        const filter = rawFilter === 'LOW_STOCK' || rawFilter === 'OUT_OF_STOCK' ? rawFilter : 'ALL';
+        const data = await this.analytics.getInventoryStatus(ctx.workspaceId, query, filter);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_supplier_payables': {
+        this.assertPerm(ctx.role, 'khata:read');
+        const query = typeof rawArgs.query === 'string' ? rawArgs.query : undefined;
+        const data = await this.analytics.getSupplierPayablesSummary(ctx.workspaceId, query);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_payment_shield_status': {
+        this.assertPerm(ctx.role, 'khata:read');
+        const customerQuery = typeof rawArgs.customerQuery === 'string' ? rawArgs.customerQuery : undefined;
+        const data = await this.analytics.getPaymentShieldSummary(ctx.workspaceId, customerQuery);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_soundbox_history': {
+        this.assertPerm(ctx.role, 'khata:read');
+        const limit = typeof rawArgs.limit === 'number' ? rawArgs.limit : 10;
+        const data = await this.analytics.getSoundboxHistory(ctx.workspaceId, limit);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_quotations_and_invoices': {
+        this.assertPerm(ctx.role, 'orders:read');
+        const customerQuery = typeof rawArgs.customerQuery === 'string' ? rawArgs.customerQuery : undefined;
+        const data = await this.analytics.getQuotationsAndInvoicesSummary(ctx.workspaceId, customerQuery);
+        return { toolName, kind: 'READ_ONLY', ok: true, data };
+      }
+
+      case 'get_reorder_and_wasooli_radar': {
+        this.assertPerm(ctx.role, 'khata:read');
+        const [reorder, wasooli] = await Promise.all([
+          this.analytics.getReorderRadar(ctx.workspaceId),
+          this.analytics.getSmartWasooliRadar(ctx.workspaceId),
+        ]);
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            reorderOpportunitiesCount: reorder.opportunities.length,
+            reorderOpportunities: reorder.opportunities.slice(0, 8),
+            wasooliCandidatesCount: wasooli.candidates.length,
+            wasooliCandidates: wasooli.candidates.slice(0, 8),
+          },
+        };
+      }
+
+      case 'get_followup_summary': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const [openConvs, overdueCommitments, pendingDrafts] = await Promise.all([
+          prisma.conversation.findMany({
+            where: { workspaceId: ctx.workspaceId, aiFirewallLocked: false, status: { in: ['OPEN', 'PENDING'] } },
+            include: {
+              customer: { select: { name: true, khataBalance: true } },
+              messages: { where: { direction: { in: ['INBOUND', 'OUTBOUND'] } }, orderBy: { createdAt: 'desc' }, take: 1 },
+            },
+            orderBy: { lastMessageAt: 'asc' },
+            take: 15,
+          }),
+          prisma.commitment.findMany({
+            where: { workspaceId: ctx.workspaceId, status: { in: ['OVERDUE', 'UPCOMING'] } },
+            include: { customer: { select: { name: true } } },
+            orderBy: { dueAt: 'asc' },
+            take: 8,
+          }),
+          prisma.communicationActionItem.count({
+            where: { workspaceId: ctx.workspaceId, userId: ctx.userId, status: { in: ['PENDING_REVIEW', 'APPROVED'] } },
+          }),
+        ]);
+        const awaitingReplies = openConvs
+          .filter((c) => c.messages[0]?.direction === 'INBOUND')
+          .map((c) => ({
+            conversationId: c.id,
+            customerName: c.customer.name,
+            channel: c.primaryChannel,
+            lastInbound: (c.messages[0]?.body ?? c.lastMessagePreview ?? '').slice(0, 140),
+            waitingSince: c.lastMessageAt,
+          }));
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            awaitingRepliesCount: awaitingReplies.length,
+            awaitingReplies: awaitingReplies.slice(0, 8),
+            openCommitmentsCount: overdueCommitments.length,
+            commitments: overdueCommitments.map((cm) => ({
+              customerName: cm.customer.name,
+              owner: cm.owner,
+              status: cm.status,
+              summary: cm.summary,
+              dueAt: cm.dueAt,
+            })),
+            pendingDraftsCount: pendingDrafts,
+          },
+        };
+      }
+
+      case 'get_connected_channels_status': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const [channels, emailAccounts] = await Promise.all([
+          prisma.channelConnection.findMany({ where: { workspaceId: ctx.workspaceId }, orderBy: { provider: 'asc' } }),
+          prisma.communicationAccount.findMany({
+            where: { workspaceId: ctx.workspaceId, OR: [{ ownershipScope: 'WORKSPACE_SHARED' }, { ownerUserId: ctx.userId }] },
+            orderBy: { createdAt: 'desc' },
+          }),
+        ]);
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            channels: channels.map((c) => ({
+              provider: c.provider,
+              displayName: c.displayName,
+              status: c.status,
+              sandboxMode: c.sandboxMode,
+              isLiveReady: c.status === 'CONNECTED' && !c.sandboxMode,
+            })),
+            emailAccounts: emailAccounts.map((a) => ({
+              id: a.id,
+              provider: a.provider,
+              displayName: a.displayName,
+              emailAddress: a.emailAddress,
+              status: a.status,
+              isShared: a.ownershipScope === 'WORKSPACE_SHARED',
+            })),
+          },
+        };
+      }
+
+      case 'get_communication_analytics': {
+        this.assertPerm(ctx.role, 'inbox:read');
+        const range = typeof rawArgs.range === 'string' ? rawArgs.range : '7d';
+        const bounds = resolveWorkspaceDateRange(ws.timezone || 'Asia/Karachi', range);
+        const [msgs, actions, unreadCount] = await Promise.all([
+          prisma.message.findMany({
+            where: { workspaceId: ctx.workspaceId, createdAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
+            select: { direction: true, provider: true, deliveryStatus: true, providerMessageId: true, metadata: true },
+          }),
+          prisma.communicationActionItem.findMany({
+            where: { workspaceId: ctx.workspaceId, updatedAt: { gte: bounds.startUtc, lte: bounds.endUtc } },
+            select: { channel: true, status: true },
+          }),
+          prisma.conversation.count({ where: { workspaceId: ctx.workspaceId, unreadCount: { gt: 0 }, status: { in: ['OPEN', 'PENDING'] } } }),
+        ]);
+        const isSandboxMsg = (m: { providerMessageId: string | null; metadata: unknown }) =>
+          Boolean(
+            (m.providerMessageId && /^sandbox_/i.test(m.providerMessageId)) ||
+              (m.metadata && typeof m.metadata === 'object' && (m.metadata as { sandboxSimulated?: boolean; executionMode?: string }).sandboxSimulated) ||
+              (m.metadata && typeof m.metadata === 'object' && (m.metadata as { executionMode?: string }).executionMode === 'SANDBOX_SIMULATED'),
+          );
+        const byChannel: Record<string, { incoming: number; outgoingLive: number; sandboxSimulated: number }> = {};
+        for (const m of msgs) {
+          const entry = (byChannel[m.provider] ??= { incoming: 0, outgoingLive: 0, sandboxSimulated: 0 });
+          if (m.direction === 'INBOUND') entry.incoming += 1;
+          else if (m.direction === 'OUTBOUND') {
+            if (isSandboxMsg(m)) entry.sandboxSimulated += 1;
+            else entry.outgoingLive += 1;
+          }
+        }
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            range: bounds.label,
+            unreadConversationsCount: unreadCount,
+            totalIncoming: msgs.filter((m) => m.direction === 'INBOUND').length,
+            totalOutgoingLive: msgs.filter((m) => m.direction === 'OUTBOUND' && !isSandboxMsg(m)).length,
+            totalSandboxSimulated:
+              actions.filter((a) => a.status === 'SANDBOX_SIMULATED').length,
+            pendingDraftsCount: actions.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length,
+            failedDeliveriesCount: actions.filter((a) => a.status === 'FAILED').length,
+            byChannel,
+          },
+        };
+      }
+
+      case 'verify_business_claim': {
+        const claimType = String(rawArgs.claimType ?? 'MESSAGE_DELIVERY').toUpperCase();
+        const customerName = typeof rawArgs.customerName === 'string' ? rawArgs.customerName.trim() : '';
+        const channelFilter = typeof rawArgs.channel === 'string' ? rawArgs.channel.trim().toUpperCase() : '';
+        const orderNumber = typeof rawArgs.orderNumber === 'string' ? rawArgs.orderNumber.trim() : '';
+
+        if (claimType === 'MESSAGE_DELIVERY') {
+          this.assertPerm(ctx.role, 'inbox:read');
+          const [actions, messages, channelConns] = await Promise.all([
+            prisma.communicationActionItem.findMany({
+              where: {
+                workspaceId: ctx.workspaceId,
+                ...(customerName ? { recipientName: { contains: customerName, mode: 'insensitive' } } : {}),
+                ...(channelFilter ? { channel: channelFilter } : {}),
+              },
+              orderBy: { updatedAt: 'desc' },
+              take: 5,
+            }),
+            prisma.message.findMany({
+              where: {
+                workspaceId: ctx.workspaceId,
+                direction: 'OUTBOUND',
+                ...(customerName ? { conversation: { customer: { name: { contains: customerName, mode: 'insensitive' } } } } : {}),
+                ...(channelFilter ? { provider: channelFilter as never } : {}),
+              },
+              include: { conversation: { include: { customer: { select: { name: true } } } } },
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+            }),
+            prisma.channelConnection.findMany({ where: { workspaceId: ctx.workspaceId } }),
+          ]);
+          const connByProvider = new Map(channelConns.map((c) => [c.provider.toUpperCase(), c]));
+          const isChannelLive = (prov: string) => {
+            const c = connByProvider.get(prov.toUpperCase());
+            return Boolean(c && c.status === 'CONNECTED' && !c.sandboxMode);
+          };
+          const isRealExternalProviderId = (pid: string | null | undefined) =>
+            Boolean(pid && !/^(sandbox|demo|mock|sim|local|test)_/i.test(pid.trim()));
+
+          const liveMsg = messages.find(
+            (m) =>
+              m.deliveryStatus !== 'FAILED' &&
+              isChannelLive(m.provider) &&
+              isRealExternalProviderId(m.providerMessageId) &&
+              !(m.metadata && typeof m.metadata === 'object' && (m.metadata as { sandboxSimulated?: boolean }).sandboxSimulated) &&
+              !(m.metadata && typeof m.metadata === 'object' && (m.metadata as { executionMode?: string }).executionMode === 'SANDBOX_SIMULATED'),
+          );
+          const historicalSimulatedMsg = !liveMsg ? messages.find((m) => m.deliveryStatus !== 'FAILED') : undefined;
+          const sandboxAct = actions.find((a) => a.status === 'SANDBOX_SIMULATED');
+          const liveAct = actions.find(
+            (a) =>
+              a.status === 'SENT' &&
+              isChannelLive(a.channel) &&
+              isRealExternalProviderId((a.providerResultJson as { providerMessageId?: string; messageId?: string } | null)?.providerMessageId ?? (a.providerResultJson as { messageId?: string } | null)?.messageId),
+          );
+          const historicalAct = !liveAct ? actions.find((a) => a.status === 'SENT') : undefined;
+          const pendingAct = actions.find((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED');
+          const failedAct = actions.find((a) => a.status === 'FAILED');
+
+          let verifiedDeliveryStatus = 'UNKNOWN_OR_NONE';
+          let liveExternalDeliveryVerified = false;
+          if (liveAct || liveMsg) {
+            const ds = liveMsg?.deliveryStatus ?? 'SENT';
+            verifiedDeliveryStatus = ds;
+            liveExternalDeliveryVerified = ['SENT', 'DELIVERED', 'READ', 'PROVIDER_ACCEPTED'].includes(ds);
+          } else if (sandboxAct || historicalSimulatedMsg || historicalAct) {
+            verifiedDeliveryStatus = 'SANDBOX_SIMULATED';
+            liveExternalDeliveryVerified = false;
+          } else if (pendingAct) {
+            verifiedDeliveryStatus = pendingAct.status === 'APPROVED' ? 'QUEUED' : 'PENDING_CONFIRMATION';
+          } else if (failedAct) {
+            verifiedDeliveryStatus = 'FAILED';
+          }
+
+          return {
+            toolName,
+            kind: 'READ_ONLY',
+            ok: true,
+            data: {
+              claimType: 'MESSAGE_DELIVERY',
+              subject: customerName || 'Latest recipient',
+              channel: channelFilter || liveAct?.channel || sandboxAct?.channel || liveMsg?.provider || historicalSimulatedMsg?.provider || 'ANY',
+              channelLiveConnected: isChannelLive(channelFilter || sandboxAct?.channel || historicalSimulatedMsg?.provider || 'WHATSAPP'),
+              verifiedDeliveryStatus,
+              liveExternalDeliveryVerified,
+              latestLiveMessage: liveMsg
+                ? { body: liveMsg.body, status: liveMsg.deliveryStatus, sentAt: liveMsg.createdAt, recipient: liveMsg.conversation.customer.name }
+                : liveAct
+                  ? { body: liveAct.bodyPlain, status: liveAct.status, sentAt: liveAct.executedAt ?? liveAct.updatedAt, recipient: liveAct.recipientName }
+                  : null,
+              latestSandboxExecution: sandboxAct
+                ? { body: sandboxAct.bodyPlain, status: 'SANDBOX_SIMULATED', executedAt: sandboxAct.executedAt ?? sandboxAct.updatedAt, recipient: sandboxAct.recipientName }
+                : historicalSimulatedMsg
+                  ? { body: historicalSimulatedMsg.body, status: 'SANDBOX_SIMULATED', executedAt: historicalSimulatedMsg.createdAt, recipient: historicalSimulatedMsg.conversation.customer.name }
+                  : historicalAct
+                    ? { body: historicalAct.bodyPlain, status: 'SANDBOX_SIMULATED', executedAt: historicalAct.executedAt ?? historicalAct.updatedAt, recipient: historicalAct.recipientName }
+                    : null,
+              latestPendingDraft: pendingAct
+                ? { body: pendingAct.bodyPlain, status: pendingAct.status, updatedAt: pendingAct.updatedAt, recipient: pendingAct.recipientName }
+                : null,
+              latestFailedExecution: failedAct
+                ? { body: failedAct.bodyPlain, error: failedAct.errorMessage, updatedAt: failedAct.updatedAt }
+                : null,
+            },
+          };
+        }
+
+        if (claimType === 'PAYMENT_RECEIVED') {
+          this.assertPerm(ctx.role, 'khata:read');
+          const [payments, khataCollections] = await Promise.all([
+            prisma.paymentRecord.findMany({
+              where: {
+                workspaceId: ctx.workspaceId,
+                ...(customerName ? { customer: { name: { contains: customerName, mode: 'insensitive' } } } : {}),
+              },
+              include: { customer: { select: { name: true, khataBalance: true } } },
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+            }),
+            prisma.khataTransaction.findMany({
+              where: {
+                workspaceId: ctx.workspaceId,
+                type: 'PAYMENT_COLLECTION',
+                ...(customerName ? { customer: { name: { contains: customerName, mode: 'insensitive' } } } : {}),
+              },
+              include: { customer: { select: { name: true, khataBalance: true } } },
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+            }),
+          ]);
+          const verifiedPayments = payments.filter((p) =>
+            ['BANK_EMAIL_CORROBORATED', 'MANUALLY_CONFIRMED', 'PROVIDER_VERIFIED'].includes(p.evidenceStatus),
+          );
+          const unverifiedPayments = payments.filter((p) => ['CLAIMED_UNVERIFIED', 'SUSPICIOUS'].includes(p.evidenceStatus));
+          return {
+            toolName,
+            kind: 'READ_ONLY',
+            ok: true,
+            data: {
+              claimType: 'PAYMENT_RECEIVED',
+              subject: customerName || 'Recent payments',
+              verifiedPaymentFound: verifiedPayments.length > 0 || khataCollections.length > 0,
+              unverifiedClaimsCount: unverifiedPayments.length,
+              verifiedPayments: verifiedPayments.map((p) => ({
+                customerName: p.customer.name,
+                amount: `${p.currency} ${roundMoney(p.amount.toString())}`,
+                method: p.method,
+                evidenceStatus: p.evidenceStatus,
+                orderId: p.orderId ?? null,
+                createdAt: p.createdAt,
+              })),
+              unverifiedOrSuspiciousClaims: unverifiedPayments.map((p) => ({
+                customerName: p.customer.name,
+                amount: `${p.currency} ${roundMoney(p.amount.toString())}`,
+                method: p.method,
+                evidenceStatus: p.evidenceStatus,
+                riskExplanation: p.riskExplanation,
+                createdAt: p.createdAt,
+              })),
+              recordedKhataCollections: khataCollections.map((k) => ({
+                customerName: k.customer.name,
+                amount: `${ws.currency} ${roundMoney(new Decimal(k.amount.toString()).abs())}`,
+                remainingKhataBalance: `${ws.currency} ${roundMoney(k.customer.khataBalance.toString())}`,
+                createdAt: k.createdAt,
+              })),
+            },
+          };
+        }
+
+        // ORDER_DELIVERY verification
+        this.assertPerm(ctx.role, 'orders:read');
+        const orders = await prisma.order.findMany({
+          where: {
+            workspaceId: ctx.workspaceId,
+            ...(orderNumber
+              ? { orderNumber: { contains: orderNumber, mode: 'insensitive' } }
+              : customerName
+                ? { customer: { name: { contains: customerName, mode: 'insensitive' } } }
+                : {}),
+          },
+          include: { customer: { select: { name: true } }, rider: { select: { name: true } } },
+          orderBy: { updatedAt: 'desc' },
+          take: 5,
+        });
+        const latest = orders[0] ?? null;
+        return {
+          toolName,
+          kind: 'READ_ONLY',
+          ok: true,
+          data: {
+            claimType: 'ORDER_DELIVERY',
+            orderFound: Boolean(latest),
+            isConfirmedDelivered: latest?.status === 'DELIVERED',
+            latestOrder: latest
+              ? {
+                  orderNumber: latest.orderNumber,
+                  customerName: latest.customer.name,
+                  status: latest.status,
+                  paymentStatus: latest.paymentStatus,
+                  grandTotal: `${latest.currency} ${roundMoney(latest.grandTotal.toString())}`,
+                  riderName: latest.rider?.name ?? 'Unassigned',
+                  deliveredAt: latest.deliveredAt,
+                  createdAt: latest.createdAt,
+                }
+              : null,
+          },
         };
       }
 

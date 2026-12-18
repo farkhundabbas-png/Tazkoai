@@ -41,6 +41,21 @@ export type VoiceIntent =
   | 'VISUAL_APPROVAL_REQUIRED'
   | 'ACTION_CANCELLATION'
   | 'BUSINESS_SUMMARY'
+  | 'BUSINESS_PULSE'
+  | 'SALES_REPORT'
+  | 'CASH_REGISTER'
+  | 'INVENTORY'
+  | 'SUPPLIERS'
+  | 'PAYMENT_SHIELD'
+  | 'SOUNDBOX'
+  | 'QUOTATIONS_INVOICES'
+  | 'REORDER_WASOOLI'
+  | 'FOLLOWUPS'
+  | 'COMMITMENTS'
+  | 'TEAM_WORKLOAD'
+  | 'CHANNELS_STATUS'
+  | 'COMM_ANALYTICS'
+  | 'FACTUAL_VERIFICATION'
   | 'ORDERS'
   | 'CUSTOMERS'
   | 'CREDIT_LEDGER'
@@ -63,6 +78,10 @@ export interface VoiceIntentDecision {
     ordinalIndex?: number;
     editInstruction?: string;
     draftFilter?: 'ALL' | 'WHATSAPP' | 'EMAIL' | 'APPROVED' | 'FAILED';
+    range?: 'today' | 'yesterday' | '7d' | '30d' | 'custom';
+    claimType?: 'MESSAGE_DELIVERY' | 'PAYMENT_RECEIVED' | 'ORDER_DELIVERY';
+    inventoryFilter?: 'ALL' | 'LOW_STOCK' | 'OUT_OF_STOCK';
+    query?: string;
   };
 }
 
@@ -73,6 +92,8 @@ export interface RouterContextHints {
   hasActiveRecipient: boolean;
   hasBriefingItems: boolean;
   lowConfidenceTranscript: boolean;
+  lastToolName?: string | null;
+  lastDateRange?: string | null;
 }
 
 export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterContextHints): VoiceIntentDecision {
@@ -167,14 +188,27 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
     return { intent: 'VISUAL_APPROVAL_REQUIRED', confidence: 0.96 };
   }
 
-  // 7. Pending Draft Listing & Review
+  // 7. Pending Draft Listing & Review (includes safe read-only ASR misrecognition recovery: "craft"->"draft", "so no"->"sunao")
+  if (
+    ctx.hasPendingDrafts &&
+    (/\b(craft|graft)\b/i.test(lower) && /\b(sunao|parh|read|dikhao|show|batao)\b/i.test(lower) ||
+      /^(so no|suno|sunao|parh ke sunao|parh kar sunao|read it)$/i.test(lower))
+  ) {
+    return {
+      intent: 'DRAFT_REVIEW',
+      confidence: 0.92,
+      extracted: { ordinalIndex: 0 },
+    };
+  }
+
   if (
     (/\b(draft|drafts|banaya tha|likha tha|tayyar kiya|pending action|approved messages|failed messages)\b/i.test(lower) &&
-      /\b(kya|batao|dikhao|show|list|parh|read|sunao|pending|hai|hain|kiye|kiya|kaun|mere|purane|last)\b/i.test(lower) &&
+      /\b(kya|batao|dikhao|show|list|parh|read|sunao|pending|hai|hain|kiye|kiya|kaun|mere|purane|last|pehla|first|doosra|second)\b/i.test(lower) &&
       !/\b(draft karo|draft banao|replies draft|reply draft|edit|short|formal)\b/i.test(lower)) ||
     /\b(jo abhi message banaya|maine kya message draft|koi draft pending)\b/i.test(lower)
   ) {
-    const wantsReadReview = /\b(parh|read|sunao|dikhao)\b/i.test(lower) && /\b(abhi|last|wala|wali|zainab|management)\b/i.test(lower);
+    const wantsReadReview = /\b(parh|read|sunao|dikhao)\b/i.test(lower) && /\b(abhi|last|wala|wali|pehla|first|doosra|second|zainab|bilal|management)\b/i.test(lower);
+    const ordinalIndex = /\b(doosra|doosri|second)\b/i.test(lower) ? 1 : /\b(teesra|third)\b/i.test(lower) ? 2 : 0;
     const filter: 'ALL' | 'WHATSAPP' | 'EMAIL' | 'APPROVED' | 'FAILED' = lower.includes('whatsapp')
       ? 'WHATSAPP'
       : lower.includes('email')
@@ -188,7 +222,7 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
     return {
       intent: wantsReadReview ? 'DRAFT_REVIEW' : 'DRAFT_LISTING',
       confidence: 0.96,
-      extracted: { draftFilter: filter, recipientQuery: recipientMatch?.[1] },
+      extracted: { draftFilter: filter, recipientQuery: recipientMatch?.[1], ordinalIndex },
     };
   }
 
@@ -305,6 +339,42 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
     return { intent: 'PROCESSED_EXECUTIONS_TODAY', confidence: 0.96 };
   }
 
+  // 14c. Factual Claim Verification (Anti-Hallucination — NEVER blindly accept unverified assertions!)
+  if (
+    /\b(asli\s+(?:whatsapp|telegram|email)\s+(?:par|pe)\s+(?:message\s+)?(?:bheja|gaya|mila)|was\s+it\s+actually\s+sent|kya\s+sach\s+mein\s+send|maine\s+asli\s+whatsapp)\b/i.test(
+      lower,
+    )
+  ) {
+    const nameMatch = text.match(/\b([A-Za-z]{3,24})\s+ko\b/i) ?? text.match(/\bto\s+([A-Za-z]{3,24})\b/i);
+    const ch = lower.includes('telegram') ? 'TELEGRAM' : lower.includes('email') ? 'EMAIL' : 'WHATSAPP';
+    return {
+      intent: 'FACTUAL_VERIFICATION',
+      confidence: 0.97,
+      extracted: { claimType: 'MESSAGE_DELIVERY', recipientQuery: nameMatch?.[1], channel: ch },
+    };
+  }
+  if (
+    /\b(payment\s+(?:aa\s+gayi|aagayi|mil\s+gayi|received|verify|verified)|pais[ea]\s+(?:aa\s+gaye|mil\s+gaye)\s+th[ae])\b/i.test(
+      lower,
+    )
+  ) {
+    const nameMatch = text.match(/\b([A-Za-z]{3,24})\s+(?:ki|ka|se)\s+payment/i);
+    return {
+      intent: 'FACTUAL_VERIFICATION',
+      confidence: 0.96,
+      extracted: { claimType: 'PAYMENT_RECEIVED', recipientQuery: nameMatch?.[1] },
+    };
+  }
+  if (/\b(order\s+deliver\s+ho\s+gaya\s+tha|was\s+order\s+delivered|kya\s+order\s+deliver\s+ho\s+gaya)\b/i.test(lower)) {
+    const ordMatch = text.match(/\b(TZ-[A-Z0-9-]+)\b/i);
+    const nameMatch = text.match(/\b([A-Za-z]{3,24})\s+(?:ka|ki)\s+order/i);
+    return {
+      intent: 'FACTUAL_VERIFICATION',
+      confidence: 0.96,
+      extracted: { claimType: 'ORDER_DELIVERY', topic: ordMatch?.[1], recipientQuery: nameMatch?.[1] },
+    };
+  }
+
   // 15. Drill-Down / Named Outgoing or Incoming Inspection
   const namedSentOrReceived =
     text.match(/^([A-Za-z][A-Za-z\s]{1,24}?)\s+ko\s+(?:kya\s+message\s+kiya|kya\s+reply\s+(?:diya|kiya)|asli\s+\w+\s+par\s+message\s+mila|message\s+mila|kya\s+bheja)/i) ??
@@ -378,20 +448,108 @@ export function routeOfflineFallbackIntent(utteranceRaw: string, ctx: RouterCont
     return { intent: 'PENDING_REPLIES', confidence: 0.93 };
   }
 
-  // 19. Explicit Business Queries ONLY (narrow, explicit business phrases — NEVER triggers on car oil/battery!)
-  if (/\b(khata|udhaar|udhar|receivable|credit balance|overdue payment)\b/i.test(lower)) {
-    return { intent: 'CREDIT_LEDGER', confidence: 0.94 };
+  // 18b. Connected Channels & Communication Analytics (before generic channel briefing!)
+  if (
+    /\b(kaun\s*se\s+channels?\s+connect(?:ed)?|connected\s+channels?|channel\s+status|which\s+channels?\s+are\s+connected|live\s+channels?)\b/i.test(
+      lower,
+    )
+  ) {
+    return { intent: 'CHANNELS_STATUS', confidence: 0.96 };
   }
-  if (/\b(rate list|dukan rate|product prices|price list)\b/i.test(lower)) {
-    return { intent: 'RATE_LIST', confidence: 0.93 };
+  if (/\b(communication\s+analytics|message\s+analytics|inbox\s+report|communication\s+report)\b/i.test(lower)) {
+    return { intent: 'COMM_ANALYTICS', confidence: 0.95 };
   }
-  if (/\b(daily sales|today'?s sales|aaj ki sales|business summary|daily summary|aaj ka hisab)\b/i.test(lower)) {
-    return { intent: 'BUSINESS_SUMMARY', confidence: 0.93 };
+
+  // 19. Explicit Full-Platform Business Queries (Dukan + Business Pro — narrow explicit phrases, NEVER fires on car battery!)
+  if (/\b(business\s+pulse|pulse\s+batao|poora\s+pulse)\b/i.test(lower)) {
+    return { intent: 'BUSINESS_PULSE', confidence: 0.96 };
   }
-  if (/\b(pending orders|delivery status|rider status)\b/i.test(lower)) {
-    return { intent: 'ORDERS', confidence: 0.92 };
+  if (
+    /\b(cash\s+register|galla|galle\s+mein|drawer|rider\s+cash|rider\s+ke\s+paas|rider\s+settlement|pending\s+rider|closing\s+cash|shaam\s+ka\s+hisab|physical\s+cash|kitna\s+cash\s+hona\s+chahiye|expected\s+cash)\b/i.test(
+      lower,
+    )
+  ) {
+    return { intent: 'CASH_REGISTER', confidence: 0.96 };
   }
-  if (/\b(return policy|delivery fee|knowledge base|shop policy)\b/i.test(lower)) {
+  if (
+    /\b(low\s+stock|out\s+of\s+stock|stock\s+kam|stock\s+khatam|khatam\s+hone\s+wal[ae]|inventory|ma[au]jooda\s+stock|kitna\s+stock)\b/i.test(
+      lower,
+    )
+  ) {
+    const inventoryFilter = /\b(out\s+of\s+stock|stock\s+khatam|zero\s+stock)\b/i.test(lower)
+      ? 'OUT_OF_STOCK'
+      : /\b(low\s+stock|stock\s+kam|khatam\s+hone)\b/i.test(lower)
+        ? 'LOW_STOCK'
+        : 'ALL';
+    return { intent: 'INVENTORY', confidence: 0.96, extracted: { inventoryFilter } };
+  }
+  if (/\b(supplier|suppliers|payable|payables|supplier\s+ko\s+kitn[ae]\s+den[ae]|purchase\s+bill)\b/i.test(lower)) {
+    return { intent: 'SUPPLIERS', confidence: 0.96 };
+  }
+  if (/\b(payment\s+shield|unverified\s+payment|suspicious\s+receipt|payment\s+proof|fake\s+receipt|screenshot\s+verify)\b/i.test(lower)) {
+    return { intent: 'PAYMENT_SHIELD', confidence: 0.96 };
+  }
+  if (/\b(soundbox|sound\s+box)\b/i.test(lower)) {
+    return { intent: 'SOUNDBOX', confidence: 0.96 };
+  }
+  if (/\b(quotation|quotations|quote|quotes|invoice|invoices|unpaid\s+bill)\b/i.test(lower)) {
+    return { intent: 'QUOTATIONS_INVOICES', confidence: 0.95 };
+  }
+  if (/\b(reorder|wasooli|vasooli|collection\s+reminder|restock\s+radar)\b/i.test(lower)) {
+    return { intent: 'REORDER_WASOOLI', confidence: 0.95 };
+  }
+  if (/\b(follow[\s-]*ups?|followups?)\b/i.test(lower)) {
+    return { intent: 'FOLLOWUPS', confidence: 0.95 };
+  }
+  if (/\b(commitment|commitments|waada|waade|promise|promises|overdue\s+commitment)\b/i.test(lower)) {
+    return { intent: 'COMMITMENTS', confidence: 0.95 };
+  }
+  if (/\b(team\s+workload|agent\s+workload|team\s+members?|kaun\s+agent)\b/i.test(lower)) {
+    return { intent: 'TEAM_WORKLOAD', confidence: 0.95 };
+  }
+  if (/\b(khata|udhaar|udhar|receivable|credit\s+balance|overdue\s+payment|sabse\s+zyada\s+udhaar|highest\s+debtor|gahakon\s+se\s+kitna)\b/i.test(lower)) {
+    return { intent: 'CREDIT_LEDGER', confidence: 0.95 };
+  }
+  if (/\b(rate\s+list|dukan\s+rate|product\s+prices?|price\s+list|kya\s+rate\s+hai|price\s+batao)\b/i.test(lower)) {
+    return { intent: 'RATE_LIST', confidence: 0.94 };
+  }
+  // Contextual follow-up date range ("Kal ka bhi batao" after sales query!)
+  if (
+    ctx.lastToolName &&
+    ['get_daily_sales', 'get_daily_business_summary', 'get_business_pulse'].includes(ctx.lastToolName) &&
+    /\b(kal\s+ka|yesterday|pichle\s+7\s+din|last\s+7\s+days|pichle\s+hafte|hafta|mahin[ae]|30\s+days)\b/i.test(lower)
+  ) {
+    const range: 'yesterday' | '7d' | '30d' = /\b(30|mahin|month)\b/i.test(lower)
+      ? '30d'
+      : /\b(7|haft|week)\b/i.test(lower)
+        ? '7d'
+        : 'yesterday';
+    return { intent: 'SALES_REPORT', confidence: 0.95, extracted: { range } };
+  }
+  if (
+    /\b(daily\s+sales?|today'?s?\s+sales?|aaj\s+ki\s+sale|kal\s+ki\s+sale|yesterday'?s?\s+sales?|weekly\s+sales?|monthly\s+sales?|7\s*days?\s+sales?|30\s*days?\s+sales?|hafte\s+ki\s+sale|mahine\s+ki\s+sale|kitni\s+sale|profit\s+batao|revenue)\b/i.test(
+      lower,
+    )
+  ) {
+    const range: 'today' | 'yesterday' | '7d' | '30d' = /\b(kal|yesterday)\b/i.test(lower)
+      ? 'yesterday'
+      : /\b(30|mahin|month)\b/i.test(lower)
+        ? '30d'
+        : /\b(7|haft|week)\b/i.test(lower)
+          ? '7d'
+          : 'today';
+    return { intent: 'SALES_REPORT', confidence: 0.95, extracted: { range } };
+  }
+  if (/\b(business\s+summary|daily\s+summary|aaj\s+ka\s+hisab|executive\s+briefing)\b/i.test(lower)) {
+    return { intent: 'BUSINESS_SUMMARY', confidence: 0.94 };
+  }
+  if (/\b(pending\s+orders?|overdue\s+deliver|delivery\s+status|rider\s+status|public\s+shop\s+order|orders?\s+batao)\b/i.test(lower)) {
+    return { intent: 'ORDERS', confidence: 0.93 };
+  }
+  if (/\b(customer\s+profile|contact\s+details?|customer\s+details?)\b/i.test(lower)) {
+    return { intent: 'CUSTOMERS', confidence: 0.92, extracted: { query: text } };
+  }
+  if (/\b(return\s+policy|delivery\s+fee|knowledge\s+base|shop\s+policy)\b/i.test(lower)) {
     return { intent: 'KNOWLEDGE_BASE', confidence: 0.92, extracted: { topic: text } };
   }
 

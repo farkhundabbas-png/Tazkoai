@@ -6,6 +6,7 @@ import { RealtimeService } from './common/realtime.gateway.js';
 import { StorageService } from './common/storage.service.js';
 import { AdminController } from './modules/admin/admin.controller.js';
 import { AiController } from './modules/ai/ai.controller.js';
+import { BusinessAnalyticsService } from './modules/analytics/business-analytics.service.js';
 import { AuthController } from './modules/auth/auth.controller.js';
 import { ChannelsController } from './modules/channels/channels.controller.js';
 import { CommerceController } from './modules/commerce/commerce.controller.js';
@@ -56,6 +57,7 @@ import { WorkspacesController } from './modules/workspaces/workspaces.controller
     VoiceOrchestratorService,
     VoiceToolsService,
     FinanceService,
+    BusinessAnalyticsService,
     NextGenService,
     { provide: APP_GUARD, useClass: TazkoAuthGuard },
     { provide: APP_FILTER, useClass: GlobalExceptionFilter },

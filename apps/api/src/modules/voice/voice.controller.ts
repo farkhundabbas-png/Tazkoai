@@ -231,17 +231,21 @@ export class VoiceController {
       (c) => AI_PROVIDER_CAPABILITIES[c.provider]?.supportsTts && Boolean(c.ttsModel) && (c.provider !== 'azure_openai' || Boolean(c.baseUrl)),
     );
 
-    // Prefer Azure OpenAI deployment (e.g. gpt-5.6-luna / gpt-5.6-terra) as the conversational Voice brain
-    // when configured & enabled on this workspace, while preserving Gemini intact as primary workspace AI & fallback!
+    // Prefer Azure OpenAI deployment as the conversational Voice brain when configured & enabled,
+    // STRICTLY honoring workspace `aiFallbackPolicy` (NEVER silently switch providers when policy is MANUAL!).
+    const wsFallbackPolicy = ((ws.aiFallbackPolicy as AiFallbackPolicy) || 'MANUAL');
+    const allowCrossProviderFallback = wsFallbackPolicy === 'CROSS_PROVIDER_EXPLICIT';
     const azureVoiceCfg = allEnabledConfigs.find(
       (c) => c.provider === 'azure_openai' && Boolean(c.baseUrl) && Boolean(c.apiKey || c.entraClientSecret),
     );
     const voiceChatConfigs: AiProviderConfig[] = azureVoiceCfg
       ? [
-          { ...azureVoiceCfg, fallbackPolicy: 'CROSS_PROVIDER_EXPLICIT' },
-          ...configs.filter((c) => c.provider !== 'azure_openai'),
+          { ...azureVoiceCfg, fallbackPolicy: wsFallbackPolicy },
+          ...(allowCrossProviderFallback ? configs.filter((c) => c.provider !== 'azure_openai') : []),
         ]
-      : configs;
+      : allowCrossProviderFallback
+        ? configs
+        : configs.slice(0, 1);
 
     return { workspace: ws, budgetExceeded, configs, voiceChatConfigs, realtimeConfigs, ttsConfigs };
   }
@@ -366,16 +370,25 @@ export class VoiceController {
     voiceChatConfigs: AiProviderConfig[],
     defaultConfigs: AiProviderConfig[],
     pref: string,
+    wsFallbackPolicy: string = 'MANUAL',
   ): AiProviderConfig[] {
+    const allowFallback = wsFallbackPolicy === 'CROSS_PROVIDER_EXPLICIT';
     if (pref === 'GEMINI') {
       const gem = defaultConfigs.find((c) => c.provider === 'gemini');
-      return gem ? [gem] : defaultConfigs;
+      if (!gem) return allowFallback ? defaultConfigs : defaultConfigs.slice(0, 1);
+      return allowFallback
+        ? [gem, ...voiceChatConfigs.filter((c) => c.provider !== 'gemini')]
+        : [gem];
     }
     if (pref === 'AZURE_OPENAI') {
       const az = voiceChatConfigs.find((c) => c.provider === 'azure_openai');
-      return az ? [az] : defaultConfigs;
+      if (!az) return allowFallback ? defaultConfigs : defaultConfigs.slice(0, 1);
+      return allowFallback
+        ? [az, ...defaultConfigs.filter((c) => c.provider !== 'azure_openai')]
+        : [az];
     }
-    return voiceChatConfigs.length > 0 ? voiceChatConfigs : defaultConfigs;
+    const base = voiceChatConfigs.length > 0 ? voiceChatConfigs : defaultConfigs;
+    return allowFallback ? base : base.slice(0, 1);
   }
 
   /**
@@ -602,6 +615,7 @@ export class VoiceController {
       ctx.voiceChatConfigs,
       ctx.configs,
       prefs.voiceProviderPreference,
+      ctx.workspace.aiFallbackPolicy,
     );
 
     return this.orchestrator.runOrchestratedTurn({

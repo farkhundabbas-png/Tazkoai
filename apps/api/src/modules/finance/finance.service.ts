@@ -14,6 +14,7 @@ import { roundMoney } from '@tazko/shared';
 import { Decimal } from 'decimal.js';
 import crypto from 'node:crypto';
 import { RealtimeService } from '../../common/realtime.gateway.js';
+import { getWorkspaceDayBounds } from '../../common/workspace-time.js';
 
 export interface SoundboxConfig {
   enabled: boolean;
@@ -62,38 +63,7 @@ function scopeIdempotencyKey(workspaceId: string, prefix: string, rawKey?: strin
   return clean ? `${workspaceId}:${clean}` : `${workspaceId}:${prefix}_${crypto.randomUUID()}`;
 }
 
-function getWorkspaceDayBounds(timezone: string, explicitDateYYYYMMDD?: string): { dateKey: string; startUtc: Date; endUtc: Date } {
-  try {
-    const now = new Date();
-    let dateKey = explicitDateYYYYMMDD;
-    if (!dateKey) {
-      const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: timezone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).formatToParts(now);
-      const y = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
-      const m = parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
-      const d = parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
-      dateKey = `${y}-${m}-${d}`;
-    }
-    const [y, m, d] = dateKey.split('-').map(Number);
-    const utcMidnight = new Date(Date.UTC(y!, (m ?? 1) - 1, d ?? 1, 0, 0, 0));
-    const tzDate = new Date(utcMidnight.toLocaleString('en-US', { timeZone: timezone }));
-    const offsetMs = tzDate.getTime() - utcMidnight.getTime();
-    const startUtc = new Date(utcMidnight.getTime() - offsetMs);
-    const endUtc = new Date(startUtc.getTime() + 24 * 60 * 60 * 1000 - 1);
-    return { dateKey, startUtc, endUtc };
-  } catch {
-    const dateKey = explicitDateYYYYMMDD || new Date().toISOString().slice(0, 10);
-    return {
-      dateKey,
-      startUtc: new Date(`${dateKey}T00:00:00.000Z`),
-      endUtc: new Date(`${dateKey}T23:59:59.999Z`),
-    };
-  }
-}
+// getWorkspaceDayBounds imported from ../../common/workspace-time.js for Dashboard-to-Voice parity
 
 @Injectable()
 export class FinanceService {

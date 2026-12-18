@@ -276,4 +276,50 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('8. Unified Voice Assistant UX: Clean Bubbles (No Raw Jargon), Inline Transcript Edit, Full-Platform Queries, Mobile 375px & No-Store Cache', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Verify no-store HTML cache headers on / (prevents stale chunk client-side exceptions)
+    const rootResp = await page.request.get('/');
+    expect(rootResp.status()).toBe(200);
+    expect(rootResp.headers()['cache-control']).toContain('no-store');
+
+    await page.goto('/login');
+    await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
+    await page.waitForURL('/');
+
+    // Open Voice Assistant modal
+    await page.getByTestId('global-voice-btn').click();
+    await expect(page.getByTestId('voice-assistant-modal')).toBeVisible();
+    await expect(page.getByTestId('voice-provider-status-pill')).toBeVisible();
+
+    // Send a natural greeting & verify raw developer metadata is hidden by default
+    await page.getByTestId('voice-text-input').fill('Assalam-o-Alaikum');
+    await page.getByTestId('voice-text-input').press('Enter');
+    await expect(page.getByTestId('correct-transcript-btn').first()).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('voice-state-badge')).toHaveText(/Ready|Speaking/i, { timeout: 15000 });
+    await expect(page.getByTestId('voice-bubble-diagnostics')).toHaveCount(0);
+
+    // Inline Edit & Resend copies user text into input cleanly
+    await page.getByTestId('correct-transcript-btn').first().click();
+    await expect(page.getByTestId('voice-text-input')).toHaveValue('Assalam-o-Alaikum');
+
+    // Run a full-platform business query (Cash Register / Sales)
+    await page.getByTestId('voice-text-input').fill('Galle mein kitna cash hona chahiye?');
+    await page.getByTestId('voice-text-input').press('Enter');
+    await expect(page.getByTestId('voice-assistant-modal')).toContainText(/PKR|cash|galle|0/i, { timeout: 20000 });
+
+    // Toggling Developer Trace reveals diagnostic panel
+    await page.getByTestId('toggle-voice-diagnostics').click();
+    await expect(page.getByTestId('voice-diagnostics-panel')).toBeVisible();
+
+    // Verify 375px mobile viewport has zero horizontal overflow with modal open
+    await page.setViewportSize({ width: 375, height: 812 });
+    const overflow375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+    expect(overflow375).toBe(false);
+
+    expect(pageErrors).toEqual([]);
+  });
 });

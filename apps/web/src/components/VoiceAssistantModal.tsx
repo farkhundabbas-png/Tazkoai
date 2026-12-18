@@ -1006,16 +1006,16 @@ export function VoiceAssistantModal({
 
   const quickPrompts = isDukan
     ? [
-        'Aaj ki sales aur total udhaar kitna hai?',
-        'Rate list prices check karo',
-        'Bilal ko WhatsApp pe bolo ke order ready hai',
-        'Tariq ka khata balance check karo',
+        'Aaj ki sales aur galle ka cash kitna hai?',
+        'Sabse zyada udhaar kis par hai?',
+        'Low stock items kaunse hain?',
+        'Suppliers ko kitna dena hai?',
       ]
     : [
         'Aaj ki important messages batao',
-        'Email Ahmed and tell him the quotation is ready',
-        'Bilal ko WhatsApp pe bolo ke order ready hai',
-        'Give me today business summary',
+        'Kaun se channels connected hain?',
+        'Meri follow-ups aur commitments batao',
+        'Business pulse sunao',
       ];
 
   return (
@@ -1049,18 +1049,32 @@ export function VoiceAssistantModal({
               )}
             </div>
             <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
-              <span>
-                Provider:{' '}
-                <strong>
-                  {activeProviderLabel || (caps?.realtimeAvailable ? `${caps.realtimeProvider} Realtime (${caps.realtimeModel})` : `${caps?.llmProvider ?? 'Checking'} (${caps?.llmModel ?? '...'})`)}
-                </strong>
+              <span data-testid="voice-provider-status-pill">
+                {diagOpen ? (
+                  <>
+                    Provider:{' '}
+                    <strong>
+                      {activeProviderLabel || (caps?.realtimeAvailable ? `${caps.realtimeProvider} Realtime (${caps.realtimeModel})` : `${caps?.llmProvider ?? 'Checking'} (${caps?.llmModel ?? '...'})`)}
+                    </strong>
+                  </>
+                ) : (
+                  <strong>
+                    {caps?.realtimeAvailable
+                      ? 'Live Voice Connected (Azure AI)'
+                      : caps?.llmProvider === 'azure_openai'
+                        ? 'Voice Ready · Azure AI'
+                        : caps?.llmProvider === 'gemini'
+                          ? 'Voice Ready · Gemini AI'
+                          : 'Voice Ready'}
+                  </strong>
+                )}
               </span>
               <span>•</span>
               <span
                 data-testid="voice-active-language-badge"
                 className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold text-[10px]"
               >
-                🔤 Transcript: {voicePrefs.transcriptScript.replace('_', ' ')} · AI: {voicePrefs.aiResponseLanguage === 'ur-Latn' ? 'Roman Urdu' : voicePrefs.aiResponseLanguage}
+                🔤 {voicePrefs.transcriptScript === 'ROMAN_URDU' ? 'Roman Urdu' : voicePrefs.transcriptScript.replace('_', ' ')}
               </span>
             </div>
           </div>
@@ -1476,16 +1490,24 @@ export function VoiceAssistantModal({
                   <div className="mt-1 flex justify-end">
                     <button
                       type="button"
-                      onClick={() => setTextInput(item.text)}
-                      className="text-[10px] opacity-80 hover:opacity-100 underline"
-                      title="Correct transcript and resend"
+                      data-testid="correct-transcript-btn"
+                      onClick={() => {
+                        setTextInput(item.text);
+                        const input = document.querySelector<HTMLInputElement>('[data-testid="voice-text-input"]');
+                        input?.focus();
+                      }}
+                      className="text-[10px] opacity-85 hover:opacity-100 underline"
+                      title="Edit transcript and resend"
                     >
-                      ✎ Correct
+                      ✎ Edit &amp; Resend
                     </button>
                   </div>
                 )}
-                {(item.model || (item.tools && item.tools.length > 0)) && (
-                  <div className="mt-1.5 pt-1 border-t border-black/10 text-[10px] opacity-75 flex flex-wrap gap-1.5 font-mono">
+                {diagOpen && (item.model || (item.tools && item.tools.length > 0)) && (
+                  <div
+                    data-testid="voice-bubble-diagnostics"
+                    className="mt-1.5 pt-1 border-t border-black/10 text-[10px] opacity-75 flex flex-wrap gap-1.5 font-mono"
+                  >
                     {item.model && <span>{item.provider}/{item.model}</span>}
                     {item.tools?.map((t) => (
                       <span key={t} className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">
@@ -1578,17 +1600,28 @@ export function VoiceAssistantModal({
                   ✉️ [{act.channel}] To: {act.recipientName} ({act.recipientAddress})
                   <span className="ml-1.5 text-[10px] font-mono opacity-75">v{act.version ?? 1} · #{act.id.slice(-6)}</span>
                 </div>
-                <span
-                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
-                    act.status === 'SENT'
-                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                      : act.status === 'SANDBOX_SIMULATED'
-                        ? 'bg-amber-100 text-amber-900 border-amber-300'
-                        : 'bg-white'
-                  }`}
-                >
-                  {act.status === 'SANDBOX_SIMULATED' ? 'SANDBOX SIMULATED (Not Externally Sent)' : act.status}
-                </span>
+                  <span
+                    title={`Status: ${act.status}`}
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                      act.status === 'SENT'
+                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                        : act.status === 'SANDBOX_SIMULATED'
+                          ? 'bg-amber-100 text-amber-900 border-amber-300'
+                          : act.status === 'FAILED'
+                            ? 'bg-rose-100 text-rose-900 border-rose-300'
+                            : 'bg-white text-slate-800 border-slate-300'
+                    }`}
+                  >
+                    {act.status === 'SANDBOX_SIMULATED'
+                      ? 'Test Mode Only (Not Sent Live)'
+                      : act.status === 'SENT'
+                        ? 'Live Sent'
+                        : act.status === 'PENDING_REVIEW'
+                          ? 'Awaiting Approval'
+                          : act.status === 'APPROVED'
+                            ? 'Approved · Ready'
+                            : act.status}
+                  </span>
               </div>
               {act.subject && <div className="font-bold text-indigo-800 dark:text-indigo-200">Subject: {act.subject}</div>}
               <pre className="whitespace-pre-wrap font-sans p-2 rounded-lg bg-white/80 dark:bg-black/20 text-[11px] leading-relaxed">

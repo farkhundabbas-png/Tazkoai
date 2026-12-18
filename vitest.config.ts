@@ -16,6 +16,7 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     testTimeout: 30000,
+    maxWorkers: 4,
     include: ['tests/**/*.test.ts'],
   },
 });

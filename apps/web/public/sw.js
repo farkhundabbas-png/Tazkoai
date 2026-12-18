@@ -1,6 +1,6 @@
-// TAZKO Safe PWA Service Worker (v2)
+// TAZKO Safe PWA Service Worker (v3)
 // Caches static manifest/icon shell assets only; NEVER intercepts HTML pages, Next.js chunks, /api/, or /ws.
-const CACHE_NAME = 'tazko-shell-v2';
+const CACHE_NAME = 'tazko-shell-v3';
 const SHELL_URLS = ['/manifest.json', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {
