@@ -1,4 +1,5 @@
-import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, HttpException, HttpStatus, Inject, Param, Post, Query, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, HttpException, HttpStatus, Inject, Param, Post, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import { ApiTags } from '@nestjs/swagger';
 import { CONNECTOR_REGISTRY, getConnector, type ConnectorCredentials } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
@@ -7,6 +8,7 @@ import { getPlanEntitlements, type ChannelProvider } from '@tazko/shared';
 import { z } from 'zod';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
+import { EmailConnectorsService } from '../email/email-connectors.service.js';
 import { CalendarService } from '../executive-mail/calendar.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -42,6 +44,7 @@ export class ChannelsController {
   constructor(
     @Inject(RealtimeService) private readonly realtime: RealtimeService,
     @Inject(CalendarService) private readonly calendarService: CalendarService,
+    @Inject(EmailConnectorsService) private readonly emailConnectors: EmailConnectorsService,
   ) {}
 
   @RequirePermission('inbox:read')
@@ -160,20 +163,58 @@ export class ChannelsController {
   @Get('oauth/:provider/callback')
   async handleOAuthCallback(
     @Param('provider') providerRaw: string,
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
     @Query('state') state?: string,
     @Query('code') code?: string,
+    @Query('error') oauthError?: string,
+    @Query('format') format?: string,
   ) {
+    const upper = providerRaw.toUpperCase();
+    const wantsHtmlRedirect =
+      format !== 'json' &&
+      typeof req.headers.accept === 'string' &&
+      req.headers.accept.includes('text/html');
+    const webBase = process.env.PUBLIC_WEB_URL ?? process.env.CORS_ORIGIN ?? 'http://localhost:3000';
+
+    if (oauthError) {
+      if (wantsHtmlRedirect) {
+        reply.redirect(`${webBase}/?oauth=denied&provider=${encodeURIComponent(upper.toLowerCase())}`);
+        return;
+      }
+      throw new BadRequestException(`OAuth authorization denied by provider: ${oauthError}`);
+    }
+
     if (!state || !code) {
       throw new BadRequestException('OAuth callback missing required state or code parameter');
     }
-    const upper = providerRaw.toUpperCase();
+
     if (upper === 'GOOGLE_CALENDAR' || upper === 'MICROSOFT_CALENDAR') {
-      return this.calendarService.completeCalendarOAuthCallback({
+      const result = await this.calendarService.completeCalendarOAuthCallback({
         provider: upper,
         state,
         code,
       });
+      if (wantsHtmlRedirect) {
+        reply.redirect(`${webBase}/?oauth=connected&provider=${encodeURIComponent(upper.toLowerCase())}`);
+        return;
+      }
+      return result;
     }
+
+    if (upper === 'GMAIL' || upper === 'OUTLOOK') {
+      const result = await this.emailConnectors.completeEmailOAuthCallback({
+        provider: upper,
+        state,
+        code,
+      });
+      if (wantsHtmlRedirect) {
+        reply.redirect(`${webBase}/?oauth=connected&provider=${encodeURIComponent(upper.toLowerCase())}`);
+        return;
+      }
+      return result;
+    }
+
     const entry = this.oauthStateStore.get(state);
     this.oauthStateStore.delete(state); // single-use CSRF state token!
     if (!entry || entry.expiresAt < Date.now() || entry.provider !== upper) {

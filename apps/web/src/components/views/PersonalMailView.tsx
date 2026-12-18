@@ -15,6 +15,7 @@ export function PersonalMailView({
   onOpenVoice,
   onNavigateTab,
   userName,
+  allWorkspaces = [],
   embeddedInPro = false,
   currentUserId = 'anon',
 }: {
@@ -23,6 +24,7 @@ export function PersonalMailView({
   onOpenVoice: () => void;
   onNavigateTab?: (tab: PersonalMailTab) => void;
   userName?: string;
+  allWorkspaces?: WorkspaceSummary[];
   embeddedInPro?: boolean;
   currentUserId?: string;
 }) {
@@ -47,7 +49,12 @@ export function PersonalMailView({
       {activeTab === 'inbox' && <MailSmartInboxView workspace={workspace} onOpenVoice={onOpenVoice} />}
       {activeTab === 'calendar' && <MailCalendarView workspace={workspace} onOpenVoice={onOpenVoice} />}
       {activeTab === 'dna' && (
-        <MailDnaView workspace={workspace} currentUserId={currentUserId} userName={userName} />
+        <MailDnaView
+          workspace={workspace}
+          currentUserId={currentUserId}
+          userName={userName}
+          allWorkspaces={allWorkspaces}
+        />
       )}
     </div>
   );

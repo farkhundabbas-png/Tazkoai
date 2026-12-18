@@ -377,6 +377,7 @@ export class EmailController {
     @Param('workspaceId') workspaceId: string,
     @Param('provider') providerRaw: string,
     @Query('scopePreset') scopePreset?: string,
+    @Query('ownershipScope') ownershipScopeRaw?: string,
   ) {
     const authReq = req;
     await this.assertMember(authReq, workspaceId);
@@ -385,12 +386,14 @@ export class EmailController {
       scopePreset === 'READ_ONLY' || scopePreset === 'DRAFT_ONLY' || scopePreset === 'SEND_ENABLED'
         ? scopePreset
         : 'FULL_MAILBOX';
-    const state = `${workspaceId}:${authReq.auth!.userId}:${Date.now()}`;
+    const ownershipScope = ownershipScopeRaw === 'WORKSPACE_SHARED' ? 'WORKSPACE_SHARED' : 'PRIVATE_USER';
     const apiBase = process.env.PUBLIC_API_URL || 'http://localhost:4000';
-    return this.connectors.buildOAuthStart({
+    return this.connectors.startPersistedEmailOAuth({
+      workspaceId,
+      userId: authReq.auth!.userId,
       provider,
       scopePreset: preset,
-      state,
+      ownershipScope,
       redirectUri: `${apiBase}/api/v1/oauth/${provider.toLowerCase()}/callback`,
     });
   }

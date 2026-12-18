@@ -138,7 +138,7 @@ export class VoiceController {
         audioModel: p.audioModel,
         embeddingModel: p.embeddingModel ?? caps.recommendedEmbeddingModel,
         embeddingDims: p.embeddingDims ?? caps.recommendedEmbeddingDims ?? 768,
-        ttsModel: p.ttsModel ?? caps.recommendedTtsModel,
+        ttsModel: provider === 'azure_openai' ? (p.ttsModel?.trim() || undefined) : (p.ttsModel ?? caps.recommendedTtsModel),
         ttsVoice: p.ttsVoice ?? 'alloy',
         realtimeModel: p.realtimeModel ?? caps.recommendedRealtimeModel,
         realtimeEndpoint: p.realtimeEndpoint ?? undefined,
@@ -169,7 +169,7 @@ export class VoiceController {
           audioModel: ws.aiAudioModel,
           embeddingModel: ws.aiEmbeddingModel ?? caps.recommendedEmbeddingModel,
           embeddingDims: ws.aiEmbeddingDims ?? 768,
-          ttsModel: ws.aiTtsModel ?? caps.recommendedTtsModel,
+          ttsModel: provider === 'azure_openai' ? (ws.aiTtsModel?.trim() || undefined) : (ws.aiTtsModel ?? caps.recommendedTtsModel),
           ttsVoice: ws.aiTtsVoice ?? 'alloy',
           realtimeModel: ws.aiRealtimeModel ?? caps.recommendedRealtimeModel,
           fallbackPolicy: (ws.aiFallbackPolicy as AiFallbackPolicy) || 'MANUAL',
@@ -318,7 +318,7 @@ export class VoiceController {
       data: { status: 'EXPIRED', resolvedAt: new Date() },
     });
 
-    const [pendingActions, pendingDrafts, preferences, activeChallenge] = await Promise.all([
+    const [pendingActions, pendingDrafts, preferences, activeChallenge, latestTtsHealth] = await Promise.all([
       prisma.voiceProposedAction.findMany({
         where: { workspaceId, userId: req.auth!.userId, status: 'PENDING_CONFIRMATION' },
         orderBy: { createdAt: 'desc' },
@@ -334,12 +334,37 @@ export class VoiceController {
         where: { workspaceId, userId: req.auth!.userId, status: 'ACTIVE', expiresAt: { gt: new Date() } },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.aiCapabilityHealth.findFirst({
+        where: { workspaceId, capability: 'tts' },
+        orderBy: { updatedAt: 'desc' },
+      }),
     ]);
     const preferredConfigs = this.selectVoiceChatConfigsByPreference(ctx.voiceChatConfigs, ctx.configs, preferences.voiceProviderPreference);
     const primary = preferredConfigs[0] ?? ctx.configs[0] ?? null;
     const rt = ctx.realtimeConfigs[0] ?? null;
     const tts = ctx.ttsConfigs[0] ?? null;
     const stt = ctx.configs.find((c) => AI_PROVIDER_CAPABILITIES[c.provider]?.supportsAudio) ?? null;
+
+    // Determine honest Offline Spoken TTS availability:
+    // Never mark TTS Ready when no explicit Azure TTS deployment is configured OR when the latest live TTS test failed.
+    const latestTtsFailed =
+      latestTtsHealth?.status === 'FAILED' || latestTtsHealth?.status === 'UNSUPPORTED';
+    const ttsVerifiedPassed = latestTtsHealth?.status === 'PASSED';
+    const ttsAvailable = Boolean(tts) && ctx.workspace.aiEnabled && !ctx.budgetExceeded && !latestTtsFailed;
+    const ttsStatus: 'READY' | 'CONFIGURED_UNVERIFIED' | 'FAILED' | 'NOT_CONFIGURED' = !tts
+      ? 'NOT_CONFIGURED'
+      : latestTtsFailed
+        ? 'FAILED'
+        : ttsVerifiedPassed
+          ? 'READY'
+          : 'CONFIGURED_UNVERIFIED';
+    const ttsReason = !tts
+      ? 'No explicit TTS deployment is configured in this workspace. Add a TTS deployment (e.g. tts-1) under Provider Profiles to enable offline spoken briefings.'
+      : latestTtsFailed
+        ? 'The configured TTS deployment failed live verification (e.g. deployment not found on Azure). Live Realtime voice still works; deploy or update a TTS model to enable offline spoken briefings.'
+        : ttsVerifiedPassed
+          ? 'Verified TTS deployment ready for offline spoken briefings.'
+          : 'TTS deployment configured; run a capability test under Provider Profiles to verify live offline speech.';
 
     return {
       aiEnabled: ctx.workspace.aiEnabled,
@@ -348,9 +373,11 @@ export class VoiceController {
       realtimeAvailable: Boolean(rt) && ctx.workspace.aiEnabled && !ctx.budgetExceeded,
       realtimeProvider: rt?.provider ?? null,
       realtimeModel: rt ? resolveModelForTask(rt, 'realtime') : null,
-      ttsAvailable: Boolean(tts),
-      ttsProvider: tts?.provider ?? 'browser_speech_synthesis',
-      ttsModel: tts ? resolveModelForTask(tts, 'tts') : 'web-speech-api',
+      ttsAvailable,
+      ttsStatus,
+      ttsReason,
+      ttsProvider: ttsAvailable && tts ? tts.provider : 'browser_speech_synthesis',
+      ttsModel: ttsAvailable && tts ? resolveModelForTask(tts, 'tts') : 'web-speech-api',
       sttAvailable: Boolean(stt),
       sttProvider: stt?.provider ?? 'browser_speech_recognition',
       llmAvailable: Boolean(primary) && ctx.workspace.aiEnabled && !ctx.budgetExceeded,

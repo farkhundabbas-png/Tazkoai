@@ -14,6 +14,7 @@ const CreateWorkspaceSchema = z.object({
   mode: z.enum(['PRO', 'DUKAN', 'PERSONAL_MAIL']).optional(),
   businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES', 'PERSONAL', 'PERSONAL_EXECUTIVE']),
   defaultLanguage: z.string().default('ur'),
+  timezone: z.string().min(2).max(64).optional(),
   currency: z.string().default('PKR'),
   paymentAccountDetails: z.string().max(300).optional(),
 });
@@ -23,6 +24,7 @@ const UpdateWorkspaceSchema = z.object({
   mode: z.enum(['PRO', 'DUKAN', 'PERSONAL_MAIL']).optional(),
   businessCategory: z.enum(['RETAIL_SHOP', 'WHOLESALER', 'ONLINE_BRAND', 'AGENCY_SERVICES', 'PERSONAL', 'PERSONAL_EXECUTIVE']).optional(),
   defaultLanguage: z.string().min(2).max(20).optional(),
+  timezone: z.string().min(2).max(64).optional(),
   currency: z.string().min(2).max(8).optional(),
   aiTrustMode: z.enum(['COPILOT', 'AFTER_HOURS', 'SMART_AUTOPILOT']).optional(),
   aiEnabled: z.boolean().optional(),
@@ -87,6 +89,9 @@ export class WorkspacesController {
             slug: true,
             mode: true,
             businessCategory: true,
+            isPersonalPrivate: true,
+            ownerUserId: true,
+            timezone: true,
             defaultLanguage: true,
             currency: true,
             aiTrustMode: true,
@@ -112,7 +117,37 @@ export class WorkspacesController {
     const slugBase = data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'tazko';
     const slug = `${slugBase}-${Math.random().toString(36).slice(2, 7)}`;
 
-    const workspace = await prisma.$transaction(async (tx) => {
+    let validatedTz = 'Asia/Karachi';
+    if (data.timezone) {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: data.timezone }).format(new Date());
+        validatedTz = data.timezone;
+      } catch {
+        throw new BadRequestException(`Invalid IANA timezone: ${data.timezone}`);
+      }
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      // Idempotency & concurrency guard for private Personal Mail workspaces:
+      // Acquire a transaction-scoped advisory lock per user so concurrent clicks never create duplicates!
+      if (preset.isPersonalPrivate) {
+        const lockKey = `personal_ws:${req.auth!.userId}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+
+        const existingPrivate = await tx.workspace.findFirst({
+          where: { isPersonalPrivate: true, ownerUserId: req.auth!.userId },
+          orderBy: { createdAt: 'asc' },
+        });
+        if (existingPrivate) {
+          await tx.workspaceMembership.upsert({
+            where: { workspaceId_userId: { workspaceId: existingPrivate.id, userId: req.auth!.userId } },
+            create: { workspaceId: existingPrivate.id, userId: req.auth!.userId, role: 'OWNER' },
+            update: {},
+          });
+          return { ws: existingPrivate, reused: true };
+        }
+      }
+
       const ws = await tx.workspace.create({
         data: {
           name: data.name,
@@ -122,6 +157,7 @@ export class WorkspacesController {
           isPersonalPrivate: preset.isPersonalPrivate,
           ownerUserId: preset.isPersonalPrivate ? req.auth!.userId : null,
           defaultLanguage: data.defaultLanguage,
+          timezone: validatedTz,
           currency: data.currency,
           paymentAccountDetails: data.paymentAccountDetails,
           enabledModules: preset.modules,
@@ -150,14 +186,20 @@ export class WorkspacesController {
           action: 'workspace.created',
           resource: 'Workspace',
           resourceId: ws.id,
-          details: { mode: ws.mode, businessCategory: ws.businessCategory },
+          details: { mode: ws.mode, businessCategory: ws.businessCategory, isPersonalPrivate: ws.isPersonalPrivate },
         },
       });
 
-      return ws;
+      return { ws, reused: false };
     });
 
-    return { workspace: { ...workspace, role: 'OWNER' } };
+    return {
+      workspace: { ...result.ws, role: 'OWNER' },
+      reused: result.reused,
+      message: result.reused
+        ? 'Opened your existing private Personal Mail workspace.'
+        : 'Private Personal Mail workspace created.',
+    };
   }
 
   @RequirePermission('inbox:read')
@@ -171,6 +213,9 @@ export class WorkspacesController {
         slug: true,
         mode: true,
         businessCategory: true,
+        isPersonalPrivate: true,
+        ownerUserId: true,
+        timezone: true,
         defaultLanguage: true,
         currency: true,
         aiTrustMode: true,
@@ -268,6 +313,14 @@ export class WorkspacesController {
       credentialPatch.aiCredentialFingerprint = hashToken(data.aiApiKey).slice(0, 12);
     }
 
+    if (data.timezone !== undefined) {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: data.timezone }).format(new Date());
+      } catch {
+        throw new BadRequestException(`Invalid IANA timezone: ${data.timezone}`);
+      }
+    }
+
     const updated = await prisma.workspace.update({
       where: { id: workspaceId },
       data: {
@@ -275,6 +328,7 @@ export class WorkspacesController {
         ...(data.mode !== undefined ? { mode: data.mode } : {}),
         ...(data.businessCategory !== undefined ? { businessCategory: data.businessCategory } : {}),
         ...(data.defaultLanguage !== undefined ? { defaultLanguage: data.defaultLanguage } : {}),
+        ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
         ...(data.currency !== undefined ? { currency: data.currency } : {}),
         ...(data.aiTrustMode !== undefined ? { aiTrustMode: data.aiTrustMode } : {}),
         ...(data.aiEnabled !== undefined ? { aiEnabled: data.aiEnabled } : {}),
@@ -303,6 +357,9 @@ export class WorkspacesController {
         slug: true,
         mode: true,
         businessCategory: true,
+        isPersonalPrivate: true,
+        ownerUserId: true,
+        timezone: true,
         defaultLanguage: true,
         currency: true,
         aiTrustMode: true,

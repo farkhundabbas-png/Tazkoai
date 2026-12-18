@@ -106,47 +106,68 @@ export function buildSpokenBriefingScript(params: {
   waitingOnOverdueCount: number;
   securityAlertsCount: number;
   vaultItemsCount: number;
+  connectedMailboxesCount?: number;
+  connectedCalendarsCount?: number;
 }): { language: 'en' | 'ur'; text: string } {
   const isEnglish = params.language.toLowerCase().startsWith('en');
+  const mailboxesDisconnected = params.connectedMailboxesCount === 0;
+  const calendarsDisconnected = params.connectedCalendarsCount === 0;
+
   if (isEnglish) {
     const parts = [
       'Here is your TAZKO private executive briefing.',
-      params.upcomingMeetingsCount > 0
-        ? `You have ${params.upcomingMeetingsCount} upcoming calendar ${params.upcomingMeetingsCount === 1 ? 'meeting' : 'meetings'} scheduled today.`
-        : 'You have no meetings scheduled for today.',
-      params.unreadPriorityEmailsCount > 0
-        ? `There ${params.unreadPriorityEmailsCount === 1 ? 'is' : 'are'} ${params.unreadPriorityEmailsCount} unread priority ${params.unreadPriorityEmailsCount === 1 ? 'email' : 'emails'} needing attention.`
-        : 'All priority emails are up to date.',
-      params.waitingOnOverdueCount > 0
-        ? `You are waiting on ${params.waitingOnOverdueCount} overdue ${params.waitingOnOverdueCount === 1 ? 'reply' : 'replies'}.`
-        : 'No overdue email replies are pending.',
-      params.securityAlertsCount > 0
-        ? `Security guardrails flagged ${params.securityAlertsCount} suspicious ${params.securityAlertsCount === 1 ? 'email' : 'emails'} for your review.`
-        : 'No inbound email security threats were detected.',
-      params.vaultItemsCount > 0
-        ? `Your personal vault currently tracks ${params.vaultItemsCount} travel, booking, or billing ${params.vaultItemsCount === 1 ? 'item' : 'items'}.`
-        : 'Your personal vault has no upcoming bookings or bills.',
+      calendarsDisconnected
+        ? 'No calendar is connected yet, so today’s meetings are not synced.'
+        : params.upcomingMeetingsCount > 0
+          ? `You have ${params.upcomingMeetingsCount} upcoming calendar ${params.upcomingMeetingsCount === 1 ? 'meeting' : 'meetings'} scheduled today.`
+          : 'You have no meetings scheduled for today.',
+      ...(mailboxesDisconnected
+        ? [
+            'No email account is connected yet, so inbox triage, waiting-on tracking, and email security scanning are inactive. Connect Gmail, Outlook, or IMAP in Smart Inbox to enable them.',
+          ]
+        : [
+            params.unreadPriorityEmailsCount > 0
+              ? `There ${params.unreadPriorityEmailsCount === 1 ? 'is' : 'are'} ${params.unreadPriorityEmailsCount} unread priority ${params.unreadPriorityEmailsCount === 1 ? 'email' : 'emails'} needing attention.`
+              : 'All priority emails are up to date.',
+            params.waitingOnOverdueCount > 0
+              ? `You are waiting on ${params.waitingOnOverdueCount} overdue ${params.waitingOnOverdueCount === 1 ? 'reply' : 'replies'}.`
+              : 'No overdue email replies are pending.',
+            params.securityAlertsCount > 0
+              ? `Security guardrails flagged ${params.securityAlertsCount} suspicious ${params.securityAlertsCount === 1 ? 'email' : 'emails'} for your review.`
+              : 'No inbound email security threats were detected across connected mailboxes.',
+            params.vaultItemsCount > 0
+              ? `Your personal vault currently tracks ${params.vaultItemsCount} travel, booking, or billing ${params.vaultItemsCount === 1 ? 'item' : 'items'}.`
+              : 'Your personal vault has no upcoming bookings or bills.',
+          ]),
     ];
     return { language: 'en', text: parts.join(' ') };
   }
 
   const parts = [
     'Assalam-o-Alaikum. Yeh aap ki TAZKO private executive briefing hai.',
-    params.upcomingMeetingsCount > 0
-      ? `Aaj aap ke calendar mein ${params.upcomingMeetingsCount} meetings scheduled hain.`
-      : 'Aaj aap ke calendar mein koi meeting scheduled nahi hai.',
-    params.unreadPriorityEmailsCount > 0
-      ? `Aap ke ${params.unreadPriorityEmailsCount} zaroori unread emails mojood hain.`
-      : 'Koi zaroori unread email baqi nahi hai.',
-    params.waitingOnOverdueCount > 0
-      ? `${params.waitingOnOverdueCount} bheje gaye emails ke jawab overdue hain.`
-      : 'Kisi email ke jawab ka intezar overdue nahi hai.',
-    params.securityAlertsCount > 0
-      ? `Security shield ne ${params.securityAlertsCount} mashkook emails flag kiye hain, baraye meharbani review kar lein.`
-      : 'Koi security threat detect nahi hua.',
-    params.vaultItemsCount > 0
-      ? `Aap ke personal vault mein ${params.vaultItemsCount} travel, booking ya bill items mojood hain.`
-      : 'Aap ke personal vault mein filhal koi booking ya bill nahi hai.',
+    calendarsDisconnected
+      ? 'Abhi koi calendar connect nahi hai, is liye aaj ki meetings sync nahi hui hain.'
+      : params.upcomingMeetingsCount > 0
+        ? `Aaj aap ke calendar mein ${params.upcomingMeetingsCount} meetings scheduled hain.`
+        : 'Aaj aap ke calendar mein koi meeting scheduled nahi hai.',
+    ...(mailboxesDisconnected
+      ? [
+          'Abhi koi email account connect nahi hai, is liye email triage, waiting-on tracking aur security scan active nahi hain. Smart Inbox mein Gmail, Outlook ya IMAP connect karein.',
+        ]
+      : [
+          params.unreadPriorityEmailsCount > 0
+            ? `Aap ke ${params.unreadPriorityEmailsCount} zaroori unread emails mojood hain.`
+            : 'Koi zaroori unread email baqi nahi hai.',
+          params.waitingOnOverdueCount > 0
+            ? `${params.waitingOnOverdueCount} bheje gaye emails ke jawab overdue hain.`
+            : 'Kisi email ke jawab ka intezar overdue nahi hai.',
+          params.securityAlertsCount > 0
+            ? `Security shield ne ${params.securityAlertsCount} mashkook emails flag kiye hain, baraye meharbani review kar lein.`
+            : 'Connected mailboxes mein koi security threat detect nahi hua.',
+          params.vaultItemsCount > 0
+            ? `Aap ke personal vault mein ${params.vaultItemsCount} travel, booking ya bill items mojood hain.`
+            : 'Aap ke personal vault mein filhal koi booking ya bill nahi hai.',
+        ]),
   ];
   return { language: 'ur', text: parts.join(' ') };
 }
@@ -1444,7 +1465,7 @@ export class ExecutiveMailService {
           entraClientSecret: creds.entraClientSecret,
           lightModel: p.lightModel || caps.recommendedLightModel,
           heavyModel: p.heavyModel || caps.recommendedHeavyModel,
-          ttsModel: p.ttsModel ?? caps.recommendedTtsModel,
+          ttsModel: provider === 'azure_openai' ? (p.ttsModel?.trim() || undefined) : (p.ttsModel ?? caps.recommendedTtsModel),
           ttsVoice: p.ttsVoice ?? 'alloy',
         });
       } catch {
@@ -1467,7 +1488,7 @@ export class ExecutiveMailService {
             authMethod: (ws.aiAuthMethod as 'API_KEY' | 'ENTRA_ID') || 'API_KEY',
             lightModel: ws.aiLightModel || caps.recommendedLightModel,
             heavyModel: ws.aiHeavyModel || caps.recommendedHeavyModel,
-            ttsModel: ws.aiTtsModel ?? caps.recommendedTtsModel,
+            ttsModel: provider === 'azure_openai' ? (ws.aiTtsModel?.trim() || undefined) : (ws.aiTtsModel ?? caps.recommendedTtsModel),
             ttsVoice: ws.aiTtsVoice ?? 'alloy',
           });
         }
@@ -1609,7 +1630,7 @@ export class ExecutiveMailService {
       this.resolveWorkspaceTtsContext(params.workspaceId),
     ]);
 
-    const [unreadPriorityEmailsCount, upcomingMeetingsCount] = await Promise.all([
+    const [unreadPriorityEmailsCount, upcomingMeetingsCount, connectedCalendarsCount] = await Promise.all([
       accessibleAccountIds.length > 0
         ? prisma.emailThread.count({
             where: {
@@ -1629,6 +1650,12 @@ export class ExecutiveMailService {
           startAt: { gte: now, lte: dayEnd },
         },
       }),
+      prisma.calendarAccount.count({
+        where: {
+          workspaceId: params.workspaceId,
+          OR: [{ ownerUserId: params.userId }, { ownershipScope: 'WORKSPACE_SHARED' }],
+        },
+      }),
     ]);
 
     const preferredLang = voicePref?.aiSpokenLanguage || userRow?.preferredLanguage || ttsCtx.defaultLanguage || 'ur';
@@ -1639,6 +1666,8 @@ export class ExecutiveMailService {
       waitingOnOverdueCount: waitingOn.overdueCount,
       securityAlertsCount: security.alerts.length,
       vaultItemsCount: vault.count,
+      connectedMailboxesCount: accessibleAccountIds.length,
+      connectedCalendarsCount,
     });
     const spokenScript = builtScript.text;
 

@@ -105,7 +105,7 @@ export function MailCalendarView({
   const accounts = calAccountsData?.accounts ?? [];
   const events = schedule?.events ?? [];
   const pendingProposals = schedule?.pendingProposals ?? [];
-  const timezone = schedule?.timezone ?? availability?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'Asia/Karachi';
+  const timezone = schedule?.timezone ?? availability?.timezone ?? workspace.timezone ?? 'Asia/Karachi';
 
   const selectedEvent = useMemo(
     () => events.find((e) => e.id === selectedEventId) ?? events[0] ?? null,

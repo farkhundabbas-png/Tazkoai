@@ -1,7 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
-import { validateSafeExternalUrlWithDns } from '@tazko/security';
+import { prisma } from '@tazko/database';
+import { decryptSecret, encryptSecret, hashToken, validateSafeExternalUrlWithDns } from '@tazko/security';
 import {
   buildRfc822Email,
   htmlToPlainText,
@@ -9,6 +10,14 @@ import {
   sanitizeEmailHtml,
   splitQuotedEmailBody,
 } from './email-utils.js';
+
+type EmailFetchFn = typeof globalThis.fetch;
+let emailOAuthHttpFetch: EmailFetchFn = (...args) => globalThis.fetch(...args);
+export function setEmailOAuthHttpFetchForTests(fn: EmailFetchFn | null) {
+  emailOAuthHttpFetch = fn ?? ((...args) => globalThis.fetch(...args));
+}
+const EMAIL_ENC_KEY = () =>
+  process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 export type EmailScopePreset = 'READ_ONLY' | 'DRAFT_ONLY' | 'SEND_ENABLED' | 'FULL_MAILBOX';
 
@@ -117,14 +126,18 @@ export class EmailConnectorsService {
 
     if (params.provider === 'GMAIL') {
       const clientId = params.clientId || process.env.GOOGLE_CLIENT_ID || '';
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
       const scopes = GMAIL_SCOPE_MAP[params.scopePreset];
-      if (!clientId) {
+      if (!clientId || !clientSecret) {
         return {
           configured: false,
           authUrl: null,
           codeVerifier,
           scopes,
-          missingEnv: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          missingEnv: [
+            ...(!clientId ? ['GOOGLE_CLIENT_ID'] : []),
+            ...(!clientSecret ? ['GOOGLE_CLIENT_SECRET'] : []),
+          ],
           complianceNotice:
             'Google API Services User Data Policy & Limited Use apply: Gmail data may only power requested workspace features and must never be used for external model training.',
         };
@@ -153,15 +166,19 @@ export class EmailConnectorsService {
 
     // Microsoft Graph / Entra ID (Outlook + Microsoft 365)
     const clientId = params.clientId || process.env.MICROSOFT_CLIENT_ID || '';
+    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET || '';
     const tenant = params.tenantId || process.env.MICROSOFT_TENANT_ID || 'common';
     const scopes = OUTLOOK_SCOPE_MAP[params.scopePreset];
-    if (!clientId) {
+    if (!clientId || !clientSecret) {
       return {
         configured: false,
         authUrl: null,
         codeVerifier,
         scopes,
-        missingEnv: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
+        missingEnv: [
+          ...(!clientId ? ['MICROSOFT_CLIENT_ID'] : []),
+          ...(!clientSecret ? ['MICROSOFT_CLIENT_SECRET'] : []),
+        ],
         complianceNotice:
           'Microsoft 365 organizational accounts may require tenant administrator consent for Mail.ReadWrite / Mail.Send or Mail.Read.Shared on departmental mailboxes.',
       };
@@ -764,6 +781,258 @@ export class EmailConnectorsService {
       sentAt: typeof m.sentDateTime === 'string' ? new Date(m.sentDateTime) : null,
       receivedAt: typeof m.receivedDateTime === 'string' ? new Date(m.receivedDateTime) : new Date(),
       attachments: [],
+    };
+  }
+
+  /**
+   * Starts a persisted, single-use PKCE S256 OAuth2 flow for Gmail or Microsoft Outlook.
+   * Stores hashed state + encrypted code_verifier in PostgreSQL so callbacks cannot be replayed or forged.
+   */
+  async startPersistedEmailOAuth(params: {
+    workspaceId: string;
+    userId: string;
+    provider: 'GMAIL' | 'OUTLOOK';
+    scopePreset: EmailScopePreset;
+    ownershipScope?: 'PRIVATE_USER' | 'WORKSPACE_SHARED';
+    redirectUri: string;
+  }) {
+    const state = crypto.randomBytes(32).toString('hex');
+    const built = this.buildOAuthStart({
+      provider: params.provider,
+      scopePreset: params.scopePreset,
+      state,
+      redirectUri: params.redirectUri,
+    });
+    if (!built.configured || !built.authUrl) {
+      return {
+        configured: false,
+        provider: params.provider,
+        authUrl: null,
+        scopes: built.scopes,
+        redirectUri: params.redirectUri,
+        missingEnv: built.missingEnv,
+        complianceNotice: built.complianceNotice,
+      };
+    }
+    await prisma.calendarOAuthState.create({
+      data: {
+        stateHash: hashToken(state),
+        workspaceId: params.workspaceId,
+        ownerUserId: params.userId,
+        provider: params.provider,
+        scopePreset: params.scopePreset,
+        ownershipScope: params.ownershipScope ?? 'PRIVATE_USER',
+        redirectUri: params.redirectUri,
+        encryptedCodeVerifier: encryptSecret(built.codeVerifier, EMAIL_ENC_KEY()),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+      },
+    });
+    return {
+      configured: true,
+      provider: params.provider,
+      authUrl: built.authUrl,
+      state,
+      scopes: built.scopes,
+      redirectUri: params.redirectUri,
+      complianceNotice: built.complianceNotice,
+    };
+  }
+
+  /**
+   * Completes Gmail or Outlook OAuth2 PKCE callback:
+   * - Atomically consumes single-use CSRF state token (rejects replay/expired/mismatched provider)
+   * - Exchanges authorization code + PKCE code_verifier with Google / Microsoft token endpoint
+   * - Fetches verified mailbox email address from Gmail API / Microsoft Graph
+   * - Upserts encrypted private CommunicationAccount and returns live connection metadata
+   */
+  async completeEmailOAuthCallback(params: {
+    provider: 'GMAIL' | 'OUTLOOK';
+    state: string;
+    code: string;
+  }) {
+    if (!params.state?.trim() || !params.code?.trim()) {
+      throw new BadRequestException('OAuth callback missing required state or code parameter');
+    }
+    const stateHash = hashToken(params.state.trim());
+    const now = new Date();
+
+    const stateRow = await prisma.$transaction(async (tx) => {
+      const found = await tx.calendarOAuthState.findUnique({ where: { stateHash } });
+      if (!found || found.provider !== params.provider || found.consumedAt || found.expiresAt <= now) {
+        return null;
+      }
+      const claimed = await tx.calendarOAuthState.updateMany({
+        where: { id: found.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (claimed.count !== 1) return null;
+      return found;
+    });
+
+    if (!stateRow) {
+      throw new UnauthorizedException('Invalid, expired, or already-used OAuth state token');
+    }
+
+    const codeVerifier = decryptSecret(stateRow.encryptedCodeVerifier, EMAIL_ENC_KEY());
+    let accessToken = '';
+    let refreshToken: string | undefined;
+    let expiresAt = Date.now() + 3500 * 1000;
+    let emailAddress = '';
+    let displayName = params.provider === 'GMAIL' ? 'Gmail Account' : 'Outlook Account';
+
+    if (params.provider === 'GMAIL') {
+      const clientId = process.env.GOOGLE_CLIENT_ID || '';
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
+      if (!clientId || !clientSecret) {
+        throw new BadRequestException('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured on the server.');
+      }
+      const tokenResp = await emailOAuthHttpFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          code: params.code.trim(),
+          code_verifier: codeVerifier,
+          redirect_uri: stateRow.redirectUri,
+          grant_type: 'authorization_code',
+        }).toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+      const tokenJson = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        throw new BadGatewayException(
+          `Google OAuth token exchange failed: ${tokenJson.error_description || tokenJson.error || `HTTP ${tokenResp.status}`}`,
+        );
+      }
+      accessToken = tokenJson.access_token;
+      refreshToken = tokenJson.refresh_token;
+      expiresAt = Date.now() + (tokenJson.expires_in ?? 3500) * 1000;
+
+      const profResp = await emailOAuthHttpFetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (profResp.ok) {
+        const prof = (await profResp.json().catch(() => ({}))) as { emailAddress?: string };
+        if (prof.emailAddress) {
+          emailAddress = prof.emailAddress.trim().toLowerCase();
+          displayName = `Gmail (${emailAddress})`;
+        }
+      }
+    } else {
+      const clientId = process.env.MICROSOFT_CLIENT_ID || '';
+      const clientSecret = process.env.MICROSOFT_CLIENT_SECRET || '';
+      const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+      if (!clientId || !clientSecret) {
+        throw new BadRequestException('MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET must be configured on the server.');
+      }
+      const tokenResp = await emailOAuthHttpFetch(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: clientId,
+            client_secret: clientSecret,
+            code: params.code.trim(),
+            code_verifier: codeVerifier,
+            redirect_uri: stateRow.redirectUri,
+            grant_type: 'authorization_code',
+          }).toString(),
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      const tokenJson = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        throw new BadGatewayException(
+          `Microsoft OAuth token exchange failed: ${tokenJson.error_description || tokenJson.error || `HTTP ${tokenResp.status}`}`,
+        );
+      }
+      accessToken = tokenJson.access_token;
+      refreshToken = tokenJson.refresh_token;
+      expiresAt = Date.now() + (tokenJson.expires_in ?? 3500) * 1000;
+
+      const meResp = await emailOAuthHttpFetch('https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (meResp.ok) {
+        const me = (await meResp.json().catch(() => ({}))) as {
+          mail?: string;
+          userPrincipalName?: string;
+          displayName?: string;
+        };
+        const resolved = (me.mail || me.userPrincipalName || '').trim().toLowerCase();
+        if (resolved) {
+          emailAddress = resolved;
+          displayName = me.displayName ? `${me.displayName} (${resolved})` : `Outlook (${resolved})`;
+        }
+      }
+    }
+
+    const encryptedCredentials = encryptSecret(
+      JSON.stringify({ accessToken, refreshToken, expiresAt }),
+      EMAIL_ENC_KEY(),
+    );
+
+    const existing = emailAddress
+      ? await prisma.communicationAccount.findFirst({
+          where: {
+            workspaceId: stateRow.workspaceId,
+            ownerUserId: stateRow.ownerUserId,
+            provider: params.provider,
+            emailAddress,
+          },
+        })
+      : null;
+
+    const account = existing
+      ? await prisma.communicationAccount.update({
+          where: { id: existing.id },
+          data: {
+            displayName,
+            status: 'CONNECTED',
+            canSend: stateRow.scopePreset !== 'READ_ONLY' && stateRow.scopePreset !== 'DRAFT_ONLY',
+            encryptedCredentials,
+            lastError: null,
+          },
+        })
+      : await prisma.communicationAccount.create({
+          data: {
+            workspaceId: stateRow.workspaceId,
+            ownerUserId: stateRow.ownerUserId,
+            provider: params.provider,
+            displayName,
+            emailAddress: emailAddress || null,
+            ownershipScope: stateRow.ownershipScope === 'WORKSPACE_SHARED' ? 'WORKSPACE_SHARED' : 'PRIVATE_USER',
+            status: 'CONNECTED',
+            canSend: stateRow.scopePreset !== 'READ_ONLY' && stateRow.scopePreset !== 'DRAFT_ONLY',
+            aiProcessingAllowed: true,
+            encryptedCredentials,
+          },
+        });
+
+    return {
+      ok: true,
+      mode: 'LIVE' as const,
+      provider: params.provider,
+      workspaceId: stateRow.workspaceId,
+      accountId: account.id,
+      emailAddress: account.emailAddress,
+      displayName: account.displayName,
     };
   }
 }

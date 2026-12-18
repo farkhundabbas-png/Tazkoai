@@ -34,6 +34,8 @@ export interface WorkspaceSummary {
   mode: 'PRO' | 'DUKAN' | 'PERSONAL_MAIL';
   businessCategory: 'RETAIL_SHOP' | 'WHOLESALER' | 'ONLINE_BRAND' | 'AGENCY_SERVICES' | 'PERSONAL' | 'PERSONAL_EXECUTIVE';
   isPersonalPrivate?: boolean;
+  ownerUserId?: string | null;
+  timezone?: string;
   defaultLanguage: string;
   currency: string;
   aiTrustMode: 'COPILOT' | 'AFTER_HOURS' | 'SMART_AUTOPILOT';

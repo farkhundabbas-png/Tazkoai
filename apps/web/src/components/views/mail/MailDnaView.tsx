@@ -71,10 +71,12 @@ export function MailDnaView({
   workspace,
   currentUserId = 'anon',
   userName,
+  allWorkspaces = [],
 }: {
   workspace: WorkspaceSummary;
   currentUserId?: string;
   userName?: string;
+  allWorkspaces?: WorkspaceSummary[];
 }) {
   const { showToast, language, setLanguage, setActiveWorkspaceId, setActiveView } = useUiStore();
   const qc = useQueryClient();
@@ -83,10 +85,17 @@ export function MailDnaView({
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
 
   // Profile state
+  const browserTz = typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'Asia/Karachi';
+  const authoritativeTz = workspace.timezone || 'Asia/Karachi';
+  const [savingTz, setSavingTz] = useState(false);
   const [workingHours, setWorkingHours] = useState('09:00 – 18:00');
   const [briefingTime, setBriefingTime] = useState('08:30');
   const [quietHours, setQuietHours] = useState('22:00 – 07:00');
   const [creatingPrivateWs, setCreatingPrivateWs] = useState(false);
+
+  const existingPrivateWorkspace = allWorkspaces.find(
+    (w) => w.isPersonalPrivate && (!w.ownerUserId || w.ownerUserId === currentUserId),
+  );
 
   // Communication DNA form
   const [dnaGreeting, setDnaGreeting] = useState('Dear');
@@ -201,6 +210,8 @@ export function MailDnaView({
       apiFetch<{
         realtimeAvailable?: boolean;
         ttsAvailable?: boolean;
+        ttsStatus?: 'READY' | 'CONFIGURED_UNVERIFIED' | 'FAILED' | 'NOT_CONFIGURED';
+        ttsReason?: string;
         activeProvider?: string;
         notice?: string;
       }>(`/api/v1/workspaces/${workspace.id}/voice/capabilities`, { workspaceId: workspace.id }),
@@ -253,16 +264,46 @@ export function MailDnaView({
   };
 
   // Actions
-  async function createPrivatePersonalWorkspace() {
+  async function updateWorkspaceTimezone(nextTz: string) {
+    setSavingTz(true);
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}`, {
+        method: 'PATCH',
+        workspaceId: workspace.id,
+        body: { timezone: nextTz },
+      });
+      await qc.invalidateQueries({ queryKey: ['me'] });
+      void qc.invalidateQueries({ queryKey: ['exec-calendar-schedule', workspace.id] });
+      void qc.invalidateQueries({ queryKey: ['exec-calendar-avail', workspace.id] });
+      showToast(`Timezone updated to ${nextTz} (synced across Profile & Calendar).`);
+    } catch (err) {
+      showToast(formatFriendlyMailError(err, 'Could not update timezone.'));
+    } finally {
+      setSavingTz(false);
+    }
+  }
+
+  async function openOrCreatePrivatePersonalWorkspace() {
+    if (existingPrivateWorkspace) {
+      setActiveWorkspaceId(existingPrivateWorkspace.id);
+      setActiveView('mail_talk');
+      showToast(`Opened your existing private space (${existingPrivateWorkspace.name}).`);
+      return;
+    }
     setCreatingPrivateWs(true);
     try {
-      const res = await apiFetch<{ workspace: { id: string; name: string } }>('/api/v1/workspaces', {
+      const res = await apiFetch<{
+        workspace: { id: string; name: string };
+        reused?: boolean;
+        message?: string;
+      }>('/api/v1/workspaces', {
         method: 'POST',
         body: {
           name: `${userName?.split(' ')[0] || 'My'} Private Mail`,
           mode: 'PERSONAL_MAIL',
           businessCategory: 'PERSONAL',
           defaultLanguage: language,
+          timezone: browserTz || authoritativeTz,
         },
       });
       await qc.invalidateQueries({ queryKey: ['me'] });
@@ -270,9 +311,14 @@ export function MailDnaView({
         setActiveWorkspaceId(res.workspace.id);
         setActiveView('mail_talk');
       }
-      showToast('Dedicated private personal workspace created.');
+      showToast(
+        res.message ??
+          (res.reused
+            ? 'Opened your existing private personal workspace.'
+            : 'Dedicated private personal workspace created.'),
+      );
     } catch (err) {
-      showToast(formatFriendlyMailError(err, 'Could not create private workspace.'));
+      showToast(formatFriendlyMailError(err, 'Could not open private workspace.'));
     } finally {
       setCreatingPrivateWs(false);
     }
@@ -554,13 +600,35 @@ export function MailDnaView({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Timezone</label>
-                  <input
-                    type="text"
-                    readOnly
-                    value={Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Karachi'}
-                    className="w-full px-3 py-2 text-sm tazko-input opacity-80"
-                  />
+                  <label className="block text-xs font-semibold mb-1">Timezone (Profile &amp; Calendar)</label>
+                  <select
+                    data-testid="dna-timezone-select"
+                    disabled={savingTz}
+                    value={authoritativeTz}
+                    onChange={(e) => void updateWorkspaceTimezone(e.target.value)}
+                    className="w-full px-3 py-2 text-sm tazko-input"
+                  >
+                    {Array.from(
+                      new Set([
+                        authoritativeTz,
+                        browserTz,
+                        'Asia/Dubai',
+                        'Asia/Karachi',
+                        'Asia/Riyadh',
+                        'Europe/London',
+                        'America/New_York',
+                        'America/Los_Angeles',
+                        'Asia/Singapore',
+                        'UTC',
+                      ]),
+                    )
+                      .filter(Boolean)
+                      .map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">Working Hours</label>
@@ -581,19 +649,30 @@ export function MailDnaView({
                   <div className="space-y-0.5">
                     <div className="text-xs font-bold flex items-center gap-1.5">
                       <Lock className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Need a strictly private personal workspace?</span>
+                      <span>
+                        {existingPrivateWorkspace
+                          ? `Your private personal space is ready (${existingPrivateWorkspace.name})`
+                          : 'Need a strictly private personal workspace?'}
+                      </span>
                     </div>
                     <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                      Create an isolated personal space that never shares emails or calendar events with business teams.
+                      {existingPrivateWorkspace
+                        ? 'Switch directly into your existing isolated personal workspace without creating duplicates.'
+                        : 'Create one isolated personal space that never shares emails, calendars, or credentials with business teams.'}
                     </p>
                   </div>
                   <button
                     type="button"
+                    data-testid="open-or-create-private-ws-btn"
                     disabled={creatingPrivateWs}
-                    onClick={() => void createPrivatePersonalWorkspace()}
-                    className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 shrink-0"
+                    onClick={() => void openOrCreatePrivatePersonalWorkspace()}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 shrink-0 disabled:opacity-60"
                   >
-                    {creatingPrivateWs ? 'Creating...' : 'Create Private Space'}
+                    {creatingPrivateWs
+                      ? 'Opening...'
+                      : existingPrivateWorkspace
+                        ? 'Open My Private Space'
+                        : 'Create Private Space'}
                   </button>
                 </div>
               )}
@@ -1123,6 +1202,7 @@ export function MailDnaView({
               {/* Security Alerts, Screener & Personal Vault */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <section
+                  data-testid="dna-security-alerts-card"
                   className="rounded-3xl border p-5 space-y-3"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -1131,11 +1211,21 @@ export function MailDnaView({
                       <ShieldAlert className="w-4 h-4 text-rose-600" />
                       <span>Security Alerts</span>
                     </h3>
-                    <span className="text-xs font-bold">{securityAlerts?.alerts.length ?? 0}</span>
+                    {emailAccounts.length === 0 ? (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                        Mailbox required
+                      </span>
+                    ) : (
+                      <span className="text-xs font-bold">{securityAlerts?.alerts.length ?? 0}</span>
+                    )}
                   </div>
-                  {(securityAlerts?.alerts.length ?? 0) === 0 ? (
+                  {emailAccounts.length === 0 ? (
                     <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                      No impersonation or suspicious payment-change alerts detected.
+                      Connect a mailbox in Smart Inbox to scan inbound emails for impersonation and suspicious payment-change risks.
+                    </p>
+                  ) : (securityAlerts?.alerts.length ?? 0) === 0 ? (
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      No impersonation or suspicious payment-change alerts detected across your connected mailboxes.
                     </p>
                   ) : (
                     securityAlerts!.alerts.slice(0, 3).map((a) => (
@@ -1151,6 +1241,7 @@ export function MailDnaView({
                 </section>
 
                 <section
+                  data-testid="dna-screener-vault-card"
                   className="rounded-3xl border p-5 space-y-3"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -1160,10 +1251,14 @@ export function MailDnaView({
                       <span>Sender Screener &amp; Vault</span>
                     </h3>
                     <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                      {vaultData?.count ?? 0} vault records
+                      {emailAccounts.length === 0 ? 'Mailbox required' : `${vaultData?.count ?? 0} vault records`}
                     </span>
                   </div>
-                  {(screenerData?.firstTimeSenders.length ?? 0) === 0 ? (
+                  {emailAccounts.length === 0 ? (
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      Connect a mailbox in Smart Inbox to screen first-time senders, filter newsletters, and extract bills &amp; travel bookings.
+                    </p>
+                  ) : (screenerData?.firstTimeSenders.length ?? 0) === 0 ? (
                     <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
                       No unscreened first-time senders waiting. Local Mute and RFC 8058 Safe Unsubscribe are tracked separately.
                     </p>
@@ -1223,6 +1318,7 @@ export function MailDnaView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div
+                  data-testid="dna-realtime-status-card"
                   className="p-3.5 rounded-2xl border space-y-1"
                   style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -1233,10 +1329,13 @@ export function MailDnaView({
                   <div style={{ color: 'var(--text-secondary)' }}>
                     {voiceCaps?.realtimeAvailable
                       ? 'Ready for live voice conversations'
-                      : 'Connect Azure OpenAI Realtime or Gemini below'}
+                      : workspace.isPersonalPrivate
+                        ? 'Not configured in this private workspace yet. Open Provider Profiles below to add your credentials (business workspace keys are never shared automatically).'
+                        : 'Connect Azure OpenAI Realtime or Gemini below'}
                   </div>
                 </div>
                 <div
+                  data-testid="dna-tts-status-card"
                   className="p-3.5 rounded-2xl border space-y-1"
                   style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -1245,9 +1344,10 @@ export function MailDnaView({
                     <span>Offline Spoken TTS</span>
                   </div>
                   <div style={{ color: 'var(--text-secondary)' }}>
-                    {voiceCaps?.ttsAvailable
-                      ? 'TTS deployment ready for offline briefings'
-                      : 'Optional: configure a TTS deployment (e.g. tts-1) for offline spoken audio'}
+                    {voiceCaps?.ttsStatus === 'READY'
+                      ? 'Verified TTS deployment ready for offline briefings'
+                      : voiceCaps?.ttsReason ||
+                        'Not configured — optional: deploy and configure a TTS model (e.g. tts-1) under Provider Profiles below.'}
                   </div>
                 </div>
               </div>

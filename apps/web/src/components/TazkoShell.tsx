@@ -112,6 +112,26 @@ export function TazkoShell() {
   }, [language]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const oauthState = params.get('oauth');
+    const oauthProvider = params.get('provider');
+    if (oauthState && oauthProvider) {
+      const label = oauthProvider.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      if (oauthState === 'connected') {
+        showToast(`${label} connected cleanly!`);
+        void qc.invalidateQueries({ queryKey: ['email-accounts'] });
+        void qc.invalidateQueries({ queryKey: ['exec-email-accounts'] });
+        void qc.invalidateQueries({ queryKey: ['exec-calendar-accounts'] });
+        void qc.invalidateQueries({ queryKey: ['exec-calendar-schedule'] });
+      } else {
+        showToast(`${label} authorization was cancelled.`);
+      }
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [qc, showToast]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -518,6 +538,7 @@ export function TazkoShell() {
                 activeTab={effectiveMailTab}
                 currentUserId={data.user.id}
                 userName={data.user.name}
+                allWorkspaces={data.workspaces}
                 onOpenVoice={() => setVoiceOpen(true)}
                 onNavigateTab={(tab) => setActiveView(`mail_${tab}` as NavView)}
               />
