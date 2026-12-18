@@ -13,6 +13,11 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var k='tazko_early_chunk_reload_v2';function r(m){m=String(m||'');if(m.indexOf('ChunkLoadError')===-1&&m.indexOf('Loading chunk')===-1&&m.indexOf('Failed to fetch dynamically imported module')===-1&&m.indexOf('CSS_CHUNK_LOAD_FAILED')===-1)return;if(sessionStorage.getItem(k))return;sessionStorage.setItem(k,String(Date.now()));if('caches'in window){caches.keys().then(function(ks){return Promise.all(ks.map(function(c){return caches.delete(c)}))}).finally(function(){location.reload()})}else{location.reload()}}window.addEventListener('error',function(e){r(e&&(e.message||(e.error&&e.error.message)))});window.addEventListener('unhandledrejection',function(e){var x=e&&e.reason;r(typeof x==='string'?x:x&&x.message)})}catch(_){}})();`,
+          }}
+        />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link

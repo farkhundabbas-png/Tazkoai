@@ -37,7 +37,13 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await page.goto('/login');
     await page.getByRole('button', { name: /Owner \[DEMO\]/i }).click();
     await page.waitForURL('/');
-    await expect(page.locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"]').first()).toBeVisible();
+    await expect(page.getByTestId('three-mode-switcher')).toBeVisible({ timeout: 15000 });
+    if (await page.getByTestId('mail-primary-nav').isVisible()) {
+      await page.getByTestId('mode-switch-dukan').click();
+    }
+    await expect(page.locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"]').first()).toBeVisible({
+      timeout: 15000,
+    });
 
     // Unified Inbox: Test Inbound + Internal Note + AI Firewall toggle
     await page.getByRole('button', { name: /Messages|Unified Inbox/i }).first().click();
@@ -95,7 +101,11 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     // Mobile viewport responsiveness check
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
-    await expect(page.locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"]').first()).toBeVisible();
+    await expect(
+      page
+        .locator('[data-testid="dukan-dashboard"], [data-testid="pro-dashboard"], [data-testid="personal-mail-view-talk"]')
+        .first(),
+    ).toBeVisible({ timeout: 15000 });
     const hasHorizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     expect(hasHorizontalOverflow).toBe(false);
   });
@@ -145,7 +155,7 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('provider-profile-azure_openai')).toBeVisible();
     await expect(page.getByText(/Subscription Plan & Server-Enforced Limits/i)).toBeVisible();
     await expect(page.getByTestId('cap-card-embeddings')).toBeVisible();
-    await page.getByTestId('cap-card-text').getByRole('button', { name: /^Test$/i }).click();
+    await page.getByTestId('cap-card-text').getByRole('button', { name: /^(Test|↻ Retry|Retry)$/i }).click();
     await expect(page.getByTestId('cap-card-text')).toContainText(/PASSED|NOT_CONFIGURED|FAILED/, { timeout: 25_000 });
 
     // Notification Center
@@ -323,7 +333,7 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test('Scenario 9: Three-Mode Personal Mail (4-tab UX, mode switching, calendar, guardrails, offline cache & mobile 375px)', async ({
+  test('Scenario 9: Three-Mode Personal Mail (refined 4-tab UX, light/dark, mobile 320-1920px, offline cache & mode switching)', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -339,46 +349,74 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('mail-primary-nav-item')).toHaveCount(4);
     await expect(page.getByTestId('personal-mail-view-talk')).toBeVisible();
     await expect(page.getByTestId('mail-hero-talk-btn')).toBeVisible();
-    await expect(page.getByTestId('offline-cache-card')).toBeVisible();
+    // Technical offline cache clutter MUST NOT appear on Talk home (moved to My DNA -> Privacy & Security)
+    await expect(page.getByTestId('offline-cache-card')).toHaveCount(0);
 
-    // 1b. Enable Private Offline Spoken Briefing Cache -> verify EITHER real PROVIDER_TTS audio OR honest unavailable state (never fake chime!) & account-scoped storage key
-    await page.getByTestId('toggle-offline-cache-btn').click();
+    // 2. Navigate Smart Inbox -> verify either clean disconnected onboarding OR 3-pane email workspace
+    await page.getByTestId('mail-primary-nav-item').nth(1).click();
+    await expect(page.getByTestId('personal-mail-view-inbox')).toBeVisible();
+    await expect(
+      page.locator('[data-testid="mail-inbox-disconnected-state"], [data-testid="mail-smart-inbox-workspace"]').first(),
+    ).toBeVisible({ timeout: 10000 });
+
+    // 3. Navigate Calendar tab -> verify Today / Week / Month / Agenda views + New Meeting CTA
+    await page.getByTestId('mail-primary-nav-item').nth(2).click();
+    await expect(page.getByTestId('personal-mail-view-calendar')).toBeVisible();
+    await expect(page.getByTestId('calendar-view-today')).toBeVisible();
+    await expect(page.getByTestId('calendar-view-week')).toBeVisible();
+    await expect(page.getByTestId('calendar-view-month')).toBeVisible();
+    await expect(page.getByTestId('calendar-view-agenda')).toBeVisible();
+    await page.getByTestId('calendar-view-week').click();
+    await page.getByTestId('calendar-view-month').click();
+    await page.getByTestId('calendar-view-today').click();
+
+    // 4. Navigate My DNA tab -> verify 6 progressive-disclosure categories & Privacy Offline Spoken Briefing Cache
+    await page.getByTestId('mail-primary-nav-item').nth(3).click();
+    await expect(page.getByTestId('personal-mail-view-dna')).toBeVisible();
+    await expect(page.getByTestId('dna-category-profile')).toBeVisible();
+    await expect(page.getByTestId('dna-category-accounts')).toBeVisible();
+    await expect(page.getByTestId('dna-category-dna')).toBeVisible();
+    await expect(page.getByTestId('dna-category-voice')).toBeVisible();
+    await expect(page.getByTestId('dna-category-privacy')).toBeVisible();
+    await expect(page.getByTestId('dna-category-advanced_ai')).toBeVisible();
+
+    await page.getByTestId('dna-category-privacy').click();
+    await expect(page.getByTestId('offline-cache-card')).toBeVisible();
+    const toggleBtn = page.getByTestId('toggle-offline-cache-btn');
+    if (((await toggleBtn.textContent()) ?? '').includes('Wipe')) {
+      await toggleBtn.click();
+      await expect(toggleBtn).toContainText(/Enable/i, { timeout: 10000 });
+    }
+    await toggleBtn.click();
+    await expect(toggleBtn).toContainText(/Wipe/i, { timeout: 15000 });
     await expect(
       page.locator('[data-testid="offline-briefing-audio"], [data-testid="offline-audio-unavailable"]').first(),
     ).toBeVisible({ timeout: 15000 });
+    // Ensure raw provider JSON error strings never leak to user UI
+    await expect(page.getByTestId('offline-cache-card')).not.toContainText('"code":"404"');
     const hasScopedKey = await page.evaluate(() =>
       Object.keys(window.localStorage).some((k) => k.startsWith('tazko_offline_briefing_v2:')),
     );
     expect(hasScopedKey).toBe(true);
 
-    // 2. Navigate Smart Inbox -> verify BOTH Full Mailbox (Accounts, Threads, Composer) AND Outbound Guardrails
-    await page.getByTestId('mail-primary-nav-item').nth(1).click();
-    await expect(page.getByTestId('personal-mail-view-inbox')).toBeVisible();
-    await page.getByTestId('mail-inbox-mode-mailbox').click();
-    await expect(page.getByTestId('smart-email-dna-view')).toBeVisible({ timeout: 10000 });
-    await page.getByTestId('mail-inbox-mode-executive').click();
-    await page
-      .getByPlaceholder(/test forgotten attachment/i)
-      .fill('Please see the attached invoice ASAP!');
-    await page.getByTestId('run-guardrails-btn').click();
-    await expect(page.getByTestId('guardrail-warnings-list')).toContainText(/attachment|FORGOTTEN_ATTACHMENT/i, {
-      timeout: 10000,
-    });
-
-    // 3. Navigate Calendar tab -> verify OAuth & Sandbox calendar connect UI
-    await page.getByTestId('mail-primary-nav-item').nth(2).click();
-    await expect(page.getByTestId('personal-mail-view-calendar')).toBeVisible();
-    await expect(page.getByTestId('add-sandbox-calendar-btn')).toBeVisible();
-
-    // 4. Navigate My DNA tab -> verify Vault & Relationship Memory UI
-    await page.getByTestId('mail-primary-nav-item').nth(3).click();
-    await expect(page.getByTestId('personal-mail-view-dna')).toBeVisible();
-
-    // 5. Verify 375px mobile viewport in Personal Mail mode has 4-tab bottom nav & zero horizontal overflow
-    await page.setViewportSize({ width: 375, height: 812 });
-    await expect(page.getByTestId('mail-mobile-bottom-nav')).toBeVisible();
-    const overflowMail375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
-    expect(overflowMail375).toBe(false);
+    // 5. Verify responsive viewports (320px, 375px, 768px, 1280px, 1920px) + dark mode toggle have zero horizontal overflow
+    await page.getByTestId('mail-primary-nav-item').nth(0).click();
+    await page.getByRole('button', { name: /Toggle light or dark theme/i }).click();
+    for (const vp of [
+      { width: 320, height: 740 },
+      { width: 375, height: 812 },
+      { width: 768, height: 1024 },
+      { width: 1280, height: 800 },
+      { width: 1920, height: 1080 },
+    ]) {
+      await page.setViewportSize(vp);
+      if (vp.width < 768) {
+        await expect(page.getByTestId('mail-mobile-bottom-nav')).toBeVisible();
+      }
+      const hasOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
+      expect(hasOverflow, `Horizontal overflow at ${vp.width}px`).toBe(false);
+    }
+    await page.getByRole('button', { name: /Toggle light or dark theme/i }).click();
 
     // 6. Switch back to desktop & switch PERSONAL_MAIL -> DUKAN (verifying offline cache wiped on mode switch!) -> PRO
     await page.setViewportSize({ width: 1280, height: 800 });

@@ -5,6 +5,7 @@ import { getDukanCopy } from '@/lib/dukanCopy';
 import { useUiStore, wipeAllOfflineBriefingClientCaches, type NavView, type UserSummary, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
+import { Calendar as CalendarIcon, Inbox as InboxIcon, Lock, Mic, SlidersHorizontal } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { AiHealthIndicator, type AiHealthSnapshot } from './AiHealthIndicator';
@@ -214,11 +215,11 @@ export function TazkoShell() {
   // Personal Mail Mode has EXACTLY 4 primary navigation destinations (Talk, Smart Inbox, Calendar, My DNA).
   // Dukan Mode has EXACTLY 5 primary navigation destinations (Aaj, Messages, Bills & Rider, Khata, Dukan).
   // Business Pro preserves all advanced destinations plus unified Next-Gen Commerce & Executive Mail OS.
-  const mailPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
-    { id: 'mail_talk', icon: '🎙️', label: 'Talk' },
-    { id: 'mail_inbox', icon: '📥', label: 'Smart Inbox' },
-    { id: 'mail_calendar', icon: '📅', label: 'Calendar' },
-    { id: 'mail_dna', icon: '🧬', label: 'My DNA' },
+  const mailPrimaryNav: Array<{ id: NavView; icon: string; label: string; IconComp: typeof Mic }> = [
+    { id: 'mail_talk', icon: '🎙️', label: 'Talk', IconComp: Mic },
+    { id: 'mail_inbox', icon: '📥', label: 'Smart Inbox', IconComp: InboxIcon },
+    { id: 'mail_calendar', icon: '📅', label: 'Calendar', IconComp: CalendarIcon },
+    { id: 'mail_dna', icon: '🧬', label: 'My DNA', IconComp: SlidersHorizontal },
   ];
 
   const dukanPrimaryNav: Array<{ id: NavView; icon: string; label: string }> = [
@@ -293,8 +294,9 @@ export function TazkoShell() {
                   {isPersonalMail ? 'Mail' : isDukan ? 'Dukan' : 'Pro'}
                 </span>
               </div>
-              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                AI Chief of Staff
+              <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
+                {isPersonalMail && activeWorkspace.isPersonalPrivate && <Lock className="w-3 h-3 text-indigo-600" />}
+                <span>{isPersonalMail ? 'Personal Executive AI' : 'AI Chief of Staff'}</span>
               </div>
             </div>
           </div>
@@ -369,6 +371,7 @@ export function TazkoShell() {
             const active = isPersonalMail
               ? (activeView.startsWith('mail_') ? activeView === item.id : item.id === 'mail_talk')
               : activeView === item.id;
+            const MailIcon = 'IconComp' in item ? (item as { IconComp: typeof Mic }).IconComp : null;
             return (
               <button
                 key={item.id}
@@ -400,7 +403,7 @@ export function TazkoShell() {
                     : 'var(--text-secondary)',
                 }}
               >
-                <span>{item.icon}</span>
+                {MailIcon ? <MailIcon className="w-4 h-4 shrink-0" /> : <span>{item.icon}</span>}
                 <span>{item.label}</span>
               </button>
             );
@@ -477,8 +480,8 @@ export function TazkoShell() {
               <span aria-hidden="true">🎙️</span>
               <span className="hidden md:inline">{isDukan ? dukanCopy.voiceCta : 'Voice AI'}</span>
             </button>
-            <SoundboxWidget workspaceId={activeWorkspace.id} />
-            <AiHealthIndicator workspace={activeWorkspace} />
+            {!isPersonalMail && <SoundboxWidget workspaceId={activeWorkspace.id} />}
+            {!isPersonalMail && <AiHealthIndicator workspace={activeWorkspace} />}
             <button
               type="button"
               onClick={() => setLangPickerOpen(true)}
@@ -514,7 +517,9 @@ export function TazkoShell() {
                 workspace={activeWorkspace}
                 activeTab={effectiveMailTab}
                 currentUserId={data.user.id}
+                userName={data.user.name}
                 onOpenVoice={() => setVoiceOpen(true)}
+                onNavigateTab={(tab) => setActiveView(`mail_${tab}` as NavView)}
               />
             ) : (
               <>
@@ -602,17 +607,18 @@ export function TazkoShell() {
           >
             {mailPrimaryNav.map((item) => {
               const active = activeView.startsWith('mail_') ? activeView === item.id : item.id === 'mail_talk';
+              const Icon = item.IconComp;
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setActiveView(item.id)}
-                  className={`flex flex-col items-center justify-center py-1 rounded-xl text-[10px] font-extrabold ${
-                    active ? 'text-violet-700 bg-violet-50' : 'opacity-75'
+                  className={`flex flex-col items-center justify-center min-h-[48px] py-1.5 rounded-xl text-[11px] font-bold transition ${
+                    active ? 'text-indigo-700 bg-indigo-50/90' : 'opacity-75'
                   }`}
                 >
-                  <span className="text-base leading-none">{item.icon}</span>
-                  <span className="mt-0.5 truncate max-w-full">{item.label}</span>
+                  <Icon className="w-4 h-4" />
+                  <span className="mt-1 truncate max-w-full">{item.label}</span>
                 </button>
               );
             })}

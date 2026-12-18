@@ -1697,9 +1697,13 @@ export class ExecutiveMailService {
             generatedAt: new Date().toISOString(),
           };
         } else {
+          const rawErr = ttsRes.errorMessage || '';
           audioUnavailableReason =
-            ttsRes.errorMessage ||
-            'Configured TTS provider could not generate spoken briefing audio right now. Text briefing is cached privately.';
+            rawErr.includes('404') || rawErr.toLowerCase().includes('resource not found')
+              ? 'Offline spoken audio requires a configured TTS deployment on your AI provider. Your live Realtime voice assistant remains active — configure a TTS deployment under My DNA → Advanced AI Settings.'
+              : rawErr && !rawErr.trim().startsWith('{')
+                ? rawErr
+                : 'Configured TTS provider could not generate spoken briefing audio right now. Text briefing is cached privately.';
           speechMeta = {
             status: 'UNAVAILABLE',
             provider: ttsRes.provider,
