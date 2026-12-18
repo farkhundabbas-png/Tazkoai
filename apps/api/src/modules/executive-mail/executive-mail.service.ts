@@ -5,10 +5,40 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import {
+  AI_PROVIDER_CAPABILITIES,
+  AiGateway,
+  type AiProviderConfig,
+  type AiProviderName,
+} from '@tazko/ai';
 import { Prisma, prisma } from '@tazko/database';
-import { validateSafeExternalUrlWithDns } from '@tazko/security';
+import { decryptSecret, validateSafeExternalUrlWithDns } from '@tazko/security';
 import { roundMoney } from '@tazko/shared';
 import crypto from 'node:crypto';
+
+const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+export type OfflineBriefingTtsSynthesizer = (params: {
+  workspaceId: string;
+  text: string;
+  voice?: string;
+  language: string;
+  workspaceAiEnabled: boolean;
+  providerConfigs: AiProviderConfig[];
+}) => Promise<{
+  ok: boolean;
+  provider: string;
+  model: string;
+  mimeType: string;
+  audioBuffer?: Buffer;
+  errorMessage?: string;
+}>;
+
+let offlineTtsSynthesizerOverride: OfflineBriefingTtsSynthesizer | null = null;
+
+export function setOfflineTtsSynthesizerForTests(fn: OfflineBriefingTtsSynthesizer | null) {
+  offlineTtsSynthesizerOverride = fn;
+}
 
 export interface OutboundGuardrailWarning {
   code:
@@ -66,37 +96,59 @@ export function computeScheduledApprovalBinding(params: {
 }
 
 /**
- * Generates a compact, valid 8kHz mono PCM WAV chime audio buffer (base64) for deterministic
- * offline playback when no external TTS provider key is configured on the workspace.
- * Explicitly labeled `SYNTHETIC_LOCAL_WAV` (never mislabeled as external `PROVIDER_TTS`).
+ * Builds an authorized executive spoken briefing script in the user's preferred language
+ * (Roman Urdu / Urdu or English) strictly grounded in real workspace & private mailbox records.
  */
-export function buildLocalOfflineChimeWavBase64(): { base64: string; mimeType: string; durationSec: number } {
-  const sampleRate = 8000;
-  const durationSec = 1;
-  const numSamples = sampleRate * durationSec;
-  const dataSize = numSamples * 2;
-  const buf = Buffer.alloc(44 + dataSize);
-  buf.write('RIFF', 0);
-  buf.writeUInt32LE(36 + dataSize, 4);
-  buf.write('WAVE', 8);
-  buf.write('fmt ', 12);
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20); // PCM
-  buf.writeUInt16LE(1, 22); // mono
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
-  buf.writeUInt16LE(16, 34);
-  buf.write('data', 36);
-  buf.writeUInt32LE(dataSize, 40);
-  for (let i = 0; i < numSamples; i++) {
-    const t = i / sampleRate;
-    const freq = t < 0.4 ? 523.25 : 659.25;
-    const env = Math.sin((Math.PI * i) / numSamples);
-    const val = Math.round(Math.sin(2 * Math.PI * freq * t) * 7000 * env);
-    buf.writeInt16LE(val, 44 + i * 2);
+export function buildSpokenBriefingScript(params: {
+  language: string;
+  upcomingMeetingsCount: number;
+  unreadPriorityEmailsCount: number;
+  waitingOnOverdueCount: number;
+  securityAlertsCount: number;
+  vaultItemsCount: number;
+}): { language: 'en' | 'ur'; text: string } {
+  const isEnglish = params.language.toLowerCase().startsWith('en');
+  if (isEnglish) {
+    const parts = [
+      'Here is your TAZKO private executive briefing.',
+      params.upcomingMeetingsCount > 0
+        ? `You have ${params.upcomingMeetingsCount} upcoming calendar ${params.upcomingMeetingsCount === 1 ? 'meeting' : 'meetings'} scheduled today.`
+        : 'You have no meetings scheduled for today.',
+      params.unreadPriorityEmailsCount > 0
+        ? `There ${params.unreadPriorityEmailsCount === 1 ? 'is' : 'are'} ${params.unreadPriorityEmailsCount} unread priority ${params.unreadPriorityEmailsCount === 1 ? 'email' : 'emails'} needing attention.`
+        : 'All priority emails are up to date.',
+      params.waitingOnOverdueCount > 0
+        ? `You are waiting on ${params.waitingOnOverdueCount} overdue ${params.waitingOnOverdueCount === 1 ? 'reply' : 'replies'}.`
+        : 'No overdue email replies are pending.',
+      params.securityAlertsCount > 0
+        ? `Security guardrails flagged ${params.securityAlertsCount} suspicious ${params.securityAlertsCount === 1 ? 'email' : 'emails'} for your review.`
+        : 'No inbound email security threats were detected.',
+      params.vaultItemsCount > 0
+        ? `Your personal vault currently tracks ${params.vaultItemsCount} travel, booking, or billing ${params.vaultItemsCount === 1 ? 'item' : 'items'}.`
+        : 'Your personal vault has no upcoming bookings or bills.',
+    ];
+    return { language: 'en', text: parts.join(' ') };
   }
-  return { base64: buf.toString('base64'), mimeType: 'audio/wav', durationSec };
+
+  const parts = [
+    'Assalam-o-Alaikum. Yeh aap ki TAZKO private executive briefing hai.',
+    params.upcomingMeetingsCount > 0
+      ? `Aaj aap ke calendar mein ${params.upcomingMeetingsCount} meetings scheduled hain.`
+      : 'Aaj aap ke calendar mein koi meeting scheduled nahi hai.',
+    params.unreadPriorityEmailsCount > 0
+      ? `Aap ke ${params.unreadPriorityEmailsCount} zaroori unread emails mojood hain.`
+      : 'Koi zaroori unread email baqi nahi hai.',
+    params.waitingOnOverdueCount > 0
+      ? `${params.waitingOnOverdueCount} bheje gaye emails ke jawab overdue hain.`
+      : 'Kisi email ke jawab ka intezar overdue nahi hai.',
+    params.securityAlertsCount > 0
+      ? `Security shield ne ${params.securityAlertsCount} mashkook emails flag kiye hain, baraye meharbani review kar lein.`
+      : 'Koi security threat detect nahi hua.',
+    params.vaultItemsCount > 0
+      ? `Aap ke personal vault mein ${params.vaultItemsCount} travel, booking ya bill items mojood hain.`
+      : 'Aap ke personal vault mein filhal koi booking ya bill nahi hai.',
+  ];
+  return { language: 'ur', text: parts.join(' ') };
 }
 
 /**
@@ -1343,14 +1395,120 @@ export class ExecutiveMailService {
   }
 
   // ============================================================================
-  // 9. Private Offline Voice Briefing Cache (Opt-In, Audio Payload, Expiry, Auto-Wipe)
+  // 9. Private Offline Spoken Briefing Cache (Real Provider TTS, Honest Unavailable, Auto-Wipe)
   // ============================================================================
+  private readonly aiGateway = new AiGateway();
+
+  /**
+   * Resolves configured TTS-capable AI provider profiles (preferring Azure OpenAI first,
+   * reusing the exact same encrypted workspace credentials & budget/AI Firewall checks as VoiceController).
+   */
+  private async resolveWorkspaceTtsContext(workspaceId: string): Promise<{
+    aiEnabled: boolean;
+    budgetExceeded: boolean;
+    defaultLanguage: string;
+    ttsConfigs: AiProviderConfig[];
+  }> {
+    const ws = await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const spentAgg = await prisma.aiUsageLog.aggregate({
+      where: { workspaceId, createdAt: { gte: monthStart } },
+      _sum: { estimatedCostUsd: true },
+    });
+    const budgetExceeded = Number(spentAgg._sum.estimatedCostUsd ?? 0) >= Number(ws.aiMonthlyBudgetUsd);
+
+    const profiles = await prisma.aiProviderProfile.findMany({
+      where: { workspaceId, enabled: true },
+      orderBy: [{ isPrimary: 'desc' }, { updatedAt: 'desc' }],
+    });
+
+    const configs: AiProviderConfig[] = [];
+    for (const p of profiles) {
+      if (!p.encryptedCredentials) continue;
+      try {
+        const creds = JSON.parse(decryptSecret(p.encryptedCredentials, ENC_KEY())) as Record<string, string>;
+        const provider = p.provider as AiProviderName;
+        const caps = AI_PROVIDER_CAPABILITIES[provider];
+        if (!caps || (!creds.apiKey && !creds.bearerToken && !creds.entraClientSecret)) continue;
+        configs.push({
+          provider,
+          apiKey: creds.apiKey || creds.bearerToken,
+          baseUrl: p.endpoint ?? undefined,
+          region: p.region ?? undefined,
+          apiVersion: p.apiVersion ?? caps.defaultApiVersion,
+          authMethod: (p.authMethod as 'API_KEY' | 'ENTRA_ID') || 'API_KEY',
+          entraTenantId: creds.entraTenantId,
+          entraClientId: creds.entraClientId,
+          entraClientSecret: creds.entraClientSecret,
+          lightModel: p.lightModel || caps.recommendedLightModel,
+          heavyModel: p.heavyModel || caps.recommendedHeavyModel,
+          ttsModel: p.ttsModel ?? caps.recommendedTtsModel,
+          ttsVoice: p.ttsVoice ?? 'alloy',
+        });
+      } catch {
+        // skip corrupted encrypted profile
+      }
+    }
+
+    if (ws.aiEncryptedApiKey && !configs.some((c) => c.provider === ws.aiProvider)) {
+      try {
+        const key = decryptSecret(ws.aiEncryptedApiKey, ENC_KEY());
+        const provider = ws.aiProvider as AiProviderName;
+        const caps = AI_PROVIDER_CAPABILITIES[provider];
+        if (caps) {
+          configs.push({
+            provider,
+            apiKey: key,
+            baseUrl: ws.aiBaseUrl ?? undefined,
+            region: ws.aiRegion ?? undefined,
+            apiVersion: ws.aiApiVersion ?? caps.defaultApiVersion,
+            authMethod: (ws.aiAuthMethod as 'API_KEY' | 'ENTRA_ID') || 'API_KEY',
+            lightModel: ws.aiLightModel || caps.recommendedLightModel,
+            heavyModel: ws.aiHeavyModel || caps.recommendedHeavyModel,
+            ttsModel: ws.aiTtsModel ?? caps.recommendedTtsModel,
+            ttsVoice: ws.aiTtsVoice ?? 'alloy',
+          });
+        }
+      } catch {
+        // ignore corrupted key
+      }
+    }
+
+    const ttsConfigs = configs
+      .filter(
+        (c) =>
+          AI_PROVIDER_CAPABILITIES[c.provider]?.supportsTts &&
+          Boolean(c.ttsModel) &&
+          (c.provider !== 'azure_openai' || Boolean(c.baseUrl)),
+      )
+      .sort((a, b) => (a.provider === 'azure_openai' ? -1 : b.provider === 'azure_openai' ? 1 : 0));
+
+    return {
+      aiEnabled: ws.aiEnabled,
+      budgetExceeded,
+      defaultLanguage: ws.defaultLanguage || 'ur',
+      ttsConfigs,
+    };
+  }
+
   async getOfflineBriefingCache(workspaceId: string, userId: string) {
     const row = await prisma.offlineBriefingCache.findUnique({
       where: { workspaceId_ownerUserId: { workspaceId, ownerUserId: userId } },
     });
     if (!row) {
-      return { optInEnabled: false, cached: false, expired: false, briefing: null, audio: null, expiresAt: null };
+      return {
+        optInEnabled: false,
+        cached: false,
+        expired: false,
+        briefing: null,
+        spokenScript: null,
+        audioStatus: 'UNAVAILABLE' as const,
+        audioUnavailableReason: 'Offline briefing cache is disabled.',
+        audio: null,
+        expiresAt: null,
+      };
     }
     const expired = row.expiresAt.getTime() < Date.now();
     if (expired || !row.optInEnabled) {
@@ -1359,8 +1517,30 @@ export class ExecutiveMailService {
           where: { workspaceId, ownerUserId: userId },
         });
       }
-      return { optInEnabled: false, cached: false, expired, briefing: null, audio: null, expiresAt: row.expiresAt.toISOString() };
+      return {
+        optInEnabled: false,
+        cached: false,
+        expired,
+        briefing: null,
+        spokenScript: null,
+        audioStatus: 'UNAVAILABLE' as const,
+        audioUnavailableReason: expired ? 'Offline briefing cache expired and was automatically purged.' : 'Offline briefing cache is disabled.',
+        audio: null,
+        expiresAt: row.expiresAt.toISOString(),
+      };
     }
+
+    const briefingObj = (row.briefingJson ?? {}) as Record<string, unknown>;
+    const speechMeta = (briefingObj.speechMeta ?? {}) as {
+      status?: string;
+      provider?: string;
+      model?: string;
+      voice?: string;
+      language?: string;
+      reason?: string;
+    };
+    const hasRealAudio = Boolean(row.audioBase64 && row.audioSource === 'PROVIDER_TTS');
+
     return {
       optInEnabled: true,
       cached: true,
@@ -1369,12 +1549,20 @@ export class ExecutiveMailService {
       workspaceId: row.workspaceId,
       briefing: row.briefingJson,
       spokenScript: row.spokenScript ?? null,
-      audio: row.audioBase64
+      audioStatus: hasRealAudio ? ('READY' as const) : ('UNAVAILABLE' as const),
+      audioUnavailableReason: hasRealAudio
+        ? null
+        : speechMeta.reason ?? 'Spoken audio is unavailable because no TTS provider generated speech.',
+      audio: hasRealAudio
         ? {
-            base64: row.audioBase64,
-            mimeType: row.audioMimeType ?? 'audio/wav',
-            source: row.audioSource ?? 'SYNTHETIC_LOCAL_WAV',
-            durationSec: row.audioDurationSec ?? 1,
+            base64: row.audioBase64!,
+            mimeType: row.audioMimeType ?? 'audio/mpeg',
+            source: 'PROVIDER_TTS' as const,
+            provider: speechMeta.provider ?? 'azure_openai',
+            model: speechMeta.model ?? 'tts',
+            voice: speechMeta.voice ?? 'alloy',
+            language: speechMeta.language ?? 'ur',
+            durationSec: row.audioDurationSec ?? 5,
           }
         : null,
       expiresAt: row.expiresAt.toISOString(),
@@ -1393,45 +1581,155 @@ export class ExecutiveMailService {
       await prisma.offlineBriefingCache.deleteMany({
         where: { workspaceId: params.workspaceId, ownerUserId: params.userId },
       });
-      return { optInEnabled: false, cached: false, wiped: true, audio: null };
+      return {
+        optInEnabled: false,
+        cached: false,
+        wiped: true,
+        audioStatus: 'UNAVAILABLE' as const,
+        audioUnavailableReason: 'Offline briefing cache disabled and wiped.',
+        audio: null,
+      };
     }
 
     const ttlMs = Math.max(15, Math.min(24 * 60, params.ttlMinutes ?? 240)) * 60 * 1000;
     const expiresAt = new Date(Date.now() + ttlMs);
-    const [waitingOn, security, vault] = await Promise.all([
+    const now = new Date();
+    const dayEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+    const [waitingOn, security, vault, accessibleAccountIds, userRow, voicePref, ttsCtx] = await Promise.all([
       this.getWaitingOnRadar(params.workspaceId, params.userId, params.role, 24),
       this.scanInboundSecurityAlerts(params.workspaceId, params.userId, params.role),
       this.extractAndListVaultItems(params.workspaceId, params.userId, params.role),
+      this.getAccessibleEmailAccountIds(params.workspaceId, params.userId, params.role),
+      prisma.user.findUnique({ where: { id: params.userId }, select: { preferredLanguage: true } }),
+      prisma.userVoicePreference.findUnique({
+        where: { userId: params.userId },
+        select: { aiSpokenLanguage: true, preferredVoice: true },
+      }),
+      this.resolveWorkspaceTtsContext(params.workspaceId),
     ]);
 
-    const spokenScript = [
-      `TAZKO private executive briefing generated for your authorized inbox.`,
-      waitingOn.overdueCount > 0
-        ? `You are waiting on ${waitingOn.overdueCount} overdue email ${waitingOn.overdueCount === 1 ? 'reply' : 'replies'}.`
-        : `No overdue email replies right now.`,
-      security.alerts.length > 0
-        ? `Security shield flagged ${security.alerts.length} suspicious ${security.alerts.length === 1 ? 'email' : 'emails'} for your review.`
-        : `No inbound security threats detected.`,
-      vault.count > 0
-        ? `Your personal vault tracks ${vault.count} travel, booking, or billing ${vault.count === 1 ? 'item' : 'items'}.`
-        : `Your personal vault has no upcoming items.`,
-    ].join(' ');
+    const [unreadPriorityEmailsCount, upcomingMeetingsCount] = await Promise.all([
+      accessibleAccountIds.length > 0
+        ? prisma.emailThread.count({
+            where: {
+              workspaceId: params.workspaceId,
+              accountId: { in: accessibleAccountIds },
+              isArchived: false,
+              unreadCount: { gt: 0 },
+              priority: { in: ['URGENT', 'IMPORTANT', 'REQUIRES_ATTENTION'] },
+            },
+          })
+        : Promise.resolve(0),
+      prisma.calendarEvent.count({
+        where: {
+          workspaceId: params.workspaceId,
+          ownerUserId: params.userId,
+          status: { not: 'CANCELLED' },
+          startAt: { gte: now, lte: dayEnd },
+        },
+      }),
+    ]);
 
-    const chime = buildLocalOfflineChimeWavBase64();
-    const audioBase64 = chime.base64;
-    const audioMimeType = chime.mimeType;
-    const audioSource = 'SYNTHETIC_LOCAL_WAV';
-    const audioDurationSec = chime.durationSec;
+    const preferredLang = voicePref?.aiSpokenLanguage || userRow?.preferredLanguage || ttsCtx.defaultLanguage || 'ur';
+    const builtScript = buildSpokenBriefingScript({
+      language: preferredLang,
+      upcomingMeetingsCount,
+      unreadPriorityEmailsCount,
+      waitingOnOverdueCount: waitingOn.overdueCount,
+      securityAlertsCount: security.alerts.length,
+      vaultItemsCount: vault.count,
+    });
+    const spokenScript = builtScript.text;
+
+    // Synthesize ACTUAL spoken speech audio via configured Azure OpenAI / OpenAI TTS infrastructure.
+    // NEVER fabricate a synthetic chime when real TTS speech generation is unavailable!
+    let audioBase64: string | null = null;
+    let audioMimeType: string | null = null;
+    let audioSource: 'PROVIDER_TTS' | 'UNAVAILABLE' = 'UNAVAILABLE';
+    let audioDurationSec: number | null = null;
+    let audioUnavailableReason: string | null = null;
+    let speechMeta: Record<string, unknown> = { status: 'UNAVAILABLE', language: builtScript.language };
+
+    const preferredVoice = voicePref?.preferredVoice || ttsCtx.ttsConfigs[0]?.ttsVoice || 'alloy';
+
+    if (!ttsCtx.aiEnabled) {
+      audioUnavailableReason = 'Workspace AI Firewall is locked — spoken audio generation is disabled.';
+      speechMeta = { status: 'UNAVAILABLE', reason: audioUnavailableReason, language: builtScript.language };
+    } else if (ttsCtx.budgetExceeded) {
+      audioUnavailableReason = 'Workspace monthly AI budget exceeded — spoken audio generation is paused.';
+      speechMeta = { status: 'UNAVAILABLE', reason: audioUnavailableReason, language: builtScript.language };
+    } else if (ttsCtx.ttsConfigs.length === 0 && !offlineTtsSynthesizerOverride) {
+      audioUnavailableReason =
+        'No TTS-capable AI provider (Azure OpenAI Speech/TTS or OpenAI TTS deployment) is configured in Settings & AI. Text briefing summary is cached privately.';
+      speechMeta = { status: 'UNAVAILABLE', reason: audioUnavailableReason, language: builtScript.language };
+    } else {
+      try {
+        const ttsRes = offlineTtsSynthesizerOverride
+          ? await offlineTtsSynthesizerOverride({
+              workspaceId: params.workspaceId,
+              text: spokenScript,
+              voice: preferredVoice,
+              language: builtScript.language,
+              workspaceAiEnabled: ttsCtx.aiEnabled,
+              providerConfigs: ttsCtx.ttsConfigs,
+            })
+          : await this.aiGateway.synthesizeSpeech({
+              workspaceId: params.workspaceId,
+              text: spokenScript,
+              voice: preferredVoice,
+              workspaceAiEnabled: ttsCtx.aiEnabled,
+              providerConfigs: ttsCtx.ttsConfigs,
+            });
+
+        if (ttsRes.ok && ttsRes.audioBuffer && ttsRes.audioBuffer.length > 0) {
+          audioBase64 = ttsRes.audioBuffer.toString('base64');
+          audioMimeType = ttsRes.mimeType || 'audio/mpeg';
+          audioSource = 'PROVIDER_TTS';
+          audioDurationSec = Math.max(2, Math.round(spokenScript.split(/\s+/).length / 2.5));
+          audioUnavailableReason = null;
+          speechMeta = {
+            status: 'READY',
+            provider: ttsRes.provider,
+            model: ttsRes.model,
+            voice: preferredVoice,
+            language: builtScript.language,
+            generatedAt: new Date().toISOString(),
+          };
+        } else {
+          audioUnavailableReason =
+            ttsRes.errorMessage ||
+            'Configured TTS provider could not generate spoken briefing audio right now. Text briefing is cached privately.';
+          speechMeta = {
+            status: 'UNAVAILABLE',
+            provider: ttsRes.provider,
+            model: ttsRes.model,
+            reason: audioUnavailableReason,
+            language: builtScript.language,
+          };
+        }
+      } catch (err) {
+        audioUnavailableReason =
+          err instanceof Error
+            ? `Spoken briefing TTS unavailable: ${err.message}`
+            : 'Spoken briefing TTS unavailable right now.';
+        speechMeta = { status: 'UNAVAILABLE', reason: audioUnavailableReason, language: builtScript.language };
+      }
+    }
 
     const snapshot = {
       ownerUserId: params.userId,
       workspaceId: params.workspaceId,
       generatedAt: new Date().toISOString(),
       expiresAt: expiresAt.toISOString(),
+      language: builtScript.language,
+      upcomingMeetingsCount,
+      unreadPriorityEmailsCount,
       waitingOnCount: waitingOn.itemsCount,
       overdueWaitingOnCount: waitingOn.overdueCount,
       securityAlertsCount: security.alerts.length,
       vaultItemsCount: vault.count,
+      speechMeta,
       topWaitingOn: waitingOn.items.slice(0, 5),
       topSecurityAlerts: security.alerts.slice(0, 3),
       upcomingVault: vault.items.slice(0, 5),
@@ -1463,6 +1761,8 @@ export class ExecutiveMailService {
       },
     });
 
+    const hasRealAudio = Boolean(audioBase64 && audioSource === 'PROVIDER_TTS');
+
     return {
       optInEnabled: true,
       cached: true,
@@ -1471,12 +1771,20 @@ export class ExecutiveMailService {
       expiresAt: row.expiresAt.toISOString(),
       briefing: snapshot,
       spokenScript,
-      audio: {
-        base64: audioBase64,
-        mimeType: audioMimeType,
-        source: audioSource,
-        durationSec: audioDurationSec,
-      },
+      audioStatus: hasRealAudio ? ('READY' as const) : ('UNAVAILABLE' as const),
+      audioUnavailableReason,
+      audio: hasRealAudio
+        ? {
+            base64: audioBase64!,
+            mimeType: audioMimeType ?? 'audio/mpeg',
+            source: 'PROVIDER_TTS' as const,
+            provider: String(speechMeta.provider ?? 'azure_openai'),
+            model: String(speechMeta.model ?? 'tts'),
+            voice: preferredVoice,
+            language: builtScript.language,
+            durationSec: audioDurationSec ?? 5,
+          }
+        : null,
     };
   }
 

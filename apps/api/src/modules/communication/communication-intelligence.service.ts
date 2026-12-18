@@ -5,6 +5,7 @@ import { decryptSecret, frameUntrustedContent } from '@tazko/security';
 import { AiGateway, type AiProviderConfig, type AiProviderName } from '@tazko/ai';
 import { EmailConnectorsService, type EmailProviderCredentials } from '../email/email-connectors.service.js';
 import { appendSignatureOnce, buildAccountSignature, normalizeReplySubject } from '../email/email-utils.js';
+import { getWorkspaceDayBounds, getWorkspaceTodayDateKey } from '../../common/workspace-time.js';
 import {
   evaluateOutboundEmailGuardrails,
   hasBlockingHighGuardrails,
@@ -748,25 +749,11 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
 
   private computeStartOfTodayInTimezone(timezone: string): Date {
     try {
-      const now = new Date();
-      const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: timezone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).formatToParts(now);
-      const y = Number(parts.find((p) => p.type === 'year')?.value ?? now.getUTCFullYear());
-      const m = Number(parts.find((p) => p.type === 'month')?.value ?? now.getUTCMonth() + 1);
-      const d = Number(parts.find((p) => p.type === 'day')?.value ?? now.getUTCDate());
-      // Compute exact offset at midnight in target timezone
-      const utcMidnight = new Date(Date.UTC(y, m - 1, d, 0, 0, 0));
-      const tzString = utcMidnight.toLocaleString('en-US', { timeZone: timezone });
-      const tzDate = new Date(tzString);
-      const offsetMs = tzDate.getTime() - utcMidnight.getTime();
-      return new Date(utcMidnight.getTime() - offsetMs);
+      const todayKey = getWorkspaceTodayDateKey(timezone);
+      return getWorkspaceDayBounds(timezone, todayKey).startUtc;
     } catch {
       const fallback = new Date();
-      fallback.setHours(0, 0, 0, 0);
+      fallback.setUTCHours(0, 0, 0, 0);
       return fallback;
     }
   }

@@ -111,11 +111,19 @@ export function PersonalMailView({
   const qc = useQueryClient();
 
   const [inboxSection, setInboxSection] = useState<'executive' | 'full_mailbox'>('executive');
-  const [localOfflineAudio, setLocalOfflineAudio] = useState<{
-    base64: string;
-    mimeType: string;
-    source: string;
-    spokenScript?: string;
+  const [localOfflineCache, setLocalOfflineCache] = useState<{
+    audioStatus: 'READY' | 'UNAVAILABLE';
+    audioUnavailableReason?: string | null;
+    spokenScript?: string | null;
+    audio?: {
+      base64: string;
+      mimeType: string;
+      source: string;
+      provider?: string;
+      model?: string;
+      voice?: string;
+      language?: string;
+    } | null;
     expiresAt: string;
   } | null>(null);
   const offlineStorageKey = `tazko_offline_briefing_v2:${currentUserId}:${workspace.id}`;
@@ -125,31 +133,42 @@ export function PersonalMailView({
     try {
       const raw = window.localStorage.getItem(offlineStorageKey);
       if (!raw) {
-        setLocalOfflineAudio(null);
+        setLocalOfflineCache(null);
         return;
       }
       const parsed = JSON.parse(raw) as {
         ownerUserId?: string;
         workspaceId?: string;
         expiresAt?: string;
-        spokenScript?: string;
-        audio?: { base64: string; mimeType: string; source: string } | null;
+        spokenScript?: string | null;
+        audioStatus?: 'READY' | 'UNAVAILABLE';
+        audioUnavailableReason?: string | null;
+        audio?: {
+          base64: string;
+          mimeType: string;
+          source: string;
+          provider?: string;
+          model?: string;
+          voice?: string;
+          language?: string;
+        } | null;
       };
       const expired = !parsed.expiresAt || new Date(parsed.expiresAt).getTime() < Date.now();
       if (expired || parsed.ownerUserId !== currentUserId || parsed.workspaceId !== workspace.id) {
         window.localStorage.removeItem(offlineStorageKey);
-        setLocalOfflineAudio(null);
+        setLocalOfflineCache(null);
         return;
       }
-      if (parsed.audio?.base64 && parsed.expiresAt) {
-        setLocalOfflineAudio({
-          ...parsed.audio,
-          spokenScript: parsed.spokenScript,
-          expiresAt: parsed.expiresAt,
-        });
-      }
+      const hasRealAudio = Boolean(parsed.audio?.base64 && parsed.audio.source === 'PROVIDER_TTS');
+      setLocalOfflineCache({
+        audioStatus: hasRealAudio ? 'READY' : 'UNAVAILABLE',
+        audioUnavailableReason: parsed.audioUnavailableReason ?? null,
+        spokenScript: parsed.spokenScript ?? null,
+        audio: hasRealAudio ? parsed.audio : null,
+        expiresAt: parsed.expiresAt!,
+      });
     } catch {
-      setLocalOfflineAudio(null);
+      setLocalOfflineCache(null);
     }
   }, [offlineStorageKey, currentUserId, workspace.id]);
 
@@ -302,7 +321,18 @@ export function PersonalMailView({
         expired: boolean;
         expiresAt: string | null;
         spokenScript?: string | null;
-        audio?: { base64: string; mimeType: string; source: string; durationSec: number } | null;
+        audioStatus?: 'READY' | 'UNAVAILABLE';
+        audioUnavailableReason?: string | null;
+        audio?: {
+          base64: string;
+          mimeType: string;
+          source: string;
+          provider?: string;
+          model?: string;
+          voice?: string;
+          language?: string;
+          durationSec: number;
+        } | null;
       }>(
         `/api/v1/workspaces/${workspace.id}/executive-mail/offline-cache`,
         { workspaceId: workspace.id },
@@ -344,7 +374,18 @@ export function PersonalMailView({
         ownerUserId?: string;
         briefing?: unknown;
         spokenScript?: string;
-        audio?: { base64: string; mimeType: string; source: string; durationSec: number } | null;
+        audioStatus?: 'READY' | 'UNAVAILABLE';
+        audioUnavailableReason?: string | null;
+        audio?: {
+          base64: string;
+          mimeType: string;
+          source: string;
+          provider?: string;
+          model?: string;
+          voice?: string;
+          language?: string;
+          durationSec: number;
+        } | null;
         expiresAt?: string;
       }>(
         `/api/v1/workspaces/${workspace.id}/executive-mail/offline-cache`,
@@ -353,6 +394,7 @@ export function PersonalMailView({
       if (typeof window !== 'undefined') {
         wipeAllOfflineBriefingClientCaches();
         if (optInEnabled && res.briefing && res.expiresAt) {
+          const hasRealAudio = Boolean(res.audio?.base64 && res.audio.source === 'PROVIDER_TTS');
           window.localStorage.setItem(
             offlineStorageKey,
             JSON.stringify({
@@ -361,24 +403,30 @@ export function PersonalMailView({
               expiresAt: res.expiresAt,
               briefing: res.briefing,
               spokenScript: res.spokenScript,
-              audio: res.audio ?? null,
+              audioStatus: hasRealAudio ? 'READY' : 'UNAVAILABLE',
+              audioUnavailableReason: res.audioUnavailableReason ?? null,
+              audio: hasRealAudio ? res.audio : null,
             }),
           );
-          if (res.audio?.base64) {
-            setLocalOfflineAudio({
-              base64: res.audio.base64,
-              mimeType: res.audio.mimeType,
-              source: res.audio.source,
-              spokenScript: res.spokenScript,
-              expiresAt: res.expiresAt,
-            });
-          }
+          setLocalOfflineCache({
+            audioStatus: hasRealAudio ? 'READY' : 'UNAVAILABLE',
+            audioUnavailableReason: res.audioUnavailableReason ?? null,
+            spokenScript: res.spokenScript ?? null,
+            audio: hasRealAudio ? res.audio : null,
+            expiresAt: res.expiresAt,
+          });
         } else {
-          setLocalOfflineAudio(null);
+          setLocalOfflineCache(null);
         }
       }
       void qc.invalidateQueries({ queryKey: ['exec-offline-cache', workspace.id] });
-      showToast(optInEnabled ? 'Private offline voice briefing cached (4h expiry, account-scoped, wipes on logout).' : 'Offline briefing cache wiped.');
+      showToast(
+        optInEnabled
+          ? res.audioStatus === 'READY'
+            ? 'Private offline spoken briefing generated & cached (4h expiry, wipes on logout).'
+            : 'Private offline text briefing cached (spoken TTS audio currently unavailable).'
+          : 'Offline briefing cache wiped.',
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to update offline cache');
     }
@@ -706,22 +754,52 @@ export function PersonalMailView({
                 </div>
               )}
               {(() => {
-                const activeAudio = offlineCache?.audio ?? localOfflineAudio;
-                const script = offlineCache?.spokenScript ?? localOfflineAudio?.spokenScript;
-                if (!activeAudio?.base64) return null;
-                return (
-                  <div data-testid="offline-audio-player-box" className="p-2.5 rounded-xl border space-y-1.5" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
-                    <div className="flex items-center justify-between text-[10px] font-bold">
-                      <span>🔊 Cached Private Offline Audio</span>
-                      <span className="font-mono px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">{activeAudio.source}</span>
+                const isCached = Boolean(offlineCache?.cached || localOfflineCache);
+                if (!isCached) return null;
+                const activeAudio =
+                  offlineCache?.audio?.source === 'PROVIDER_TTS'
+                    ? offlineCache.audio
+                    : localOfflineCache?.audio?.source === 'PROVIDER_TTS'
+                      ? localOfflineCache.audio
+                      : null;
+                const script = offlineCache?.spokenScript ?? localOfflineCache?.spokenScript ?? null;
+                const unavailableReason =
+                  offlineCache?.audioUnavailableReason ??
+                  localOfflineCache?.audioUnavailableReason ??
+                  'Spoken audio unavailable — configure an Azure OpenAI or OpenAI TTS deployment in Settings & AI.';
+
+                if (activeAudio?.base64) {
+                  return (
+                    <div data-testid="offline-audio-player-box" className="p-2.5 rounded-xl border space-y-1.5" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-bold">
+                        <span>🔊 Private Spoken Briefing Ready ({activeAudio.language === 'en' ? 'English' : 'Urdu'})</span>
+                        <span className="font-mono px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                          {activeAudio.provider || 'PROVIDER_TTS'} · {activeAudio.voice || 'alloy'}
+                        </span>
+                      </div>
+                      <audio
+                        data-testid="offline-briefing-audio"
+                        controls
+                        className="w-full h-8"
+                        src={`data:${activeAudio.mimeType};base64,${activeAudio.base64}`}
+                      />
+                      {script && <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>{script}</p>}
                     </div>
-                    <audio
-                      data-testid="offline-briefing-audio"
-                      controls
-                      className="w-full h-8"
-                      src={`data:${activeAudio.mimeType};base64,${activeAudio.base64}`}
-                    />
-                    {script && <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>{script}</p>}
+                  );
+                }
+
+                return (
+                  <div
+                    data-testid="offline-audio-unavailable"
+                    className="p-2.5 rounded-xl border border-amber-200 bg-amber-50/80 text-amber-950 space-y-1.5 text-[11px]"
+                  >
+                    <div className="font-extrabold">🔇 Spoken Briefing Audio Unavailable (Text Cached Privately)</div>
+                    <div>{unavailableReason}</div>
+                    {script && (
+                      <div className="p-2 rounded-lg bg-white/90 border border-amber-200 text-slate-800">
+                        {script}
+                      </div>
+                    )}
                   </div>
                 );
               })()}

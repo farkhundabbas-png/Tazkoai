@@ -341,9 +341,11 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('mail-hero-talk-btn')).toBeVisible();
     await expect(page.getByTestId('offline-cache-card')).toBeVisible();
 
-    // 1b. Enable Private Offline Voice Briefing Cache -> verify playable audio element renders & account-scoped storage key is written
+    // 1b. Enable Private Offline Spoken Briefing Cache -> verify EITHER real PROVIDER_TTS audio OR honest unavailable state (never fake chime!) & account-scoped storage key
     await page.getByTestId('toggle-offline-cache-btn').click();
-    await expect(page.getByTestId('offline-briefing-audio')).toBeVisible({ timeout: 10000 });
+    await expect(
+      page.locator('[data-testid="offline-briefing-audio"], [data-testid="offline-audio-unavailable"]').first(),
+    ).toBeVisible({ timeout: 15000 });
     const hasScopedKey = await page.evaluate(() =>
       Object.keys(window.localStorage).some((k) => k.startsWith('tazko_offline_briefing_v2:')),
     );

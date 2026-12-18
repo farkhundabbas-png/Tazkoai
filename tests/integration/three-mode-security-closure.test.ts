@@ -1,6 +1,9 @@
 import { createTazkoApp } from '../../apps/api/src/main.js';
 import { setCalendarHttpFetchForTests } from '../../apps/api/src/modules/executive-mail/calendar.service.js';
-import { setUnsubscribeHttpFetchForTests } from '../../apps/api/src/modules/executive-mail/executive-mail.service.js';
+import {
+  setOfflineTtsSynthesizerForTests,
+  setUnsubscribeHttpFetchForTests,
+} from '../../apps/api/src/modules/executive-mail/executive-mail.service.js';
 import { processNextJob } from '../../apps/worker/src/main.js';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { prisma } from '@tazko/database';
@@ -79,6 +82,7 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Three-Mode Functional & Security Closure S
   afterEach(() => {
     setCalendarHttpFetchForTests(null);
     setUnsubscribeHttpFetchForTests(null);
+    setOfflineTtsSynthesizerForTests(null);
     if (origGoogleId === undefined) delete process.env.GOOGLE_CLIENT_ID;
     else process.env.GOOGLE_CLIENT_ID = origGoogleId;
     if (origGoogleSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
@@ -562,8 +566,49 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Three-Mode Functional & Security Closure S
     expect(mailtoRes.json().draftActionId).toBeTruthy();
   });
 
-  it('5. Offline Voice Briefing Audio Payload, Strict Owner Isolation, Expiry Purge & Thread Read/Unread/Archive + Rider Proof Upload', async () => {
-    // A. Offline Voice Briefing generates real playable WAV audio payload & isolates colleague
+  it('5. Offline Spoken Briefing (Honest Unavailable + Real Provider TTS in User Language + Privacy/Expiry) & Thread/Rider Proof', async () => {
+    // A1. Negative: when NO TTS provider is configured, MUST report honest UNAVAILABLE (ZERO synthetic chime!)
+    const cacheNoTts = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
+      headers: { Authorization: `Bearer ${ownerToken}`, 'x-workspace-id': wsId },
+      payload: { optInEnabled: true, ttlMinutes: 60 },
+    });
+    expect(cacheNoTts.statusCode).toBe(201);
+    expect(cacheNoTts.json().audioStatus).toBe('UNAVAILABLE');
+    expect(cacheNoTts.json().audio).toBeNull();
+    expect(cacheNoTts.json().audioUnavailableReason).toMatch(/No TTS-capable AI provider/i);
+    expect(cacheNoTts.json().spokenScript).toBeTruthy();
+
+    const dbNoTts = await prisma.offlineBriefingCache.findUniqueOrThrow({
+      where: { workspaceId_ownerUserId: { workspaceId: wsId, ownerUserId: ownerId } },
+    });
+    expect(dbNoTts.audioBase64).toBeNull();
+    expect(dbNoTts.audioSource).toBe('UNAVAILABLE');
+
+    // A2. Positive: with configured Azure OpenAI TTS, synthesizes ACTUAL spokenScript in user's preferred language!
+    await prisma.userVoicePreference.upsert({
+      where: { userId: ownerId },
+      create: { userId: ownerId, aiSpokenLanguage: 'ur', preferredVoice: 'coral' },
+      update: { aiSpokenLanguage: 'ur', preferredVoice: 'coral' },
+    });
+    let capturedScript = '';
+    let capturedVoice = '';
+    let capturedLang = '';
+    const fakeMp3Bytes = Buffer.from('ID3_REAL_SPOKEN_AZURE_OPENAI_TTS_PAYLOAD_URDU_BRIEFING');
+    setOfflineTtsSynthesizerForTests(async (p) => {
+      capturedScript = p.text;
+      capturedVoice = p.voice ?? '';
+      capturedLang = p.language;
+      return {
+        ok: true,
+        provider: 'azure_openai',
+        model: 'gpt-4o-mini-tts',
+        mimeType: 'audio/mpeg',
+        audioBuffer: fakeMp3Bytes,
+      };
+    });
+
     const cacheOn = await app.inject({
       method: 'POST',
       url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
@@ -571,12 +616,40 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Three-Mode Functional & Security Closure S
       payload: { optInEnabled: true, ttlMinutes: 60 },
     });
     expect(cacheOn.statusCode).toBe(201);
-    expect(cacheOn.json().audio.mimeType).toBe('audio/wav');
-    expect(cacheOn.json().audio.base64.length).toBeGreaterThan(100);
-    expect(cacheOn.json().audio.source).toBe('SYNTHETIC_LOCAL_WAV');
-    expect(cacheOn.json().spokenScript).toBeTruthy();
+    expect(capturedLang).toBe('ur');
+    expect(capturedVoice).toBe('coral');
+    expect(capturedScript).toContain('Assalam-o-Alaikum');
+    expect(cacheOn.json().audioStatus).toBe('READY');
+    expect(cacheOn.json().audio.source).toBe('PROVIDER_TTS');
+    expect(cacheOn.json().audio.provider).toBe('azure_openai');
+    expect(cacheOn.json().audio.mimeType).toBe('audio/mpeg');
+    expect(cacheOn.json().audio.base64).toBe(fakeMp3Bytes.toString('base64'));
 
-    // Colleague reading offline cache MUST get cached: false (zero leakage!)
+    // Also verify English language preference generates English spoken script!
+    await prisma.userVoicePreference.update({
+      where: { userId: ownerId },
+      data: { aiSpokenLanguage: 'en', preferredVoice: 'alloy' },
+    });
+    const cacheEn = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
+      headers: { Authorization: `Bearer ${ownerToken}`, 'x-workspace-id': wsId },
+      payload: { optInEnabled: true, ttlMinutes: 60 },
+    });
+    expect(cacheEn.statusCode).toBe(201);
+    expect(capturedLang).toBe('en');
+    expect(capturedScript).toContain('TAZKO private executive briefing');
+
+    // A3. Verify GET returns cached real spoken audio for owner, while colleague gets ZERO data!
+    const ownerRead = await app.inject({
+      method: 'GET',
+      url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
+      headers: { Authorization: `Bearer ${ownerToken}`, 'x-workspace-id': wsId },
+    });
+    expect(ownerRead.statusCode).toBe(200);
+    expect(ownerRead.json().audioStatus).toBe('READY');
+    expect(ownerRead.json().audio.base64).toBe(fakeMp3Bytes.toString('base64'));
+
     const colCache = await app.inject({
       method: 'GET',
       url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
@@ -586,7 +659,21 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Three-Mode Functional & Security Closure S
     expect(colCache.json().cached).toBe(false);
     expect(colCache.json().audio).toBeNull();
 
-    // Expire owner's row -> GET MUST auto-purge it and return cached: false, expired: true!
+    // A4. Negative: AI Firewall locked blocks speech generation honestly!
+    await prisma.workspace.update({ where: { id: wsId }, data: { aiEnabled: false } });
+    const firewallBlocked = await app.inject({
+      method: 'POST',
+      url: `/api/v1/workspaces/${wsId}/executive-mail/offline-cache`,
+      headers: { Authorization: `Bearer ${ownerToken}`, 'x-workspace-id': wsId },
+      payload: { optInEnabled: true, ttlMinutes: 60 },
+    });
+    expect(firewallBlocked.statusCode).toBe(201);
+    expect(firewallBlocked.json().audioStatus).toBe('UNAVAILABLE');
+    expect(firewallBlocked.json().audio).toBeNull();
+    expect(firewallBlocked.json().audioUnavailableReason).toMatch(/AI Firewall/i);
+    await prisma.workspace.update({ where: { id: wsId }, data: { aiEnabled: true } });
+
+    // A5. Expire owner's row -> GET MUST auto-purge it and return cached: false, expired: true!
     await prisma.offlineBriefingCache.update({
       where: { workspaceId_ownerUserId: { workspaceId: wsId, ownerUserId: ownerId } },
       data: { expiresAt: new Date(Date.now() - 60_000) },
@@ -599,6 +686,7 @@ describe.skipIf(!RUN_DB_TESTS)('TAZKO Three-Mode Functional & Security Closure S
     expect(expiredRead.statusCode).toBe(200);
     expect(expiredRead.json().cached).toBe(false);
     expect(expiredRead.json().expired).toBe(true);
+    expect(expiredRead.json().audio).toBeNull();
 
     // B. Personal Mail full thread workflow: mark unread -> mark read -> archive
     const ingested = await app.inject({
