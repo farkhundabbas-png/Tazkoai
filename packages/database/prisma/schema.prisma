@@ -1057,11 +1057,13 @@ model EmailMessage {
   folder              String    @default("INBOX") // INBOX | SENT | DRAFTS | ARCHIVE | TRASH
   labelsJson          Json      @default("[]")
   deliveryStatus      String    @default("RECEIVED") // RECEIVED | DRAFT | QUEUED | SENT | DELIVERED | FAILED
-  sentAt              DateTime?
-  receivedAt          DateTime  @default(now())
-  contentHash         String?
-  aiMetadataJson      Json?
-  createdAt           DateTime  @default(now())
+  sentAt                    DateTime?
+  receivedAt                DateTime  @default(now())
+  contentHash               String?
+  listUnsubscribeHeader     String?
+  listUnsubscribePostHeader String?
+  aiMetadataJson            Json?
+  createdAt                 DateTime  @default(now())
 
   workspace           Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   account             CommunicationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
@@ -1866,8 +1868,9 @@ model MeetingProposal {
   location              String?
   notes                 String?
   availabilityCheckedAt DateTime  @default(now())
-  status                String    @default("PENDING_APPROVAL") // PENDING_APPROVAL | APPROVED | BOOKED | BOOKED_SANDBOX | STALE_CONFLICT | CANCELLED
+  status                String    @default("PENDING_APPROVAL") // PENDING_APPROVAL | APPROVED | BOOKING | BOOKED | BOOKED_SANDBOX | STALE_CONFLICT | FAILED | CANCELLED
   version               Int       @default(1)
+  expiresAt             DateTime?
   providerEventId       String?
   idempotencyKey        String    @unique
   createdAt             DateTime  @default(now())
@@ -1885,9 +1888,13 @@ model SenderGatekeeperRule {
   ownerUserId       String
   senderEmail       String
   senderDomain      String
-  decision          String   @default("SCREENER_PENDING") // APPROVED | SCREENER_PENDING | MUTED_NOISE | BLOCKED | UNSUBSCRIBED
-  unsubscribeMethod String?  // LIST_UNSUBSCRIBE_MAILTO | LIST_UNSUBSCRIBE_HTTPS | LOCAL_MUTE
-  reason            String?
+  decision                 String    @default("SCREENER_PENDING") // APPROVED | SCREENER_PENDING | MUTED_NOISE | BLOCKED | UNSUBSCRIBED
+  unsubscribeMethod        String?   // LIST_UNSUBSCRIBE_MAILTO | LIST_UNSUBSCRIBE_HTTPS | LOCAL_MUTE
+  unsubscribeStatus        String?   // LOCAL_MUTE_ONLY | PROVIDER_ACCEPTED | MAILTO_DRAFT_CREATED | UNSUPPORTED | FAILED
+  unsubscribeHttpStatus    Int?
+  unsubscribeTargetUrl     String?
+  lastUnsubscribeAttemptAt DateTime?
+  reason                   String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -1925,17 +1932,39 @@ model PersonalVaultItem {
 }
 
 model OfflineBriefingCache {
-  id           String   @id @default(cuid())
-  workspaceId  String
-  ownerUserId  String
-  optInEnabled Boolean  @default(false)
-  briefingJson Json     @default("{}")
-  expiresAt    DateTime
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id               String   @id @default(cuid())
+  workspaceId      String
+  ownerUserId      String
+  optInEnabled     Boolean  @default(false)
+  briefingJson     Json     @default("{}")
+  spokenScript     String?
+  audioBase64      String?
+  audioMimeType    String?
+  audioSource      String?  // PROVIDER_TTS | SYNTHETIC_LOCAL_WAV | TEXT_ONLY
+  audioDurationSec Int?
+  expiresAt        DateTime
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   @@unique([workspaceId, ownerUserId])
   @@index([ownerUserId, expiresAt])
+}
+
+model CalendarOAuthState {
+  id                    String    @id @default(cuid())
+  stateHash             String    @unique
+  workspaceId           String
+  ownerUserId           String
+  provider              String    // GOOGLE_CALENDAR | MICROSOFT_CALENDAR
+  scopePreset           String    @default("READ_EVENTS")
+  ownershipScope        String    @default("PRIVATE_USER")
+  redirectUri           String
+  encryptedCodeVerifier String
+  expiresAt             DateTime
+  consumedAt            DateTime?
+  createdAt             DateTime  @default(now())
+
+  @@index([workspaceId, ownerUserId, expiresAt])
 }

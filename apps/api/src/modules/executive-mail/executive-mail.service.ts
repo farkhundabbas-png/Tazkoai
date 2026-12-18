@@ -6,14 +6,116 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, prisma } from '@tazko/database';
+import { validateSafeExternalUrlWithDns } from '@tazko/security';
 import { roundMoney } from '@tazko/shared';
 import crypto from 'node:crypto';
 
 export interface OutboundGuardrailWarning {
-  code: 'FORGOTTEN_ATTACHMENT' | 'REPLY_ALL_BLAST' | 'TONE_RISK';
+  code:
+    | 'FORGOTTEN_ATTACHMENT'
+    | 'REPLY_ALL_BLAST'
+    | 'RECIPIENT_MISMATCH_RISK'
+    | 'SENSITIVE_CONTENT_RISK'
+    | 'TONE_RISK';
   severity: 'WARN' | 'HIGH';
   title: string;
   detail: string;
+}
+
+type UnsubscribeFetchFn = typeof globalThis.fetch;
+let unsubscribeHttpFetch: UnsubscribeFetchFn = (...args) => globalThis.fetch(...args);
+
+export function setUnsubscribeHttpFetchForTests(fn: UnsubscribeFetchFn | null) {
+  unsubscribeHttpFetch = fn ?? ((...args) => globalThis.fetch(...args));
+}
+
+export function hasBlockingHighGuardrails(warnings: OutboundGuardrailWarning[]): boolean {
+  return warnings.some((w) => w.severity === 'HIGH');
+}
+
+/**
+ * Cryptographic binding hash for explicit scheduled-send approval integrity.
+ * Binds workspace, owner, sending account, channel, recipient, subject, exact body,
+ * draft version, scheduled timestamp, and expiry so ANY tamper invalidates dispatch.
+ */
+export function computeScheduledApprovalBinding(params: {
+  workspaceId: string;
+  userId: string;
+  accountId: string | null;
+  channel: string;
+  recipientAddress: string;
+  subject: string | null;
+  bodyPlain: string;
+  version: number;
+  scheduledForIso: string;
+  expiresAtIso: string;
+}): string {
+  const canonical = JSON.stringify({
+    w: params.workspaceId,
+    u: params.userId,
+    a: params.accountId ?? '',
+    c: params.channel.toUpperCase(),
+    r: params.recipientAddress.trim().toLowerCase(),
+    s: (params.subject ?? '').trim(),
+    b: params.bodyPlain,
+    v: params.version,
+    t: params.scheduledForIso,
+    e: params.expiresAtIso,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Generates a compact, valid 8kHz mono PCM WAV chime audio buffer (base64) for deterministic
+ * offline playback when no external TTS provider key is configured on the workspace.
+ * Explicitly labeled `SYNTHETIC_LOCAL_WAV` (never mislabeled as external `PROVIDER_TTS`).
+ */
+export function buildLocalOfflineChimeWavBase64(): { base64: string; mimeType: string; durationSec: number } {
+  const sampleRate = 8000;
+  const durationSec = 1;
+  const numSamples = sampleRate * durationSec;
+  const dataSize = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const freq = t < 0.4 ? 523.25 : 659.25;
+    const env = Math.sin((Math.PI * i) / numSamples);
+    const val = Math.round(Math.sin(2 * Math.PI * freq * t) * 7000 * env);
+    buf.writeInt16LE(val, 44 + i * 2);
+  }
+  return { base64: buf.toString('base64'), mimeType: 'audio/wav', durationSec };
+}
+
+/**
+ * Parses RFC 2369 / RFC 8058 `List-Unsubscribe` and `List-Unsubscribe-Post` headers.
+ */
+export function parseListUnsubscribeHeaders(
+  listUnsubscribe?: string | null,
+  listUnsubscribePost?: string | null,
+): { httpsUrl: string | null; mailto: string | null; oneClickSupported: boolean } {
+  const raw = (listUnsubscribe ?? '').trim();
+  if (!raw) return { httpsUrl: null, mailto: null, oneClickSupported: false };
+  const matches = Array.from(raw.matchAll(/<([^>]+)>/g)).map((m) => m[1]!.trim());
+  const candidates = matches.length > 0 ? matches : raw.split(',').map((s) => s.trim());
+  const httpsUrl = candidates.find((c) => /^https:\/\//i.test(c)) ?? null;
+  const mailto = candidates.find((c) => /^mailto:/i.test(c)) ?? null;
+  const oneClickSupported = Boolean(
+    httpsUrl && /list-unsubscribe\s*=\s*one-click/i.test(listUnsubscribePost ?? ''),
+  );
+  return { httpsUrl, mailto, oneClickSupported };
 }
 
 export interface InboundSecurityAlert {
@@ -76,7 +178,40 @@ export function evaluateOutboundEmailGuardrails(params: {
     });
   }
 
-  // 3. Tone Guard (aggressive wording or excessive ALL CAPS shouting)
+  // 3. Recipient Validation & External Domain Mismatch Guard
+  const invalidRecipients = allRecipients.filter((r) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
+  if (invalidRecipients.length > 0) {
+    warnings.push({
+      code: 'RECIPIENT_MISMATCH_RISK',
+      severity: 'HIGH',
+      title: 'Malformed Recipient Address',
+      detail: `Recipient address appears invalid: ${invalidRecipients.slice(0, 3).join(', ')}`,
+    });
+  } else if (domains.size >= 2 && /\b(internal\s+only|confidential|do\s+not\s+forward|strictly\s+private)\b/i.test(lower)) {
+    warnings.push({
+      code: 'RECIPIENT_MISMATCH_RISK',
+      severity: 'HIGH',
+      title: 'External Recipient on Confidential/Internal Email',
+      detail: `Email contains confidential/internal markers but is addressed across ${domains.size} distinct domains.`,
+    });
+  }
+
+  // 4. Sensitive Content / Credential / Financial Exposure Guard
+  const hasSecretLeak =
+    /\b(AIzaSy[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,})\b/.test(body) ||
+    /\b(password|passcode|otp\s+code|pin\s+code|cvv|secret\s+key)\s*[:=]\s*\S{4,}/i.test(body) ||
+    /\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b/.test(body) ||
+    /\b\d{5}-\d{7}-\d\b/.test(body);
+  if (hasSecretLeak) {
+    warnings.push({
+      code: 'SENSITIVE_CONTENT_RISK',
+      severity: 'HIGH',
+      title: 'Sensitive Credential / Identity Data Detected',
+      detail: 'Draft appears to contain an API key, password, card number, or CNIC/ID number. Confirm before sending externally.',
+    });
+  }
+
+  // 5. Tone Guard (aggressive wording or excessive ALL CAPS shouting)
   const aggressivePattern =
     /\b(ridiculous|unacceptable|incompetent|stupid|idiot|useless|pathetic|sue\s+you|worst\s+service|shut\s+up|nonsense|garbage|pagal|bewaqoof|bakwas|ghatiya)\b/i;
   const capsWords = body.match(/\b[A-Z]{5,}\b/g) ?? [];
@@ -524,13 +659,19 @@ export class ExecutiveMailService {
   async decideSenderGatekeeper(params: {
     workspaceId: string;
     userId: string;
+    role?: string;
     senderEmail: string;
     decision: 'APPROVED' | 'SCREENER_PENDING' | 'MUTED_NOISE' | 'BLOCKED' | 'UNSUBSCRIBED';
     reason?: string;
   }) {
     const email = params.senderEmail.trim().toLowerCase();
     const domain = email.split('@')[1] ?? 'unknown';
-    const unsubscribeMethod = params.decision === 'UNSUBSCRIBED' ? 'LOCAL_MUTE' : null;
+
+    // NEVER label a local gatekeeper mute as a successful external provider unsubscribe!
+    // External unsubscribe MUST go through `executeSafeUnsubscribe` with explicit confirmation & RFC 8058 verification.
+    const effectiveDecision = params.decision === 'UNSUBSCRIBED' ? 'MUTED_NOISE' : params.decision;
+    const unsubscribeMethod = effectiveDecision === 'MUTED_NOISE' ? 'LOCAL_MUTE' : null;
+    const unsubscribeStatus = effectiveDecision === 'MUTED_NOISE' ? 'LOCAL_MUTE_ONLY' : null;
 
     const rule = await prisma.senderGatekeeperRule.upsert({
       where: {
@@ -545,20 +686,22 @@ export class ExecutiveMailService {
         ownerUserId: params.userId,
         senderEmail: email,
         senderDomain: domain,
-        decision: params.decision,
+        decision: effectiveDecision,
         unsubscribeMethod,
+        unsubscribeStatus,
         reason: params.reason ?? null,
       },
       update: {
-        decision: params.decision,
+        decision: effectiveDecision,
         unsubscribeMethod,
+        unsubscribeStatus,
         reason: params.reason ?? null,
       },
     });
 
-    // If MUTED_NOISE / BLOCKED / UNSUBSCRIBED, archive matching threads belonging ONLY to this user's accessible accounts
-    if (['MUTED_NOISE', 'BLOCKED', 'UNSUBSCRIBED'].includes(params.decision)) {
-      const accountIds = await this.getAccessibleEmailAccountIds(params.workspaceId, params.userId, 'OWNER');
+    // If MUTED_NOISE / BLOCKED, archive matching threads belonging ONLY to this user's authorized accounts!
+    if (['MUTED_NOISE', 'BLOCKED'].includes(effectiveDecision)) {
+      const accountIds = await this.getAccessibleEmailAccountIds(params.workspaceId, params.userId, params.role);
       if (accountIds.length > 0) {
         const matching = await prisma.emailMessage.findMany({
           where: { workspaceId: params.workspaceId, accountId: { in: accountIds }, fromEmail: { equals: email, mode: 'insensitive' } },
@@ -574,7 +717,256 @@ export class ExecutiveMailService {
       }
     }
 
-    return { ok: true, rule };
+    return {
+      ok: true,
+      rule,
+      notice:
+        params.decision === 'UNSUBSCRIBED'
+          ? 'Applied LOCAL_MUTE_ONLY in TAZKO. Use the explicit Safe Unsubscribe action to execute RFC 8058 List-Unsubscribe.'
+          : undefined,
+    };
+  }
+
+  /**
+   * Safe, explicit, SSRF-protected RFC 8058 / RFC 2369 List-Unsubscribe execution.
+   * Strictly distinguishes:
+   * - PROVIDER_ACCEPTED: HTTPS One-Click POST validated via DNS SSRF guard and accepted (HTTP 2xx)
+   * - MAILTO_DRAFT_CREATED: mailto: unsubscribe queued as an explicit approval-required outbound email draft
+   * - UNSUPPORTED: sender provided no supported List-Unsubscribe header (local mute applied honestly)
+   * - FAILED: provider rejected or SSRF guard blocked the unsafe target URL
+   */
+  async executeSafeUnsubscribe(params: {
+    workspaceId: string;
+    userId: string;
+    role?: string;
+    senderEmail: string;
+    confirmUnsubscribe: boolean;
+  }) {
+    if (!params.confirmUnsubscribe) {
+      throw new BadRequestException('Explicit user confirmation (confirmUnsubscribe: true) is required before executing external unsubscribe');
+    }
+    const email = params.senderEmail.trim().toLowerCase();
+    const domain = email.split('@')[1] ?? 'unknown';
+    const accountIds = await this.getAccessibleEmailAccountIds(params.workspaceId, params.userId, params.role);
+    if (accountIds.length === 0) {
+      throw new NotFoundException('No authorized email accounts found for this user');
+    }
+
+    const latestMsg = await prisma.emailMessage.findFirst({
+      where: {
+        workspaceId: params.workspaceId,
+        accountId: { in: accountIds },
+        direction: 'INBOUND',
+        fromEmail: { equals: email, mode: 'insensitive' },
+      },
+      orderBy: { receivedAt: 'desc' },
+    });
+    if (!latestMsg) {
+      throw new NotFoundException(`No authorized inbound email from ${email} found`);
+    }
+
+    const parsed = parseListUnsubscribeHeaders(latestMsg.listUnsubscribeHeader, latestMsg.listUnsubscribePostHeader);
+    const now = new Date();
+
+    // Path A: RFC 8058 HTTPS One-Click POST (SSRF-validated via DNS resolution!)
+    if (parsed.httpsUrl && parsed.oneClickSupported) {
+      const safety = await validateSafeExternalUrlWithDns(parsed.httpsUrl);
+      if (!safety.safe) {
+        const rule = await prisma.senderGatekeeperRule.upsert({
+          where: { workspaceId_ownerUserId_senderEmail: { workspaceId: params.workspaceId, ownerUserId: params.userId, senderEmail: email } },
+          create: {
+            workspaceId: params.workspaceId,
+            ownerUserId: params.userId,
+            senderEmail: email,
+            senderDomain: domain,
+            decision: 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: 'FAILED',
+            unsubscribeTargetUrl: parsed.httpsUrl.slice(0, 300),
+            lastUnsubscribeAttemptAt: now,
+            reason: `Blocked by SSRF protection: ${safety.reason}`,
+          },
+          update: {
+            decision: 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: 'FAILED',
+            unsubscribeTargetUrl: parsed.httpsUrl.slice(0, 300),
+            lastUnsubscribeAttemptAt: now,
+            reason: `Blocked by SSRF protection: ${safety.reason}`,
+          },
+        });
+        throw new ForbiddenException(`Unsafe List-Unsubscribe URL blocked by SSRF guard: ${safety.reason} (rule ${rule.id} saved as FAILED)`);
+      }
+
+      try {
+        const resp = await unsubscribeHttpFetch(parsed.httpsUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'List-Unsubscribe=One-Click',
+          redirect: 'manual',
+        });
+        const accepted = resp.status >= 200 && resp.status < 300;
+        const rule = await prisma.senderGatekeeperRule.upsert({
+          where: { workspaceId_ownerUserId_senderEmail: { workspaceId: params.workspaceId, ownerUserId: params.userId, senderEmail: email } },
+          create: {
+            workspaceId: params.workspaceId,
+            ownerUserId: params.userId,
+            senderEmail: email,
+            senderDomain: domain,
+            decision: accepted ? 'UNSUBSCRIBED' : 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: accepted ? 'PROVIDER_ACCEPTED' : 'FAILED',
+            unsubscribeHttpStatus: resp.status,
+            unsubscribeTargetUrl: parsed.httpsUrl.slice(0, 300),
+            lastUnsubscribeAttemptAt: now,
+            reason: accepted ? `RFC 8058 one-click accepted (HTTP ${resp.status})` : `Provider returned HTTP ${resp.status}`,
+          },
+          update: {
+            decision: accepted ? 'UNSUBSCRIBED' : 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: accepted ? 'PROVIDER_ACCEPTED' : 'FAILED',
+            unsubscribeHttpStatus: resp.status,
+            unsubscribeTargetUrl: parsed.httpsUrl.slice(0, 300),
+            lastUnsubscribeAttemptAt: now,
+            reason: accepted ? `RFC 8058 one-click accepted (HTTP ${resp.status})` : `Provider returned HTTP ${resp.status}`,
+          },
+        });
+
+        await prisma.auditLog.create({
+          data: {
+            workspaceId: params.workspaceId,
+            userId: params.userId,
+            action: 'email.unsubscribe.rfc8058',
+            resource: 'SenderGatekeeperRule',
+            resourceId: rule.id,
+            details: { senderEmail: email, status: rule.unsubscribeStatus, httpStatus: resp.status },
+          },
+        });
+
+        return {
+          ok: accepted,
+          executionStatus: accepted ? ('PROVIDER_ACCEPTED' as const) : ('FAILED' as const),
+          httpStatus: resp.status,
+          rule,
+          notice: accepted
+            ? `Provider accepted RFC 8058 one-click unsubscribe (HTTP ${resp.status}).`
+            : `External unsubscribe failed (HTTP ${resp.status}); sender muted locally in TAZKO.`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error';
+        const rule = await prisma.senderGatekeeperRule.upsert({
+          where: { workspaceId_ownerUserId_senderEmail: { workspaceId: params.workspaceId, ownerUserId: params.userId, senderEmail: email } },
+          create: {
+            workspaceId: params.workspaceId,
+            ownerUserId: params.userId,
+            senderEmail: email,
+            senderDomain: domain,
+            decision: 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: 'FAILED',
+            unsubscribeTargetUrl: parsed.httpsUrl.slice(0, 300),
+            lastUnsubscribeAttemptAt: now,
+            reason: `Network failure: ${msg.slice(0, 140)}`,
+          },
+          update: {
+            decision: 'MUTED_NOISE',
+            unsubscribeMethod: 'LIST_UNSUBSCRIBE_HTTPS',
+            unsubscribeStatus: 'FAILED',
+            lastUnsubscribeAttemptAt: now,
+            reason: `Network failure: ${msg.slice(0, 140)}`,
+          },
+        });
+        return {
+          ok: false,
+          executionStatus: 'FAILED' as const,
+          rule,
+          notice: `External unsubscribe request failed (${msg}); local mute applied.`,
+        };
+      }
+    }
+
+    // Path B: mailto: List-Unsubscribe -> create explicit approval-required outbound email draft (NEVER auto-send!)
+    if (parsed.mailto) {
+      const mailtoRaw = parsed.mailto.replace(/^mailto:/i, '');
+      const [toAddr, queryStr] = mailtoRaw.split('?');
+      const qp = new URLSearchParams(queryStr ?? '');
+      const subject = qp.get('subject') || 'Unsubscribe';
+      const bodyPlain = qp.get('body') || `Please unsubscribe my email address from messages sent by ${email}.`;
+
+      const draftAction = await prisma.communicationActionItem.create({
+        data: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          accountId: latestMsg.accountId,
+          channel: 'EMAIL',
+          recipientName: `Unsubscribe (${domain})`,
+          recipientAddress: (toAddr || email).trim().toLowerCase(),
+          subject,
+          bodyPlain,
+          status: 'PENDING_REVIEW',
+          idempotencyKey: `${params.workspaceId}:unsub_${email}_${Date.now()}`,
+        },
+      });
+      const rule = await prisma.senderGatekeeperRule.upsert({
+        where: { workspaceId_ownerUserId_senderEmail: { workspaceId: params.workspaceId, ownerUserId: params.userId, senderEmail: email } },
+        create: {
+          workspaceId: params.workspaceId,
+          ownerUserId: params.userId,
+          senderEmail: email,
+          senderDomain: domain,
+          decision: 'MUTED_NOISE',
+          unsubscribeMethod: 'LIST_UNSUBSCRIBE_MAILTO',
+          unsubscribeStatus: 'MAILTO_DRAFT_CREATED',
+          unsubscribeTargetUrl: parsed.mailto.slice(0, 300),
+          lastUnsubscribeAttemptAt: now,
+          reason: `Unsubscribe email draft ${draftAction.id} awaiting explicit send approval`,
+        },
+        update: {
+          decision: 'MUTED_NOISE',
+          unsubscribeMethod: 'LIST_UNSUBSCRIBE_MAILTO',
+          unsubscribeStatus: 'MAILTO_DRAFT_CREATED',
+          unsubscribeTargetUrl: parsed.mailto.slice(0, 300),
+          lastUnsubscribeAttemptAt: now,
+          reason: `Unsubscribe email draft ${draftAction.id} awaiting explicit send approval`,
+        },
+      });
+      return {
+        ok: true,
+        executionStatus: 'MAILTO_DRAFT_CREATED' as const,
+        draftActionId: draftAction.id,
+        rule,
+        notice: 'Sender only supports mailto: unsubscribe. Created an approval-gated unsubscribe email draft in your Action Queue (not sent automatically) and muted locally.',
+      };
+    }
+
+    // Path C: No RFC 8058 / mailto header -> honest UNSUPPORTED + LOCAL_MUTE_ONLY (NEVER claims external unsubscribe!)
+    const rule = await prisma.senderGatekeeperRule.upsert({
+      where: { workspaceId_ownerUserId_senderEmail: { workspaceId: params.workspaceId, ownerUserId: params.userId, senderEmail: email } },
+      create: {
+        workspaceId: params.workspaceId,
+        ownerUserId: params.userId,
+        senderEmail: email,
+        senderDomain: domain,
+        decision: 'MUTED_NOISE',
+        unsubscribeMethod: 'LOCAL_MUTE',
+        unsubscribeStatus: 'UNSUPPORTED',
+        lastUnsubscribeAttemptAt: now,
+        reason: 'Sender provides no RFC 8058/2369 List-Unsubscribe header — muted locally in TAZKO only.',
+      },
+      update: {
+        decision: 'MUTED_NOISE',
+        unsubscribeMethod: 'LOCAL_MUTE',
+        unsubscribeStatus: 'UNSUPPORTED',
+        lastUnsubscribeAttemptAt: now,
+        reason: 'Sender provides no RFC 8058/2369 List-Unsubscribe header — muted locally in TAZKO only.',
+      },
+    });
+    return {
+      ok: false,
+      executionStatus: 'UNSUPPORTED' as const,
+      rule,
+      notice: 'Sender does not provide a supported RFC 8058/2369 List-Unsubscribe header. Muted locally in TAZKO only (not externally unsubscribed).',
+    };
   }
 
   // ============================================================================
@@ -772,7 +1164,7 @@ export class ExecutiveMailService {
   }
 
   // ============================================================================
-  // 8. Timezone-Aware Scheduled Sending (Approved + Version-Locked + Durable Worker)
+  // 8. Timezone-Aware Scheduled Sending (Strict Approval + Mandatory Version + Binding + Guardrails)
   // ============================================================================
   async scheduleCommunicationAction(params: {
     workspaceId: string;
@@ -780,39 +1172,121 @@ export class ExecutiveMailService {
     actionId: string;
     sendAtIso: string;
     timezone?: string;
-    expectedVersion?: number;
+    expectedVersion: number;
+    acknowledgeWarnings?: boolean;
   }) {
+    if (typeof params.expectedVersion !== 'number' || !Number.isInteger(params.expectedVersion) || params.expectedVersion < 1) {
+      throw new BadRequestException('expectedVersion is mandatory for version-bound scheduled sending');
+    }
+
     const action = await prisma.communicationActionItem.findFirst({
       where: { id: params.actionId, workspaceId: params.workspaceId, userId: params.userId },
     });
     if (!action) throw new NotFoundException('Communication action item not found');
-    if (!['APPROVED', 'PENDING_REVIEW'].includes(action.status)) {
-      throw new ConflictException(`Cannot schedule action in status ${action.status}`);
+
+    // STRICT AUTHORIZATION: ONLY explicitly APPROVED actions with valid approvedAt and no invalidation may be scheduled!
+    if (action.status !== 'APPROVED' || !action.approvedAt || action.approvalInvalidatedAt) {
+      throw new ForbiddenException(
+        `Action must be explicitly APPROVED before scheduling (current status: ${action.status}). PENDING_REVIEW actions are never auto-approved.`,
+      );
     }
-    if (typeof params.expectedVersion === 'number' && action.version !== params.expectedVersion) {
-      throw new ConflictException('Draft version changed — please review latest draft before scheduling');
+    if (action.version !== params.expectedVersion) {
+      throw new ConflictException(
+        `Draft version changed since approval (expected v${params.expectedVersion}, current v${action.version}) — please review and re-approve before scheduling`,
+      );
+    }
+    const now = new Date();
+    if (action.expiresAt && action.expiresAt.getTime() < now.getTime()) {
+      throw new ConflictException('Action approval has expired — please review and re-approve before scheduling');
     }
 
     const sendAtUtc = new Date(params.sendAtIso);
     if (Number.isNaN(sendAtUtc.getTime())) {
       throw new BadRequestException('Invalid scheduled sendAt timestamp');
     }
-    if (sendAtUtc.getTime() < Date.now() - 60_000) {
+    if (sendAtUtc.getTime() < now.getTime() - 5_000) {
       throw new BadRequestException('Scheduled time must be in the future');
     }
 
+    // Bind explicit expiry (existing expiresAt if still after sendAt, otherwise sendAt + 2h grace window)
+    if (action.expiresAt && sendAtUtc.getTime() > action.expiresAt.getTime()) {
+      throw new ConflictException('Scheduled send time exceeds the approval expiration window');
+    }
+    const boundExpiresAt = action.expiresAt ?? new Date(sendAtUtc.getTime() + 2 * 60 * 60 * 1000);
+
+    // Pre-send email guardrails enforcement (blocks unacknowledged HIGH risks!)
+    const isEmail = ['EMAIL', 'GMAIL', 'OUTLOOK', 'IMAP_SMTP'].includes(action.channel.toUpperCase());
+    let guardrailWarnings: OutboundGuardrailWarning[] = [];
+    if (isEmail) {
+      const attachmentCount = Array.isArray(action.attachmentsJson) ? action.attachmentsJson.length : 0;
+      guardrailWarnings = evaluateOutboundEmailGuardrails({
+        mode: 'NEW',
+        subject: action.subject ?? undefined,
+        bodyPlain: action.bodyPlain,
+        to: action.recipientAddress.split(',').map((s) => s.trim()).filter(Boolean),
+        attachmentCount,
+      });
+      if (hasBlockingHighGuardrails(guardrailWarnings) && !params.acknowledgeWarnings) {
+        throw new ConflictException({
+          code: 'PRE_SEND_GUARDRAIL_BLOCK',
+          message: 'Scheduled email blocked by high-severity pre-send safeguards. Review warnings or explicitly acknowledge them.',
+          warnings: guardrailWarnings,
+        });
+      }
+    }
+
     const tz = params.timezone || 'Asia/Karachi';
+    const scheduledForIso = sendAtUtc.toISOString();
+    const expiresAtIso = boundExpiresAt.toISOString();
+    const approvalBindingHash = computeScheduledApprovalBinding({
+      workspaceId: params.workspaceId,
+      userId: params.userId,
+      accountId: action.accountId,
+      channel: action.channel,
+      recipientAddress: action.recipientAddress,
+      subject: action.subject,
+      bodyPlain: action.bodyPlain,
+      version: action.version,
+      scheduledForIso,
+      expiresAtIso,
+    });
+
     const idempotencyKey = `${params.workspaceId}:sched_${action.id}_v${action.version}_${sendAtUtc.getTime()}`;
 
     const [updatedAction, job] = await prisma.$transaction(async (tx) => {
-      const updated = await tx.communicationActionItem.update({
-        where: { id: action.id },
+      // Atomic state transition — prevents concurrent edits/cancellations/re-scheduling!
+      const transitioned = await tx.communicationActionItem.updateMany({
+        where: {
+          id: action.id,
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          status: 'APPROVED',
+          version: params.expectedVersion,
+          approvedAt: { not: null },
+          approvalInvalidatedAt: null,
+        },
         data: {
           status: 'SCHEDULED',
-          approvedAt: action.approvedAt ?? new Date(),
           scheduledFor: sendAtUtc,
+          expiresAt: boundExpiresAt,
+          providerResultJson: {
+            ...((action.providerResultJson as Record<string, unknown> | null) ?? {}),
+            scheduledApprovalBinding: {
+              hash: approvalBindingHash,
+              version: action.version,
+              scheduledForIso,
+              expiresAtIso,
+              timezone: tz,
+              acknowledgedWarnings: Boolean(params.acknowledgeWarnings),
+              boundAt: now.toISOString(),
+            },
+          } as Prisma.InputJsonValue,
         },
       });
+      if (transitioned.count !== 1) {
+        throw new ConflictException('Action state or version changed concurrently — scheduling aborted');
+      }
+      const updated = await tx.communicationActionItem.findUniqueOrThrow({ where: { id: action.id } });
       const bgJob = await tx.backgroundJob.upsert({
         where: { idempotencyKey },
         create: {
@@ -823,12 +1297,35 @@ export class ExecutiveMailService {
           payload: {
             actionId: action.id,
             expectedVersion: action.version,
+            approvalBindingHash,
+            acknowledgedWarnings: Boolean(params.acknowledgeWarnings),
             timezone: tz,
             userId: params.userId,
           } as Prisma.InputJsonValue,
           runAfter: sendAtUtc,
         },
-        update: { runAfter: sendAtUtc, status: 'QUEUED' },
+        update: {
+          runAfter: sendAtUtc,
+          status: 'QUEUED',
+          payload: {
+            actionId: action.id,
+            expectedVersion: action.version,
+            approvalBindingHash,
+            acknowledgedWarnings: Boolean(params.acknowledgeWarnings),
+            timezone: tz,
+            userId: params.userId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      await tx.auditLog.create({
+        data: {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          action: 'communication.action.scheduled',
+          resource: 'CommunicationActionItem',
+          resourceId: action.id,
+          details: { version: action.version, scheduledForIso, timezone: tz, approvalBindingHash },
+        },
       });
       return [updated, bgJob];
     });
@@ -837,30 +1334,49 @@ export class ExecutiveMailService {
       ok: true,
       action: updatedAction,
       jobId: job.id,
-      scheduledForUtc: sendAtUtc.toISOString(),
+      scheduledForUtc: scheduledForIso,
+      expiresAtUtc: expiresAtIso,
+      approvalBindingHash,
+      guardrailWarnings,
       timezone: tz,
     };
   }
 
   // ============================================================================
-  // 9. Private Offline Briefing Cache (Opt-In, Expiry, Auto-Wipe on Logout/Switch)
+  // 9. Private Offline Voice Briefing Cache (Opt-In, Audio Payload, Expiry, Auto-Wipe)
   // ============================================================================
   async getOfflineBriefingCache(workspaceId: string, userId: string) {
     const row = await prisma.offlineBriefingCache.findUnique({
       where: { workspaceId_ownerUserId: { workspaceId, ownerUserId: userId } },
     });
     if (!row) {
-      return { optInEnabled: false, cached: false, expired: false, briefing: null, expiresAt: null };
+      return { optInEnabled: false, cached: false, expired: false, briefing: null, audio: null, expiresAt: null };
     }
     const expired = row.expiresAt.getTime() < Date.now();
     if (expired || !row.optInEnabled) {
-      return { optInEnabled: row.optInEnabled, cached: false, expired, briefing: null, expiresAt: row.expiresAt.toISOString() };
+      if (expired) {
+        await prisma.offlineBriefingCache.deleteMany({
+          where: { workspaceId, ownerUserId: userId },
+        });
+      }
+      return { optInEnabled: false, cached: false, expired, briefing: null, audio: null, expiresAt: row.expiresAt.toISOString() };
     }
     return {
       optInEnabled: true,
       cached: true,
       expired: false,
+      ownerUserId: row.ownerUserId,
+      workspaceId: row.workspaceId,
       briefing: row.briefingJson,
+      spokenScript: row.spokenScript ?? null,
+      audio: row.audioBase64
+        ? {
+            base64: row.audioBase64,
+            mimeType: row.audioMimeType ?? 'audio/wav',
+            source: row.audioSource ?? 'SYNTHETIC_LOCAL_WAV',
+            durationSec: row.audioDurationSec ?? 1,
+          }
+        : null,
       expiresAt: row.expiresAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     };
@@ -877,7 +1393,7 @@ export class ExecutiveMailService {
       await prisma.offlineBriefingCache.deleteMany({
         where: { workspaceId: params.workspaceId, ownerUserId: params.userId },
       });
-      return { optInEnabled: false, cached: false, wiped: true };
+      return { optInEnabled: false, cached: false, wiped: true, audio: null };
     }
 
     const ttlMs = Math.max(15, Math.min(24 * 60, params.ttlMinutes ?? 240)) * 60 * 1000;
@@ -888,7 +1404,28 @@ export class ExecutiveMailService {
       this.extractAndListVaultItems(params.workspaceId, params.userId, params.role),
     ]);
 
+    const spokenScript = [
+      `TAZKO private executive briefing generated for your authorized inbox.`,
+      waitingOn.overdueCount > 0
+        ? `You are waiting on ${waitingOn.overdueCount} overdue email ${waitingOn.overdueCount === 1 ? 'reply' : 'replies'}.`
+        : `No overdue email replies right now.`,
+      security.alerts.length > 0
+        ? `Security shield flagged ${security.alerts.length} suspicious ${security.alerts.length === 1 ? 'email' : 'emails'} for your review.`
+        : `No inbound security threats detected.`,
+      vault.count > 0
+        ? `Your personal vault tracks ${vault.count} travel, booking, or billing ${vault.count === 1 ? 'item' : 'items'}.`
+        : `Your personal vault has no upcoming items.`,
+    ].join(' ');
+
+    const chime = buildLocalOfflineChimeWavBase64();
+    const audioBase64 = chime.base64;
+    const audioMimeType = chime.mimeType;
+    const audioSource = 'SYNTHETIC_LOCAL_WAV';
+    const audioDurationSec = chime.durationSec;
+
     const snapshot = {
+      ownerUserId: params.userId,
+      workspaceId: params.workspaceId,
       generatedAt: new Date().toISOString(),
       expiresAt: expiresAt.toISOString(),
       waitingOnCount: waitingOn.itemsCount,
@@ -907,11 +1444,21 @@ export class ExecutiveMailService {
         ownerUserId: params.userId,
         optInEnabled: true,
         briefingJson: snapshot as unknown as Prisma.InputJsonValue,
+        spokenScript,
+        audioBase64,
+        audioMimeType,
+        audioSource,
+        audioDurationSec,
         expiresAt,
       },
       update: {
         optInEnabled: true,
         briefingJson: snapshot as unknown as Prisma.InputJsonValue,
+        spokenScript,
+        audioBase64,
+        audioMimeType,
+        audioSource,
+        audioDurationSec,
         expiresAt,
       },
     });
@@ -919,8 +1466,17 @@ export class ExecutiveMailService {
     return {
       optInEnabled: true,
       cached: true,
+      ownerUserId: params.userId,
+      workspaceId: params.workspaceId,
       expiresAt: row.expiresAt.toISOString(),
       briefing: snapshot,
+      spokenScript,
+      audio: {
+        base64: audioBase64,
+        mimeType: audioMimeType,
+        source: audioSource,
+        durationSec: audioDurationSec,
+      },
     };
   }
 

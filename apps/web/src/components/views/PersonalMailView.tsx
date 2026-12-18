@@ -1,10 +1,11 @@
 'use client';
 
 import { apiFetch } from '@/lib/api';
-import { useUiStore, type WorkspaceSummary } from '@/lib/store';
+import { useUiStore, wipeAllOfflineBriefingClientCaches, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AiSettingsView } from './AiSettingsView';
+import { SmartEmailAndDnaView } from './SmartEmailAndDnaView';
 
 export type PersonalMailTab = 'talk' | 'inbox' | 'calendar' | 'dna';
 
@@ -98,14 +99,59 @@ export function PersonalMailView({
   activeTab,
   onOpenVoice,
   embeddedInPro = false,
+  currentUserId = 'anon',
 }: {
   workspace: WorkspaceSummary;
   activeTab: PersonalMailTab;
   onOpenVoice: () => void;
   embeddedInPro?: boolean;
+  currentUserId?: string;
 }) {
   const { showToast, language } = useUiStore();
   const qc = useQueryClient();
+
+  const [inboxSection, setInboxSection] = useState<'executive' | 'full_mailbox'>('executive');
+  const [localOfflineAudio, setLocalOfflineAudio] = useState<{
+    base64: string;
+    mimeType: string;
+    source: string;
+    spokenScript?: string;
+    expiresAt: string;
+  } | null>(null);
+  const offlineStorageKey = `tazko_offline_briefing_v2:${currentUserId}:${workspace.id}`;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(offlineStorageKey);
+      if (!raw) {
+        setLocalOfflineAudio(null);
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        ownerUserId?: string;
+        workspaceId?: string;
+        expiresAt?: string;
+        spokenScript?: string;
+        audio?: { base64: string; mimeType: string; source: string } | null;
+      };
+      const expired = !parsed.expiresAt || new Date(parsed.expiresAt).getTime() < Date.now();
+      if (expired || parsed.ownerUserId !== currentUserId || parsed.workspaceId !== workspace.id) {
+        window.localStorage.removeItem(offlineStorageKey);
+        setLocalOfflineAudio(null);
+        return;
+      }
+      if (parsed.audio?.base64 && parsed.expiresAt) {
+        setLocalOfflineAudio({
+          ...parsed.audio,
+          spokenScript: parsed.spokenScript,
+          expiresAt: parsed.expiresAt,
+        });
+      }
+    } catch {
+      setLocalOfflineAudio(null);
+    }
+  }, [offlineStorageKey, currentUserId, workspace.id]);
 
   // Local interactive states
   const [calRange, setCalRange] = useState<'today' | 'tomorrow' | '7d'>('today');
@@ -250,7 +296,14 @@ export function PersonalMailView({
   const { data: offlineCache } = useQuery({
     queryKey: ['exec-offline-cache', workspace.id],
     queryFn: () =>
-      apiFetch<{ optInEnabled: boolean; cached: boolean; expired: boolean; expiresAt: string | null }>(
+      apiFetch<{
+        optInEnabled: boolean;
+        cached: boolean;
+        expired: boolean;
+        expiresAt: string | null;
+        spokenScript?: string | null;
+        audio?: { base64: string; mimeType: string; source: string; durationSec: number } | null;
+      }>(
         `/api/v1/workspaces/${workspace.id}/executive-mail/offline-cache`,
         { workspaceId: workspace.id },
       ),
@@ -285,24 +338,77 @@ export function PersonalMailView({
 
   async function toggleOfflineCache(optInEnabled: boolean) {
     try {
-      const res = await apiFetch<{ optInEnabled: boolean; cached: boolean; briefing?: unknown; expiresAt?: string }>(
+      const res = await apiFetch<{
+        optInEnabled: boolean;
+        cached: boolean;
+        ownerUserId?: string;
+        briefing?: unknown;
+        spokenScript?: string;
+        audio?: { base64: string; mimeType: string; source: string; durationSec: number } | null;
+        expiresAt?: string;
+      }>(
         `/api/v1/workspaces/${workspace.id}/executive-mail/offline-cache`,
         { method: 'POST', workspaceId: workspace.id, body: { optInEnabled, ttlMinutes: 240 } },
       );
       if (typeof window !== 'undefined') {
-        if (optInEnabled && res.briefing) {
+        wipeAllOfflineBriefingClientCaches();
+        if (optInEnabled && res.briefing && res.expiresAt) {
           window.localStorage.setItem(
-            'tazko_offline_briefing_v1',
-            JSON.stringify({ workspaceId: workspace.id, expiresAt: res.expiresAt, briefing: res.briefing }),
+            offlineStorageKey,
+            JSON.stringify({
+              ownerUserId: res.ownerUserId ?? currentUserId,
+              workspaceId: workspace.id,
+              expiresAt: res.expiresAt,
+              briefing: res.briefing,
+              spokenScript: res.spokenScript,
+              audio: res.audio ?? null,
+            }),
           );
+          if (res.audio?.base64) {
+            setLocalOfflineAudio({
+              base64: res.audio.base64,
+              mimeType: res.audio.mimeType,
+              source: res.audio.source,
+              spokenScript: res.spokenScript,
+              expiresAt: res.expiresAt,
+            });
+          }
         } else {
-          window.localStorage.removeItem('tazko_offline_briefing_v1');
+          setLocalOfflineAudio(null);
         }
       }
       void qc.invalidateQueries({ queryKey: ['exec-offline-cache', workspace.id] });
-      showToast(optInEnabled ? 'Private offline briefing cached (auto-expires in 4h & wipes on logout).' : 'Offline briefing cache wiped.');
+      showToast(optInEnabled ? 'Private offline voice briefing cached (4h expiry, account-scoped, wipes on logout).' : 'Offline briefing cache wiped.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to update offline cache');
+    }
+  }
+
+  async function syncCalendar(accountId: string) {
+    try {
+      const res = await apiFetch<{ ok: boolean; mode: string; syncedCount: number; notice?: string; error?: string }>(
+        `/api/v1/workspaces/${workspace.id}/calendar/accounts/${accountId}/sync`,
+        { method: 'POST', workspaceId: workspace.id },
+      );
+      void qc.invalidateQueries({ queryKey: ['exec-calendar-schedule', workspace.id] });
+      void qc.invalidateQueries({ queryKey: ['exec-calendar-avail', workspace.id] });
+      showToast(res.notice ?? (res.ok ? `Synced ${res.syncedCount} events (${res.mode}).` : res.error ?? 'Calendar sync failed'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Calendar sync failed');
+    }
+  }
+
+  async function executeSafeUnsubscribe(senderEmail: string) {
+    try {
+      const res = await apiFetch<{ ok: boolean; executionStatus: string; notice: string }>(
+        `/api/v1/workspaces/${workspace.id}/executive-mail/screener/unsubscribe`,
+        { method: 'POST', workspaceId: workspace.id, body: { senderEmail, confirmUnsubscribe: true } },
+      );
+      void qc.invalidateQueries({ queryKey: ['exec-screener', workspace.id] });
+      void qc.invalidateQueries({ queryKey: ['exec-email-threads', workspace.id] });
+      showToast(`[${res.executionStatus}] ${res.notice}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Safe unsubscribe failed');
     }
   }
 
@@ -599,16 +705,67 @@ export function PersonalMailView({
                   Expires: {new Date(offlineCache.expiresAt).toLocaleString()}
                 </div>
               )}
+              {(() => {
+                const activeAudio = offlineCache?.audio ?? localOfflineAudio;
+                const script = offlineCache?.spokenScript ?? localOfflineAudio?.spokenScript;
+                if (!activeAudio?.base64) return null;
+                return (
+                  <div data-testid="offline-audio-player-box" className="p-2.5 rounded-xl border space-y-1.5" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
+                    <div className="flex items-center justify-between text-[10px] font-bold">
+                      <span>🔊 Cached Private Offline Audio</span>
+                      <span className="font-mono px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">{activeAudio.source}</span>
+                    </div>
+                    <audio
+                      data-testid="offline-briefing-audio"
+                      controls
+                      className="w-full h-8"
+                      src={`data:${activeAudio.mimeType};base64,${activeAudio.base64}`}
+                    />
+                    {script && <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>{script}</p>}
+                  </div>
+                );
+              })()}
             </section>
           </div>
         </>
       )}
 
       {/* ===================================================================== */}
-      {/* TAB 2: SMART INBOX (3-Line Summary, X-Ray, Guardrails, Screener)       */}
+      {/* TAB 2: SMART INBOX (Full Mailbox + Executive Triage, X-Ray, Screener)  */}
       {/* ===================================================================== */}
       {activeTab === 'inbox' && (
         <div className="space-y-4">
+          {!embeddedInPro && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="mail-inbox-mode-executive"
+                onClick={() => setInboxSection('executive')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+                  inboxSection === 'executive' ? 'bg-violet-600 text-white border-violet-600' : ''
+                }`}
+                style={inboxSection === 'executive' ? undefined : { background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+              >
+                ✨ Executive Triage, X-Ray &amp; Guardrails
+              </button>
+              <button
+                type="button"
+                data-testid="mail-inbox-mode-mailbox"
+                onClick={() => setInboxSection('full_mailbox')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+                  inboxSection === 'full_mailbox' ? 'bg-indigo-600 text-white border-indigo-600' : ''
+                }`}
+                style={inboxSection === 'full_mailbox' ? undefined : { background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+              >
+                📬 Full Mailbox, Threads, Compose &amp; Accounts
+              </button>
+            </div>
+          )}
+
+          {!embeddedInPro && inboxSection === 'full_mailbox' ? (
+            <SmartEmailAndDnaView workspace={workspace} onOpenVoice={onOpenVoice} hideExecutiveTabs />
+          ) : (
+            <>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Priority Threads + 3-Line Executive Summary */}
             <section className="tazko-card p-4 space-y-3">
@@ -762,7 +919,8 @@ export function PersonalMailView({
                       <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>{s.latestSubject}</div>
                       <div className="flex flex-wrap gap-1.5">
                         <button type="button" onClick={() => void decideSender(s.senderEmail, 'APPROVED')} className="px-2 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px]">✓ Allow</button>
-                        <button type="button" onClick={() => void decideSender(s.senderEmail, 'UNSUBSCRIBED')} className="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 font-bold text-[11px]">🔕 Unsubscribe / Mute</button>
+                        <button type="button" onClick={() => void decideSender(s.senderEmail, 'MUTED_NOISE')} className="px-2 py-1 rounded-lg bg-slate-200 text-slate-900 font-bold text-[11px]">🔇 Mute Locally</button>
+                        <button type="button" onClick={() => void executeSafeUnsubscribe(s.senderEmail)} className="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 font-bold text-[11px]">🚫 Safe Unsubscribe (RFC 8058)</button>
                         <button type="button" onClick={() => void decideSender(s.senderEmail, 'BLOCKED')} className="px-2 py-1 rounded-lg bg-rose-100 text-rose-800 font-bold text-[11px]">✕ Block</button>
                       </div>
                     </div>
@@ -771,6 +929,8 @@ export function PersonalMailView({
               )}
             </section>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -835,6 +995,13 @@ export function PersonalMailView({
                     <span className="font-bold">{c.displayName}</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">{c.status}</span>
                     {c.isPrivate && <span className="text-[10px] font-bold text-emerald-700">🔒 Private</span>}
+                    <button
+                      type="button"
+                      onClick={() => void syncCalendar(c.id)}
+                      className="px-2 py-0.5 rounded-lg border text-[10px] font-bold hover:bg-black/5"
+                    >
+                      🔄 Sync
+                    </button>
                   </div>
                 ))}
               </div>

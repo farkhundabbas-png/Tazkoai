@@ -866,12 +866,42 @@ export class VoiceOrchestratorService {
             where: { id: boundDraft.id },
             data: { status: 'APPROVED', approvedAt: new Date() },
           });
-          const execRes = await this.commIntel.executeActionItem({
-            workspaceId: params.workspaceId,
-            userId: params.userId,
-            actionId: boundDraft.id,
-            expectedVersion: boundDraft.version,
-          });
+          let execRes: Awaited<ReturnType<CommunicationIntelligenceService['executeActionItem']>> | null = null;
+          let guardrailErrorMsg: string | null = null;
+          try {
+            execRes = await this.commIntel.executeActionItem({
+              workspaceId: params.workspaceId,
+              userId: params.userId,
+              actionId: boundDraft.id,
+              expectedVersion: boundDraft.version,
+            });
+          } catch (err) {
+            const resp = (err as { getResponse?: () => unknown })?.getResponse?.() as { code?: string; warnings?: Array<{ title: string }> } | undefined;
+            if (resp?.code === 'PRE_SEND_GUARDRAIL_BLOCK') {
+              await prisma.communicationActionItem.update({
+                where: { id: boundDraft.id },
+                data: { status: 'PENDING_REVIEW', approvedAt: null, errorMessage: 'Paused by pre-send safety guardrails' },
+              });
+              const warnTitles = (resp.warnings ?? []).map((w) => w.title).join(', ');
+              guardrailErrorMsg = shouldReplyEnglish
+                ? `Hold on — I paused sending this email for your safety (${warnTitles}). Please review and confirm visually in Smart Inbox.`
+                : `Rukiye — safety check ne yeh email rok di hai (${warnTitles}). Smart Inbox mein review karke confirm karein.`;
+            } else {
+              throw err;
+            }
+          }
+          if (!execRes || guardrailErrorMsg) {
+            toolsExecuted.push({
+              toolName: 'execute_scoped_voice_approval',
+              kind: 'PROPOSED_ACTION',
+              ok: false,
+              error: guardrailErrorMsg ?? 'Blocked by pre-send guardrails',
+            });
+            spokenResponse = guardrailErrorMsg ?? 'Email paused by pre-send guardrails.';
+            displayResponse = spokenResponse;
+            pendingActionId = boundDraft.id;
+            nextMemory.awaitingConfirmationActionId = null;
+          } else {
           toolsExecuted.push({
             toolName: 'execute_scoped_voice_approval',
             kind: 'PROPOSED_ACTION',
@@ -949,6 +979,7 @@ export class VoiceOrchestratorService {
           responseProvider = 'tazko';
           responseModel = 'scoped-voice-approval';
           responseMode = 'live';
+          }
         }
       }
     } else {

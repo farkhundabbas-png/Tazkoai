@@ -150,14 +150,17 @@ const PRIORITY_COLORS: Record<string, string> = {
 export function SmartEmailAndDnaView({
   workspace,
   onOpenVoice,
+  hideExecutiveTabs = false,
 }: {
   workspace: WorkspaceSummary;
   onOpenVoice?: () => void;
+  hideExecutiveTabs?: boolean;
 }) {
   const { showToast } = useUiStore();
   const qc = useQueryClient();
 
   const [activeTab, setActiveTab] = useState<'inbox' | 'composer' | 'accounts' | 'dna' | 'queue' | 'executive' | 'calendar' | 'vault'>('inbox');
+  const [pendingGuardrailWarnings, setPendingGuardrailWarnings] = useState<Array<{ code: string; severity: string; title: string; detail: string }>>([]);
   const [filterAccountId, setFilterAccountId] = useState<string>('');
   const [filterPriority, setFilterPriority] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -258,9 +261,18 @@ export function SmartEmailAndDnaView({
       }),
   });
 
+  const { data: securityAlertsData } = useQuery({
+    queryKey: ['exec-security-alerts', workspace.id],
+    queryFn: () =>
+      apiFetch<{
+        alerts: Array<{ threadId: string; alertType: string; severity: string; explanation: string }>;
+      }>(`/api/v1/workspaces/${workspace.id}/executive-mail/security-alerts`, { workspaceId: workspace.id }),
+  });
+
   const accounts = accountsData?.accounts ?? [];
   const threads = threadsData?.threads ?? [];
   const selectedThread = threadDetailData?.thread ?? null;
+  const selectedThreadAlerts = (securityAlertsData?.alerts ?? []).filter((a) => a.threadId === selectedThread?.id);
   const dnaProfiles = dnaData?.profiles ?? [];
   const recipients = recipientsData?.recipients ?? [];
   const actionQueue = actionsData?.items ?? [];
@@ -310,7 +322,7 @@ export function SmartEmailAndDnaView({
     }
   }
 
-  async function handleSaveOrSendEmail(mode: 'NEW' | 'DRAFT') {
+  async function handleSaveOrSendEmail(mode: 'NEW' | 'DRAFT', acknowledgeWarnings = false) {
     if (compChannel === 'NOTE') {
       showToast('Internal Note kept private inside workspace — never delivered externally.');
       return;
@@ -325,6 +337,7 @@ export function SmartEmailAndDnaView({
       return;
     }
     setCompBusy(true);
+    setPendingGuardrailWarnings([]);
     try {
       const res = await apiFetch<{ ok: boolean; deliveryStatus?: string; status?: string; error?: string }>(
         `/api/v1/workspaces/${workspace.id}/email/compose`,
@@ -340,6 +353,7 @@ export function SmartEmailAndDnaView({
             subject: compSubject.trim() || '(No Subject)',
             bodyPlain: compBody,
             appendSignature: true,
+            acknowledgeWarnings,
           }),
         },
       );
@@ -352,9 +366,50 @@ export function SmartEmailAndDnaView({
           : res.error ?? `Saved as draft (${res.deliveryStatus ?? 'UNCONFIGURED'})`,
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Compose failed');
+      const msg = err instanceof Error ? err.message : 'Compose failed';
+      if (msg.toLowerCase().includes('pre-send safeguards') || msg.toLowerCase().includes('guardrail')) {
+        const gRes = await apiFetch<{ warnings: Array<{ code: string; severity: string; title: string; detail: string }> }>(
+          `/api/v1/workspaces/${workspace.id}/executive-mail/outbound-guardrails`,
+          {
+            method: 'POST',
+            workspaceId: workspace.id,
+            body: JSON.stringify({
+              mode,
+              subject: compSubject.trim() || undefined,
+              bodyPlain: compBody,
+              to: compTo.split(',').map((s) => s.trim()).filter(Boolean),
+              cc: compCc.split(',').map((s) => s.trim()).filter(Boolean),
+              bcc: compBcc.split(',').map((s) => s.trim()).filter(Boolean),
+              attachmentCount: 0,
+            }),
+          },
+        ).catch(() => ({ warnings: [] }));
+        setPendingGuardrailWarnings(gRes.warnings);
+      }
+      showToast(msg);
     } finally {
       setCompBusy(false);
+    }
+  }
+
+  async function updateThreadFlags(threadId: string, patch: { isArchived?: boolean; isRead?: boolean }) {
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/email/threads/${threadId}/priority`, {
+        method: 'PATCH',
+        workspaceId: workspace.id,
+        body: JSON.stringify(patch),
+      });
+      qc.invalidateQueries({ queryKey: ['email-threads', workspace.id] });
+      qc.invalidateQueries({ queryKey: ['email-thread-detail', workspace.id, threadId] });
+      showToast(
+        patch.isArchived
+          ? 'Thread archived cleanly.'
+          : patch.isRead === false
+            ? 'Thread marked unread.'
+            : 'Thread marked read.',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update thread');
     }
   }
 
@@ -487,16 +542,26 @@ export function SmartEmailAndDnaView({
         </div>
         <div className="flex flex-wrap gap-1.5">
           {(
-            [
-              ['inbox', `📬 Email Threads (${threads.length})`],
-              ['composer', '✍️ Smart Composer'],
-              ['accounts', `🔐 Accounts (${accounts.length})`],
-              ['dna', `🧬 Communication DNA (${dnaProfiles.length})`],
-              ['queue', `⚡ Action Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
-              ['executive', '🎙️ Executive Brief & Guardrails'],
-              ['calendar', '📅 Calendar & Slots'],
-              ['vault', '🧳 Vault & Screener'],
-            ] as const
+            (
+              hideExecutiveTabs
+                ? ([
+                    ['inbox', `📬 Email Threads (${threads.length})`],
+                    ['composer', '✍️ Compose & Reply'],
+                    ['accounts', `🔐 Mailboxes (${accounts.length})`],
+                    ['dna', `🧬 DNA (${dnaProfiles.length})`],
+                    ['queue', `⚡ Action Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
+                  ] as const)
+                : ([
+                    ['inbox', `📬 Email Threads (${threads.length})`],
+                    ['composer', '✍️ Smart Composer'],
+                    ['accounts', `🔐 Accounts (${accounts.length})`],
+                    ['dna', `🧬 Communication DNA (${dnaProfiles.length})`],
+                    ['queue', `⚡ Action Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
+                    ['executive', '🎙️ Executive Brief & Guardrails'],
+                    ['calendar', '📅 Calendar & Slots'],
+                    ['vault', '🧳 Vault & Screener'],
+                  ] as const)
+            )
           ).map(([id, label]) => (
             <button
               key={id}
@@ -633,8 +698,50 @@ export function SmartEmailAndDnaView({
                     >
                       ↩️ AI Reply
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompChannel('EMAIL');
+                        setCompAccountId(selectedThread.account.id);
+                        setCompSubject(`Fwd: ${selectedThread.subject}`);
+                        setCompBody(`\n\n--- Forwarded Message ---\n${selectedThread.messages[selectedThread.messages.length - 1]?.latestVisibleText ?? ''}`);
+                        setActiveTab('composer');
+                      }}
+                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
+                    >
+                      ↪️ Forward
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updateThreadFlags(selectedThread.id, { isRead: false })}
+                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
+                    >
+                      📩 Unread
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updateThreadFlags(selectedThread.id, { isArchived: true })}
+                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
+                    >
+                      📦 Archive
+                    </button>
                   </div>
                 </div>
+
+                {/* Contextual Security Alert Banner inside Thread View */}
+                {selectedThreadAlerts.length > 0 && (
+                  <div
+                    data-testid="contextual-thread-security-alert"
+                    className="p-3 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-950 text-xs space-y-1"
+                  >
+                    <div className="font-extrabold">🚨 Contextual Email Security Warning</div>
+                    {selectedThreadAlerts.map((a, idx) => (
+                      <div key={idx}>
+                        <strong>{a.alertType.replace(/_/g, ' ')}:</strong> {a.explanation}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {/* Thread Intelligence Summary */}
                 <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 text-xs space-y-1">
@@ -836,6 +943,38 @@ export function SmartEmailAndDnaView({
             onChange={(e) => setCompBody(e.target.value)}
             placeholder={compChannel === 'EMAIL' ? 'Write or AI-generate your structured professional email...' : `Write or AI-generate your concise ${compChannel} message...`}
           />
+
+          {pendingGuardrailWarnings.length > 0 && (
+            <div
+              data-testid="composer-presend-guardrail-alert"
+              className="p-3 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-950 text-xs space-y-2"
+            >
+              <div className="font-extrabold">🛡️ Pre-Send Safeguard Blocked Sending — Review Warnings:</div>
+              {pendingGuardrailWarnings.map((w, idx) => (
+                <div key={idx} className="p-2 rounded-lg bg-white border border-rose-200">
+                  <strong>[{w.severity}] {w.title}:</strong> {w.detail}
+                </div>
+              ))}
+              <div className="flex flex-wrap gap-2 justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingGuardrailWarnings([])}
+                  className="px-3 py-1 rounded-lg border border-rose-300 bg-white font-bold text-rose-900"
+                >
+                  Edit Draft
+                </button>
+                <button
+                  type="button"
+                  data-testid="composer-acknowledge-send-btn"
+                  disabled={compBusy}
+                  onClick={() => handleSaveOrSendEmail('NEW', true)}
+                  className="px-3 py-1 rounded-lg bg-rose-600 text-white font-bold"
+                >
+                  ⚠️ Acknowledge Warnings &amp; Send Anyway
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap justify-end gap-2">
             {compChannel === 'EMAIL' && (

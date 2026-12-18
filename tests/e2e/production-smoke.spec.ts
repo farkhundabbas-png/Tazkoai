@@ -341,9 +341,20 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     await expect(page.getByTestId('mail-hero-talk-btn')).toBeVisible();
     await expect(page.getByTestId('offline-cache-card')).toBeVisible();
 
-    // 2. Navigate Smart Inbox -> verify Outbound Guardrails warn on forgotten attachment
+    // 1b. Enable Private Offline Voice Briefing Cache -> verify playable audio element renders & account-scoped storage key is written
+    await page.getByTestId('toggle-offline-cache-btn').click();
+    await expect(page.getByTestId('offline-briefing-audio')).toBeVisible({ timeout: 10000 });
+    const hasScopedKey = await page.evaluate(() =>
+      Object.keys(window.localStorage).some((k) => k.startsWith('tazko_offline_briefing_v2:')),
+    );
+    expect(hasScopedKey).toBe(true);
+
+    // 2. Navigate Smart Inbox -> verify BOTH Full Mailbox (Accounts, Threads, Composer) AND Outbound Guardrails
     await page.getByTestId('mail-primary-nav-item').nth(1).click();
     await expect(page.getByTestId('personal-mail-view-inbox')).toBeVisible();
+    await page.getByTestId('mail-inbox-mode-mailbox').click();
+    await expect(page.getByTestId('smart-email-dna-view')).toBeVisible({ timeout: 10000 });
+    await page.getByTestId('mail-inbox-mode-executive').click();
     await page
       .getByPlaceholder(/test forgotten attachment/i)
       .fill('Please see the attached invoice ASAP!');
@@ -367,11 +378,15 @@ test.describe('TAZKO Production Automated Playwright E2E Suite', () => {
     const overflowMail375 = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
     expect(overflowMail375).toBe(false);
 
-    // 6. Switch back to desktop & switch PERSONAL_MAIL -> DUKAN (5 tabs) -> PRO (Executive Mail inside Smart Email & DNA)
+    // 6. Switch back to desktop & switch PERSONAL_MAIL -> DUKAN (verifying offline cache wiped on mode switch!) -> PRO
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByTestId('mode-switch-dukan').click();
     await expect(page.getByTestId('dukan-primary-nav')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('dukan-primary-nav-item')).toHaveCount(5);
+    const offlineWipedOnSwitch = await page.evaluate(() =>
+      Object.keys(window.localStorage).every((k) => !k.startsWith('tazko_offline_briefing_')),
+    );
+    expect(offlineWipedOnSwitch).toBe(true);
 
     await page.getByTestId('mode-switch-pro').click();
     await expect(page.getByTestId('pro-primary-nav')).toBeVisible({ timeout: 15000 });

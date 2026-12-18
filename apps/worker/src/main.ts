@@ -1,8 +1,58 @@
 import { computePredictiveReorderRadar, matchOrderTextToRateList } from '@tazko/commerce';
 import { prisma } from '@tazko/database';
+import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+function computeWorkerApprovalBinding(params: {
+  workspaceId: string;
+  userId: string;
+  accountId: string | null;
+  channel: string;
+  recipientAddress: string;
+  subject: string | null;
+  bodyPlain: string;
+  version: number;
+  scheduledForIso: string;
+  expiresAtIso: string;
+}): string {
+  const canonical = JSON.stringify({
+    w: params.workspaceId,
+    u: params.userId,
+    a: params.accountId ?? '',
+    c: params.channel.toUpperCase(),
+    r: params.recipientAddress.trim().toLowerCase(),
+    s: (params.subject ?? '').trim(),
+    b: params.bodyPlain,
+    v: params.version,
+    t: params.scheduledForIso,
+    e: params.expiresAtIso,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function workerHasBlockingEmailGuardrails(subject: string | null, bodyPlain: string, recipientAddress: string, attachmentCount: number): string[] {
+  const blockers: string[] = [];
+  const lower = `${subject ?? ''} ${bodyPlain}`.toLowerCase();
+  if (
+    attachmentCount === 0 &&
+    /\b(attached|attachment|attachments|enclosed|see\s+attached|find\s+attached|attached\s+file|attached\s+pdf|attached\s+invoice|saath\s+laga\s+di|file\s+attach|pdf\s+attach)\b/i.test(lower)
+  ) {
+    blockers.push('FORGOTTEN_ATTACHMENT');
+  }
+  const hasSecretLeak =
+    /\b(AIzaSy[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{20,})\b/.test(bodyPlain) ||
+    /\b(password|passcode|otp\s+code|pin\s+code|cvv|secret\s+key)\s*[:=]\s*\S{4,}/i.test(bodyPlain) ||
+    /\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b/.test(bodyPlain) ||
+    /\b\d{5}-\d{7}-\d\b/.test(bodyPlain);
+  if (hasSecretLeak) blockers.push('SENSITIVE_CONTENT_RISK');
+  const recipients = recipientAddress.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (recipients.some((r) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r))) {
+    blockers.push('RECIPIENT_MISMATCH_RISK');
+  }
+  return blockers;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
@@ -225,21 +275,70 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
           });
         }
       } else if (claimed.jobType === 'SCHEDULED_COMM_DISPATCH') {
-        // STRICT APPROVAL, EXPIRY, FIREWALL & VERSION INTEGRITY CHECK BEFORE DISPATCH!
+        // STRICT APPROVAL, EXPIRY, CONTENT-BINDING, GUARDRAIL, FIREWALL & ATOMIC CONCURRENCY CHECK!
         const actionId = String(payload.actionId ?? '');
         const expectedVersion = Number(payload.expectedVersion ?? 0);
+        const expectedBindingHash = typeof payload.approvalBindingHash === 'string' ? payload.approvalBindingHash : '';
+        const acknowledgedWarnings = Boolean(payload.acknowledgedWarnings);
+
+        if (!actionId || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
+          await prisma.backgroundJob.update({
+            where: { id: claimed.id },
+            data: {
+              status: 'COMPLETED',
+              completedAt: new Date(),
+              lastError: 'Blocked: missing actionId or mandatory expectedVersion in scheduled dispatch payload',
+            },
+          });
+          return true;
+        }
+
         const action = await prisma.communicationActionItem.findFirst({ where: { id: actionId, workspaceId } });
         const expired = Boolean(action?.expiresAt && action.expiresAt.getTime() < Date.now());
         const linkedConv = action?.sourceConversationId
           ? await prisma.conversation.findFirst({ where: { id: action.sourceConversationId, workspaceId }, select: { aiFirewallLocked: true } })
           : null;
+
+        let bindingMismatch = false;
+        if (action && expectedBindingHash && action.scheduledFor && action.expiresAt) {
+          const recomputed = computeWorkerApprovalBinding({
+            workspaceId: action.workspaceId,
+            userId: action.userId,
+            accountId: action.accountId,
+            channel: action.channel,
+            recipientAddress: action.recipientAddress,
+            subject: action.subject,
+            bodyPlain: action.bodyPlain,
+            version: action.version,
+            scheduledForIso: action.scheduledFor.toISOString(),
+            expiresAtIso: action.expiresAt.toISOString(),
+          });
+          bindingMismatch = recomputed !== expectedBindingHash;
+        } else if (action && expectedBindingHash) {
+          bindingMismatch = true;
+        }
+
+        const isEmail = Boolean(action && ['EMAIL', 'GMAIL', 'OUTLOOK', 'IMAP_SMTP'].includes(action.channel.toUpperCase()));
+        const guardrailBlockers =
+          action && isEmail && !acknowledgedWarnings
+            ? workerHasBlockingEmailGuardrails(
+                action.subject,
+                action.bodyPlain,
+                action.recipientAddress,
+                Array.isArray(action.attachmentsJson) ? action.attachmentsJson.length : 0,
+              )
+            : [];
+
         if (
           !action ||
-          !['APPROVED', 'SCHEDULED'].includes(action.status) ||
+          action.status !== 'SCHEDULED' ||
           !action.approvedAt ||
+          action.approvalInvalidatedAt ||
           expired ||
           linkedConv?.aiFirewallLocked ||
-          (expectedVersion > 0 && action.version !== expectedVersion)
+          action.version !== expectedVersion ||
+          bindingMismatch ||
+          guardrailBlockers.length > 0
         ) {
           await prisma.backgroundJob.update({
             where: { id: claimed.id },
@@ -250,19 +349,99 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
                 ? 'Blocked: scheduled communication approval expired'
                 : linkedConv?.aiFirewallLocked
                   ? 'Blocked: conversation AI Firewall locked'
-                  : 'Blocked: approval missing, revoked, or draft version changed since scheduling',
+                  : bindingMismatch
+                    ? 'Blocked: scheduled communication content/recipient/account tampered since approval'
+                    : guardrailBlockers.length > 0
+                      ? `Blocked by pre-send guardrails: ${guardrailBlockers.join(', ')}`
+                      : 'Blocked: action is not in approved SCHEDULED state, approval revoked, or version changed',
             },
           });
           return true;
         }
+
+        // Atomic compare-and-swap transition SCHEDULED -> EXECUTING to guarantee zero concurrent duplicate sends!
+        const atomicClaim = await prisma.communicationActionItem.updateMany({
+          where: {
+            id: action.id,
+            workspaceId,
+            status: 'SCHEDULED',
+            version: expectedVersion,
+            approvedAt: { not: null },
+            approvalInvalidatedAt: null,
+          },
+          data: { status: 'EXECUTING', version: { increment: 1 } },
+        });
+        if (atomicClaim.count !== 1) {
+          await prisma.backgroundJob.update({
+            where: { id: claimed.id },
+            data: {
+              status: 'COMPLETED',
+              completedAt: new Date(),
+              lastError: 'Blocked: concurrent execution or version change prevented duplicate dispatch',
+            },
+          });
+          return true;
+        }
+
+        // Check actual sending account configuration honestly (NEVER claim LIVE SENT without real provider credentials!)
+        const account = action.accountId
+          ? await prisma.communicationAccount.findFirst({ where: { id: action.accountId, workspaceId } })
+          : null;
+        const hasLiveCreds = Boolean(account && account.status === 'CONNECTED' && account.encryptedCredentials);
+        const finalStatus = hasLiveCreds ? 'FAILED' : 'SANDBOX_SIMULATED';
+        const deliveryStatus = hasLiveCreds ? 'PROVIDER_DISPATCH_REQUIRED' : 'SANDBOX_SIMULATED';
+        const noticeMsg = hasLiveCreds
+          ? 'Scheduled window verified — live provider transport requires active API execution.'
+          : 'Scheduled communication verified and processed in SANDBOX_SIMULATED mode (no external provider connected).';
+
+        await prisma.communicationActionItem.update({
+          where: { id: action.id },
+          data: {
+            status: finalStatus,
+            deliveryStatus,
+            executedAt: new Date(),
+            errorMessage: hasLiveCreds ? noticeMsg : null,
+          },
+        });
         await prisma.notification.create({
           data: {
             workspaceId,
-            title: `⏰ Scheduled Communication Ready (${action.channel})`,
-            body: `Approved v${action.version} message for ${action.recipientName} verified for dispatch window.`,
+            title: `⏰ Scheduled Communication Processed (${action.channel})`,
+            body: `Approved v${expectedVersion} message for ${action.recipientName}: ${noticeMsg}`,
             severity: 'INFO',
           },
         });
+      } else if (claimed.jobType === 'WAITING_ON_RADAR_SCAN') {
+        // Automated Waiting-On scanner respecting PRIVATE_USER mailbox ownership!
+        const slaHours = Math.max(1, Number(payload.slaHours ?? 24));
+        const cutoff = new Date(Date.now() - slaHours * 3600 * 1000);
+        const accounts = await prisma.communicationAccount.findMany({
+          where: { workspaceId, provider: { in: ['GMAIL', 'OUTLOOK', 'IMAP_SMTP'] } },
+          select: { id: true, ownerUserId: true, ownershipScope: true },
+        });
+        const byOwner = new Map<string, number>();
+        for (const acc of accounts) {
+          const threads = await prisma.emailThread.findMany({
+            where: { workspaceId, accountId: acc.id, isArchived: false, lastMessageAt: { lte: cutoff } },
+            include: { messages: { orderBy: { receivedAt: 'desc' }, take: 1, select: { direction: true } } },
+            take: 25,
+          });
+          const overdue = threads.filter((t) => t.messages[0]?.direction === 'OUTBOUND').length;
+          if (overdue > 0) {
+            byOwner.set(acc.ownerUserId, (byOwner.get(acc.ownerUserId) ?? 0) + overdue);
+          }
+        }
+        for (const [ownerUserId, overdueCount] of byOwner.entries()) {
+          await prisma.notification.create({
+            data: {
+              workspaceId,
+              userId: ownerUserId,
+              title: `⏳ Waiting-On Radar: ${overdueCount} overdue email ${overdueCount === 1 ? 'reply' : 'replies'}`,
+              body: `You have ${overdueCount} sent email thread(s) unanswered for over ${slaHours}h. Open Smart Inbox to review or draft a follow-up.`,
+              severity: 'INFO',
+            },
+          });
+        }
       } else if (claimed.jobType === 'DAILY_BRIEFING_DISPATCH' || claimed.jobType === 'PAYMENT_EMAIL_RECONCILE') {
         await prisma.notification.create({
           data: {

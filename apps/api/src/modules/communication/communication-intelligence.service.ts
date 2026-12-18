@@ -1,10 +1,14 @@
-import { ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import crypto from 'node:crypto';
 import { Prisma, prisma } from '@tazko/database';
 import { decryptSecret, frameUntrustedContent } from '@tazko/security';
 import { AiGateway, type AiProviderConfig, type AiProviderName } from '@tazko/ai';
 import { EmailConnectorsService, type EmailProviderCredentials } from '../email/email-connectors.service.js';
 import { appendSignatureOnce, buildAccountSignature, normalizeReplySubject } from '../email/email-utils.js';
+import {
+  evaluateOutboundEmailGuardrails,
+  hasBlockingHighGuardrails,
+} from '../executive-mail/executive-mail.service.js';
 
 const ENCRYPTION_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -1664,6 +1668,7 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
     userId: string;
     actionId: string;
     expectedVersion?: number;
+    acknowledgeWarnings?: boolean;
   }) {
     const item = await this.prisma.communicationActionItem.findFirst({
       where: { id: params.actionId, workspaceId: params.workspaceId, userId: params.userId },
@@ -1695,6 +1700,23 @@ Keep concise and natural for ${ch}. Tone: ${style.formality}. Length: ${style.le
 
     const isEmail = ['EMAIL', 'GMAIL', 'OUTLOOK', 'IMAP_SMTP'].includes(item.channel.toUpperCase());
     if (isEmail) {
+      // ACTUAL PRE-SEND SAFEGUARD ENFORCEMENT across visual execute, batch execute, AND scoped voice approval!
+      const attachmentCount = Array.isArray(item.attachmentsJson) ? item.attachmentsJson.length : 0;
+      const guardrailWarnings = evaluateOutboundEmailGuardrails({
+        mode: 'NEW',
+        subject: item.subject ?? undefined,
+        bodyPlain: item.bodyPlain,
+        to: item.recipientAddress.split(',').map((s) => s.trim()).filter(Boolean),
+        attachmentCount,
+      });
+      if (hasBlockingHighGuardrails(guardrailWarnings) && !params.acknowledgeWarnings) {
+        throw new ConflictException({
+          code: 'PRE_SEND_GUARDRAIL_BLOCK',
+          message: 'Email blocked by high-severity pre-send safeguards (missing attachment, sensitive data, or recipient issue). Review warnings or pass acknowledgeWarnings: true.',
+          warnings: guardrailWarnings,
+        });
+      }
+
       const account = item.accountId
         ? await this.prisma.communicationAccount.findFirst({ where: { id: item.accountId, workspaceId: params.workspaceId } })
         : null;

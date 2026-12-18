@@ -652,7 +652,7 @@ export class CommunicationController {
     @Req() req: AuthenticatedRequest,
     @Param('workspaceId') workspaceId: string,
     @Param('actionId') actionId: string,
-    @Body() body?: { expectedVersion?: number },
+    @Body() body?: { expectedVersion?: number; acknowledgeWarnings?: boolean },
   ) {
     const authReq = req;
     await this.assertMember(authReq, workspaceId);
@@ -661,6 +661,7 @@ export class CommunicationController {
       userId: authReq.auth!.userId,
       actionId,
       expectedVersion: typeof body?.expectedVersion === 'number' ? body.expectedVersion : undefined,
+      acknowledgeWarnings: Boolean(body?.acknowledgeWarnings),
     });
   }
 

@@ -43,20 +43,34 @@ export class ExecutiveMailController {
   @Get('calendar/oauth/start')
   async startCalendarOAuth(
     @Param('workspaceId') workspaceId: string,
+    @Req() req: AuthenticatedRequest,
     @Query('provider') providerRaw?: string,
     @Query('scopePreset') scopeRaw?: string,
+    @Query('ownershipScope') scopeOwnerRaw?: string,
   ) {
     const provider = providerRaw === 'MICROSOFT_CALENDAR' ? 'MICROSOFT_CALENDAR' : 'GOOGLE_CALENDAR';
     const scopePreset =
       scopeRaw === 'FREE_BUSY_ONLY' || scopeRaw === 'READ_WRITE_EVENTS' ? scopeRaw : 'READ_EVENTS';
-    const apiBase = process.env.API_PUBLIC_URL ?? 'http://localhost:4000';
-    const state = `${workspaceId}:${crypto.randomBytes(12).toString('hex')}`;
+    const ownershipScope = scopeOwnerRaw === 'WORKSPACE_SHARED' ? 'WORKSPACE_SHARED' : 'PRIVATE_USER';
+    const apiBase = process.env.PUBLIC_API_URL ?? process.env.API_PUBLIC_URL ?? 'http://localhost:4000';
     return this.calendar.buildCalendarOAuthStart({
+      workspaceId,
+      userId: req.auth!.userId,
       provider,
       scopePreset,
-      state,
+      ownershipScope,
       redirectUri: `${apiBase}/api/v1/oauth/${provider.toLowerCase()}/callback`,
     });
+  }
+
+  @RequirePermission('inbox:reply')
+  @Post('calendar/accounts/:accountId/sync')
+  async syncCalendarAccount(
+    @Param('workspaceId') workspaceId: string,
+    @Param('accountId') accountId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.calendar.syncCalendarAccount(workspaceId, req.auth!.userId, req.auth!.role, accountId);
   }
 
   @RequirePermission('inbox:reply')
@@ -202,7 +216,7 @@ export class ExecutiveMailController {
     @Req() req: AuthenticatedRequest,
     @Body() body: unknown,
   ) {
-    const data = z.object({ expectedVersion: z.number().int().optional() }).parse(body ?? {});
+    const data = z.object({ expectedVersion: z.number().int().min(1) }).parse(body ?? {});
     return this.calendar.approveAndBookMeeting({
       workspaceId,
       userId: req.auth!.userId,
@@ -340,6 +354,29 @@ export class ExecutiveMailController {
     return this.execMail.decideSenderGatekeeper({
       workspaceId,
       userId: req.auth!.userId,
+      role: req.auth!.role,
+      ...data,
+    });
+  }
+
+  @RequirePermission('inbox:reply')
+  @Post('executive-mail/screener/unsubscribe')
+  async executeSafeUnsubscribe(
+    @Param('workspaceId') workspaceId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() body: unknown,
+  ) {
+    const data = z
+      .object({
+        senderEmail: z.string().email(),
+        confirmUnsubscribe: z.boolean(),
+      })
+      .parse(body);
+
+    return this.execMail.executeSafeUnsubscribe({
+      workspaceId,
+      userId: req.auth!.userId,
+      role: req.auth!.role,
       ...data,
     });
   }
@@ -376,7 +413,8 @@ export class ExecutiveMailController {
       .object({
         sendAtIso: z.string().datetime(),
         timezone: z.string().default('Asia/Karachi'),
-        expectedVersion: z.number().int().optional(),
+        expectedVersion: z.number().int().min(1),
+        acknowledgeWarnings: z.boolean().optional(),
       })
       .parse(body);
 
@@ -387,6 +425,7 @@ export class ExecutiveMailController {
       sendAtIso: data.sendAtIso,
       timezone: data.timezone,
       expectedVersion: data.expectedVersion,
+      acknowledgeWarnings: data.acknowledgeWarnings,
     });
   }
 

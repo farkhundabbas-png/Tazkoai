@@ -1,14 +1,37 @@
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { Prisma, prisma } from '@tazko/database';
-import { encryptSecret } from '@tazko/security';
+import { decryptSecret, encryptSecret, hashToken } from '@tazko/security';
 import crypto from 'node:crypto';
 import { getWorkspaceDayBounds, shiftDateKey, getWorkspaceTodayDateKey } from '../../common/workspace-time.js';
+
+export interface CalendarOAuthCredentials {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: string;
+  tokenType?: string;
+  scope?: string;
+}
+
+type FetchFn = typeof globalThis.fetch;
+
+/**
+ * Injectable fetch hook so real Google Calendar v3 & Microsoft Graph Calendar
+ * adapters can be verified via deterministic HTTP contract tests without
+ * weakening production HTTP calls.
+ */
+let calendarHttpFetch: FetchFn = (...args) => globalThis.fetch(...args);
+
+export function setCalendarHttpFetchForTests(fn: FetchFn | null) {
+  calendarHttpFetch = fn ?? ((...args) => globalThis.fetch(...args));
+}
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -120,32 +143,54 @@ export class CalendarService {
   }
 
   /**
-   * Builds least-privilege Google Calendar / Microsoft Outlook Calendar OAuth2 PKCE start URL.
+   * Builds least-privilege Google Calendar / Microsoft Outlook Calendar OAuth2 PKCE start URL
+   * AND persists single-use state hash + encrypted PKCE code_verifier in PostgreSQL.
    * Never fabricates OAuth success when environment credentials are not configured.
    */
-  buildCalendarOAuthStart(params: {
+  async buildCalendarOAuthStart(params: {
+    workspaceId: string;
+    userId: string;
     provider: CalendarProviderType;
     scopePreset: CalendarScopePreset;
-    state: string;
+    ownershipScope?: 'PRIVATE_USER' | 'WORKSPACE_SHARED';
     redirectUri: string;
   }) {
+    const state = crypto.randomBytes(32).toString('hex');
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
 
     if (params.provider === 'GOOGLE_CALENDAR') {
       const clientId = process.env.GOOGLE_CLIENT_ID || '';
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
       const scopes = GOOGLE_CALENDAR_SCOPES[params.scopePreset];
-      if (!clientId) {
+      if (!clientId || !clientSecret) {
         return {
           configured: false,
           provider: params.provider,
           authUrl: null,
           scopes,
-          missingEnv: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          redirectUri: params.redirectUri,
+          missingEnv: [
+            ...(!clientId ? ['GOOGLE_CLIENT_ID'] : []),
+            ...(!clientSecret ? ['GOOGLE_CLIENT_SECRET'] : []),
+          ],
           complianceNotice:
             'Google Calendar OAuth credentials are not configured in this environment. You can still configure a local/sandbox calendar for availability & proposal testing.',
         };
       }
+      await prisma.calendarOAuthState.create({
+        data: {
+          stateHash: hashToken(state),
+          workspaceId: params.workspaceId,
+          ownerUserId: params.userId,
+          provider: params.provider,
+          scopePreset: params.scopePreset,
+          ownershipScope: params.ownershipScope ?? 'PRIVATE_USER',
+          redirectUri: params.redirectUri,
+          encryptedCodeVerifier: encryptSecret(codeVerifier, ENC_KEY()),
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+        },
+      });
       const q = new URLSearchParams({
         client_id: clientId,
         redirect_uri: params.redirectUri,
@@ -153,7 +198,7 @@ export class CalendarService {
         scope: scopes.join(' '),
         access_type: 'offline',
         prompt: 'consent select_account',
-        state: params.state,
+        state,
         code_challenge: codeChallenge,
         code_challenge_method: 'S256',
       });
@@ -161,32 +206,52 @@ export class CalendarService {
         configured: true,
         provider: params.provider,
         authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${q.toString()}`,
+        state,
         scopes,
-        complianceNotice: 'Least-privilege Google Calendar scopes requested; personal calendar stays PRIVATE_USER by default.',
+        redirectUri: params.redirectUri,
+        complianceNotice: 'Least-privilege Google Calendar PKCE OAuth state persisted; personal calendar stays PRIVATE_USER by default.',
       };
     }
 
     const clientId = process.env.MICROSOFT_CLIENT_ID || '';
+    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET || '';
     const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
     const scopes = MICROSOFT_CALENDAR_SCOPES[params.scopePreset];
-    if (!clientId) {
+    if (!clientId || !clientSecret) {
       return {
         configured: false,
         provider: params.provider,
         authUrl: null,
         scopes,
-        missingEnv: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
+        redirectUri: params.redirectUri,
+        missingEnv: [
+          ...(!clientId ? ['MICROSOFT_CLIENT_ID'] : []),
+          ...(!clientSecret ? ['MICROSOFT_CLIENT_SECRET'] : []),
+        ],
         complianceNotice:
           'Microsoft Entra / Outlook Calendar OAuth credentials are not configured in this environment. You can still use a local/sandbox calendar for testing.',
       };
     }
+    await prisma.calendarOAuthState.create({
+      data: {
+        stateHash: hashToken(state),
+        workspaceId: params.workspaceId,
+        ownerUserId: params.userId,
+        provider: params.provider,
+        scopePreset: params.scopePreset,
+        ownershipScope: params.ownershipScope ?? 'PRIVATE_USER',
+        redirectUri: params.redirectUri,
+        encryptedCodeVerifier: encryptSecret(codeVerifier, ENC_KEY()),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+      },
+    });
     const q = new URLSearchParams({
       client_id: clientId,
       redirect_uri: params.redirectUri,
       response_type: 'code',
       scope: scopes.join(' '),
       response_mode: 'query',
-      state: params.state,
+      state,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
     });
@@ -194,9 +259,547 @@ export class CalendarService {
       configured: true,
       provider: params.provider,
       authUrl: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${q.toString()}`,
+      state,
       scopes,
-      complianceNotice: 'Least-privilege Microsoft Graph Calendar scopes requested; private calendar stays isolated per owner.',
+      redirectUri: params.redirectUri,
+      complianceNotice: 'Least-privilege Microsoft Graph Calendar PKCE OAuth state persisted; private calendar stays isolated per owner.',
     };
+  }
+
+  /**
+   * Completes OAuth2 PKCE callback: atomically consumes single-use state token,
+   * exchanges authorization code + PKCE code_verifier for real provider tokens,
+   * encrypts credentials at rest, stores CalendarAccount, and triggers initial sync.
+   */
+  async completeCalendarOAuthCallback(params: {
+    provider: CalendarProviderType;
+    state: string;
+    code: string;
+  }) {
+    if (!params.state?.trim() || !params.code?.trim()) {
+      throw new BadRequestException('OAuth callback missing required state or code parameter');
+    }
+
+    const stateHash = hashToken(params.state.trim());
+    const now = new Date();
+
+    // Atomic single-use state consumption (prevents replay & cross-provider swap!)
+    const consumed = await prisma.calendarOAuthState.updateMany({
+      where: {
+        stateHash,
+        provider: params.provider,
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      data: { consumedAt: now },
+    });
+    if (consumed.count !== 1) {
+      throw new UnauthorizedException('Invalid, expired, or already-used Calendar OAuth state token');
+    }
+
+    const oauthState = await prisma.calendarOAuthState.findUniqueOrThrow({ where: { stateHash } });
+    const codeVerifier = decryptSecret(oauthState.encryptedCodeVerifier, ENC_KEY());
+
+    let tokenUrl = '';
+    const form = new URLSearchParams();
+    if (params.provider === 'GOOGLE_CALENDAR') {
+      const clientId = process.env.GOOGLE_CLIENT_ID || '';
+      const clientSecret = process.env.GOOGLE_CLIENT_SECRET || '';
+      if (!clientId || !clientSecret) {
+        throw new BadRequestException('Google Calendar OAuth client credentials are not configured on server');
+      }
+      tokenUrl = 'https://oauth2.googleapis.com/token';
+      form.set('client_id', clientId);
+      form.set('client_secret', clientSecret);
+      form.set('code', params.code.trim());
+      form.set('code_verifier', codeVerifier);
+      form.set('grant_type', 'authorization_code');
+      form.set('redirect_uri', oauthState.redirectUri);
+    } else {
+      const clientId = process.env.MICROSOFT_CLIENT_ID || '';
+      const clientSecret = process.env.MICROSOFT_CLIENT_SECRET || '';
+      const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+      if (!clientId || !clientSecret) {
+        throw new BadRequestException('Microsoft Calendar OAuth client credentials are not configured on server');
+      }
+      tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`;
+      form.set('client_id', clientId);
+      form.set('client_secret', clientSecret);
+      form.set('code', params.code.trim());
+      form.set('code_verifier', codeVerifier);
+      form.set('grant_type', 'authorization_code');
+      form.set('redirect_uri', oauthState.redirectUri);
+    }
+
+    const tokenResp = await calendarHttpFetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (!tokenResp.ok) {
+      const errText = await tokenResp.text().catch(() => '');
+      throw new BadGatewayException(`Calendar OAuth token exchange rejected by provider (${tokenResp.status}): ${errText.slice(0, 180)}`);
+    }
+    const tokenJson = (await tokenResp.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      token_type?: string;
+      scope?: string;
+    };
+    if (!tokenJson.access_token) {
+      throw new BadGatewayException('Calendar OAuth provider did not return an access_token');
+    }
+
+    const expiresAtIso = new Date(Date.now() + Math.max(60, Number(tokenJson.expires_in ?? 3600)) * 1000).toISOString();
+    const creds: CalendarOAuthCredentials = {
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+      expiresAt: expiresAtIso,
+      tokenType: tokenJson.token_type ?? 'Bearer',
+      scope: tokenJson.scope,
+    };
+
+    // Fetch real account email / profile from provider
+    let discoveredEmail: string | null = null;
+    let displayName = params.provider === 'GOOGLE_CALENDAR' ? 'Google Calendar' : 'Microsoft Outlook Calendar';
+    try {
+      const profileUrl =
+        params.provider === 'GOOGLE_CALENDAR'
+          ? 'https://www.googleapis.com/oauth2/v2/userinfo'
+          : 'https://graph.microsoft.com/v1.0/me';
+      const pResp = await calendarHttpFetch(profileUrl, {
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+      });
+      if (pResp.ok) {
+        const pJson = (await pResp.json()) as { email?: string; mail?: string; userPrincipalName?: string; name?: string; displayName?: string };
+        discoveredEmail = (pJson.email || pJson.mail || pJson.userPrincipalName || '').trim().toLowerCase() || null;
+        if (discoveredEmail) {
+          displayName = `${params.provider === 'GOOGLE_CALENDAR' ? 'Google' : 'Outlook'} (${discoveredEmail})`;
+        } else if (pJson.name || pJson.displayName) {
+          displayName = String(pJson.name || pJson.displayName);
+        }
+      }
+    } catch {
+      // Non-fatal: continue with default display name
+    }
+
+    const account = await prisma.calendarAccount.create({
+      data: {
+        workspaceId: oauthState.workspaceId,
+        ownerUserId: oauthState.ownerUserId,
+        provider: params.provider,
+        displayName,
+        emailAddress: discoveredEmail,
+        ownershipScope: oauthState.ownershipScope,
+        scopePreset: oauthState.scopePreset,
+        status: 'CONNECTED',
+        encryptedCredentials: encryptSecret(JSON.stringify(creds), ENC_KEY()),
+        lastError: null,
+      },
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        workspaceId: oauthState.workspaceId,
+        userId: oauthState.ownerUserId,
+        action: 'calendar.oauth.connected',
+        resource: 'CalendarAccount',
+        resourceId: account.id,
+        details: { provider: params.provider, scopePreset: oauthState.scopePreset, ownershipScope: oauthState.ownershipScope },
+      },
+    });
+
+    // Attempt best-effort initial provider sync
+    let initialSync: { ok: boolean; syncedCount: number; error?: string | null } = { ok: false, syncedCount: 0 };
+    try {
+      const s = await this.syncCalendarAccount(oauthState.workspaceId, oauthState.ownerUserId, undefined, account.id);
+      initialSync = { ok: s.ok, syncedCount: s.syncedCount, error: s.error ?? null };
+    } catch (err) {
+      initialSync = { ok: false, syncedCount: 0, error: err instanceof Error ? err.message : 'Initial sync failed' };
+    }
+
+    return {
+      ok: true,
+      account: this.sanitizeAccount(account),
+      initialSync,
+    };
+  }
+
+  private decryptCredentials(enc: string | null): CalendarOAuthCredentials | null {
+    if (!enc) return null;
+    try {
+      return JSON.parse(decryptSecret(enc, ENC_KEY())) as CalendarOAuthCredentials;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Ensures a live access token is valid, refreshing via real Google/Microsoft OAuth token endpoint when expiring.
+   */
+  async ensureValidAccessToken(account: {
+    id: string;
+    workspaceId: string;
+    provider: string;
+    status: string;
+    encryptedCredentials: string | null;
+  }): Promise<string> {
+    const creds = this.decryptCredentials(account.encryptedCredentials);
+    if (!creds?.accessToken) {
+      throw new UnauthorizedException('Calendar account has no live OAuth credentials');
+    }
+    const expMs = creds.expiresAt ? new Date(creds.expiresAt).getTime() : Number.POSITIVE_INFINITY;
+    if (expMs > Date.now() + 120_000) {
+      return creds.accessToken;
+    }
+    if (!creds.refreshToken) {
+      await prisma.calendarAccount.update({
+        where: { id: account.id },
+        data: { status: 'AUTH_EXPIRED', lastError: 'Access token expired and no refresh token is stored' },
+      });
+      throw new UnauthorizedException('Calendar access token expired — please reconnect OAuth');
+    }
+
+    const isGoogle = account.provider === 'GOOGLE_CALENDAR';
+    const clientId = isGoogle ? process.env.GOOGLE_CLIENT_ID || '' : process.env.MICROSOFT_CLIENT_ID || '';
+    const clientSecret = isGoogle ? process.env.GOOGLE_CLIENT_SECRET || '' : process.env.MICROSOFT_CLIENT_SECRET || '';
+    const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+    if (!clientId || !clientSecret) {
+      throw new UnauthorizedException('OAuth client credentials missing on server for token refresh');
+    }
+    const tokenUrl = isGoogle
+      ? 'https://oauth2.googleapis.com/token'
+      : `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`;
+
+    const form = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: creds.refreshToken,
+      grant_type: 'refresh_token',
+    });
+
+    const resp = await calendarHttpFetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (!resp.ok) {
+      const msg = `Token refresh rejected (${resp.status})`;
+      await prisma.calendarAccount.update({
+        where: { id: account.id },
+        data: { status: 'AUTH_EXPIRED', lastError: msg },
+      });
+      throw new UnauthorizedException(msg);
+    }
+    const refreshed = (await resp.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
+    if (!refreshed.access_token) {
+      throw new BadGatewayException('Provider refresh response missing access_token');
+    }
+    const updatedCreds: CalendarOAuthCredentials = {
+      ...creds,
+      accessToken: refreshed.access_token,
+      refreshToken: refreshed.refresh_token || creds.refreshToken,
+      expiresAt: new Date(Date.now() + Math.max(60, Number(refreshed.expires_in ?? 3600)) * 1000).toISOString(),
+    };
+    await prisma.calendarAccount.update({
+      where: { id: account.id },
+      data: {
+        status: 'CONNECTED',
+        encryptedCredentials: encryptSecret(JSON.stringify(updatedCreds), ENC_KEY()),
+        lastError: null,
+      },
+    });
+    return refreshed.access_token;
+  }
+
+  /**
+   * Synchronizes real events from Google Calendar v3 or Microsoft Graph Calendar into CalendarEvent.
+   * For sandbox accounts without OAuth tokens, returns honest SANDBOX_LOCAL status (never fakes live sync).
+   */
+  async syncCalendarAccount(workspaceId: string, userId: string, role: string | undefined, accountId: string) {
+    const account = await prisma.calendarAccount.findFirst({ where: { id: accountId, workspaceId } });
+    if (!account) throw new NotFoundException('Calendar account not found');
+    if (!this.canAccessCalendar(account, userId, role)) {
+      throw new ForbiddenException('Not authorized to sync this private calendar');
+    }
+    if (account.status !== 'CONNECTED' || !account.encryptedCredentials) {
+      return {
+        ok: true,
+        mode: 'SANDBOX_LOCAL' as const,
+        syncedCount: 0,
+        notice: 'Local sandbox calendar — connect Google or Microsoft OAuth for live external event sync.',
+      };
+    }
+
+    const accessToken = await this.ensureValidAccessToken(account);
+    const timeMin = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const timeMax = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+
+    let syncedCount = 0;
+    if (account.provider === 'GOOGLE_CALENDAR') {
+      const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&singleEvents=true&orderBy=startTime&maxResults=100`;
+      const resp = await calendarHttpFetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        await prisma.calendarAccount.update({
+          where: { id: account.id },
+          data: { lastError: `Google sync HTTP ${resp.status}: ${errText.slice(0, 140)}` },
+        });
+        return { ok: false, mode: 'LIVE' as const, syncedCount: 0, error: `Google Calendar sync failed (${resp.status})` };
+      }
+      const data = (await resp.json()) as {
+        items?: Array<{
+          id?: string;
+          summary?: string;
+          description?: string;
+          location?: string;
+          hangoutLink?: string;
+          status?: string;
+          start?: { dateTime?: string; date?: string; timeZone?: string };
+          end?: { dateTime?: string; date?: string; timeZone?: string };
+          organizer?: { email?: string };
+          attendees?: Array<{ email?: string; displayName?: string; responseStatus?: string }>;
+        }>;
+      };
+      for (const item of data.items ?? []) {
+        if (!item.id || (!item.start?.dateTime && !item.start?.date)) continue;
+        const startAt = new Date(item.start.dateTime ?? `${item.start.date}T00:00:00Z`);
+        const endAt = new Date(item.end?.dateTime ?? (item.end?.date ? `${item.end.date}T23:59:59Z` : new Date(startAt.getTime() + 30 * 60_000).toISOString()));
+        await prisma.calendarEvent.upsert({
+          where: { calendarAccountId_providerEventId: { calendarAccountId: account.id, providerEventId: item.id } },
+          create: {
+            workspaceId,
+            calendarAccountId: account.id,
+            ownerUserId: account.ownerUserId,
+            providerEventId: item.id,
+            title: (item.summary || '(Untitled Event)').slice(0, 200),
+            description: item.description?.slice(0, 4000) ?? null,
+            location: item.location?.slice(0, 300) ?? null,
+            meetingLink: item.hangoutLink?.slice(0, 500) ?? null,
+            startAt,
+            endAt,
+            timezone: item.start.timeZone || account.timezone,
+            status: item.status === 'cancelled' ? 'CANCELLED' : item.status === 'tentative' ? 'TENTATIVE' : 'CONFIRMED',
+            organizerEmail: item.organizer?.email?.toLowerCase() ?? null,
+            attendeesJson: (item.attendees ?? []).map((a) => ({
+              email: a.email,
+              name: a.displayName,
+              responseStatus: a.responseStatus,
+            })) as unknown as Prisma.InputJsonValue,
+            isAllDay: Boolean(item.start.date && !item.start.dateTime),
+          },
+          update: {
+            title: (item.summary || '(Untitled Event)').slice(0, 200),
+            description: item.description?.slice(0, 4000) ?? null,
+            location: item.location?.slice(0, 300) ?? null,
+            meetingLink: item.hangoutLink?.slice(0, 500) ?? null,
+            startAt,
+            endAt,
+            status: item.status === 'cancelled' ? 'CANCELLED' : item.status === 'tentative' ? 'TENTATIVE' : 'CONFIRMED',
+            attendeesJson: (item.attendees ?? []).map((a) => ({
+              email: a.email,
+              name: a.displayName,
+              responseStatus: a.responseStatus,
+            })) as unknown as Prisma.InputJsonValue,
+          },
+        });
+        syncedCount += 1;
+      }
+    } else {
+      const url = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${encodeURIComponent(timeMin)}&endDateTime=${encodeURIComponent(timeMax)}&$top=100`;
+      const resp = await calendarHttpFetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}`, Prefer: `outlook.timezone="${account.timezone}"` },
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        await prisma.calendarAccount.update({
+          where: { id: account.id },
+          data: { lastError: `Microsoft Graph sync HTTP ${resp.status}: ${errText.slice(0, 140)}` },
+        });
+        return { ok: false, mode: 'LIVE' as const, syncedCount: 0, error: `Microsoft Calendar sync failed (${resp.status})` };
+      }
+      const data = (await resp.json()) as {
+        value?: Array<{
+          id?: string;
+          subject?: string;
+          bodyPreview?: string;
+          location?: { displayName?: string };
+          onlineMeeting?: { joinUrl?: string };
+          isCancelled?: boolean;
+          isAllDay?: boolean;
+          start?: { dateTime?: string; timeZone?: string };
+          end?: { dateTime?: string; timeZone?: string };
+          organizer?: { emailAddress?: { address?: string } };
+          attendees?: Array<{ emailAddress?: { address?: string; name?: string }; status?: { response?: string } }>;
+        }>;
+      };
+      for (const item of data.value ?? []) {
+        if (!item.id || !item.start?.dateTime || !item.end?.dateTime) continue;
+        const startAt = new Date(item.start.dateTime.endsWith('Z') ? item.start.dateTime : `${item.start.dateTime}Z`);
+        const endAt = new Date(item.end.dateTime.endsWith('Z') ? item.end.dateTime : `${item.end.dateTime}Z`);
+        await prisma.calendarEvent.upsert({
+          where: { calendarAccountId_providerEventId: { calendarAccountId: account.id, providerEventId: item.id } },
+          create: {
+            workspaceId,
+            calendarAccountId: account.id,
+            ownerUserId: account.ownerUserId,
+            providerEventId: item.id,
+            title: (item.subject || '(Untitled Event)').slice(0, 200),
+            description: item.bodyPreview?.slice(0, 4000) ?? null,
+            location: item.location?.displayName?.slice(0, 300) ?? null,
+            meetingLink: item.onlineMeeting?.joinUrl?.slice(0, 500) ?? null,
+            startAt,
+            endAt,
+            timezone: item.start.timeZone || account.timezone,
+            status: item.isCancelled ? 'CANCELLED' : 'CONFIRMED',
+            organizerEmail: item.organizer?.emailAddress?.address?.toLowerCase() ?? null,
+            attendeesJson: (item.attendees ?? []).map((a) => ({
+              email: a.emailAddress?.address,
+              name: a.emailAddress?.name,
+              responseStatus: a.status?.response,
+            })) as unknown as Prisma.InputJsonValue,
+            isAllDay: Boolean(item.isAllDay),
+          },
+          update: {
+            title: (item.subject || '(Untitled Event)').slice(0, 200),
+            location: item.location?.displayName?.slice(0, 300) ?? null,
+            meetingLink: item.onlineMeeting?.joinUrl?.slice(0, 500) ?? null,
+            startAt,
+            endAt,
+            status: item.isCancelled ? 'CANCELLED' : 'CONFIRMED',
+          },
+        });
+        syncedCount += 1;
+      }
+    }
+
+    await prisma.calendarAccount.update({
+      where: { id: account.id },
+      data: { lastSyncedAt: new Date(), lastError: null },
+    });
+
+    return { ok: true, mode: 'LIVE' as const, syncedCount };
+  }
+
+  /**
+   * Checks real provider availability (Google freeBusy / Microsoft Graph calendarView) for a live-connected account.
+   */
+  private async checkLiveProviderBusyConflict(
+    account: { id: string; workspaceId: string; provider: string; status: string; encryptedCredentials: string | null; timezone: string },
+    startAt: Date,
+    endAt: Date,
+  ): Promise<{ conflict: boolean; reason?: string }> {
+    const accessToken = await this.ensureValidAccessToken(account);
+    if (account.provider === 'GOOGLE_CALENDAR') {
+      const resp = await calendarHttpFetch('https://www.googleapis.com/calendar/v3/freeBusy', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          timeMin: startAt.toISOString(),
+          timeMax: endAt.toISOString(),
+          items: [{ id: 'primary' }],
+        }),
+      });
+      if (!resp.ok) {
+        throw new BadGatewayException(`Google Calendar freeBusy revalidation failed (${resp.status}) — booking aborted for safety`);
+      }
+      const data = (await resp.json()) as {
+        calendars?: { primary?: { busy?: Array<{ start: string; end: string }> } };
+      };
+      const busy = data.calendars?.primary?.busy ?? [];
+      if (busy.length > 0) {
+        return { conflict: true, reason: `Live Google Calendar busy slot (${busy[0]!.start} – ${busy[0]!.end})` };
+      }
+      return { conflict: false };
+    }
+
+    const url = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${encodeURIComponent(startAt.toISOString())}&endDateTime=${encodeURIComponent(endAt.toISOString())}&$select=id,subject,isCancelled,showAs`;
+    const resp = await calendarHttpFetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) {
+      throw new BadGatewayException(`Microsoft Graph availability revalidation failed (${resp.status}) — booking aborted for safety`);
+    }
+    const data = (await resp.json()) as {
+      value?: Array<{ id?: string; subject?: string; isCancelled?: boolean; showAs?: string }>;
+    };
+    const busy = (data.value ?? []).filter((e) => !e.isCancelled && e.showAs !== 'free');
+    if (busy.length > 0) {
+      return { conflict: true, reason: `Live Outlook Calendar event conflict ("${busy[0]!.subject || 'Busy'}")` };
+    }
+    return { conflict: false };
+  }
+
+  /**
+   * Creates a real external calendar event via Google Calendar v3 or Microsoft Graph API.
+   * NEVER generates synthetic live IDs; requires a genuine non-empty provider-returned `id`.
+   */
+  private async createLiveProviderEvent(
+    account: { id: string; workspaceId: string; provider: string; status: string; encryptedCredentials: string | null; timezone: string },
+    proposal: {
+      title: string;
+      notes: string | null;
+      location: string | null;
+      proposedStartAt: Date;
+      proposedEndAt: Date;
+      timezone: string;
+      attendeesJson: unknown;
+    },
+  ): Promise<{ providerEventId: string; meetingLink: string | null }> {
+    const accessToken = await this.ensureValidAccessToken(account);
+    const attendees = Array.isArray(proposal.attendeesJson)
+      ? (proposal.attendeesJson as Array<{ email?: string; name?: string }>).filter((a) => a.email)
+      : [];
+
+    if (account.provider === 'GOOGLE_CALENDAR') {
+      const resp = await calendarHttpFetch('https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          summary: proposal.title,
+          description: proposal.notes ?? undefined,
+          location: proposal.location ?? undefined,
+          start: { dateTime: proposal.proposedStartAt.toISOString(), timeZone: proposal.timezone },
+          end: { dateTime: proposal.proposedEndAt.toISOString(), timeZone: proposal.timezone },
+          attendees: attendees.map((a) => ({ email: a.email, displayName: a.name })),
+        }),
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new BadGatewayException(`Google Calendar rejected event creation (${resp.status}): ${errText.slice(0, 180)}`);
+      }
+      const created = (await resp.json()) as { id?: string; hangoutLink?: string };
+      if (!created.id || typeof created.id !== 'string' || !created.id.trim()) {
+        throw new BadGatewayException('Google Calendar response did not include an authoritative provider event ID');
+      }
+      return { providerEventId: created.id.trim(), meetingLink: created.hangoutLink ?? null };
+    }
+
+    const resp = await calendarHttpFetch('https://graph.microsoft.com/v1.0/me/events', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subject: proposal.title,
+        body: { contentType: 'Text', content: proposal.notes ?? '' },
+        location: proposal.location ? { displayName: proposal.location } : undefined,
+        start: { dateTime: proposal.proposedStartAt.toISOString(), timeZone: 'UTC' },
+        end: { dateTime: proposal.proposedEndAt.toISOString(), timeZone: 'UTC' },
+        attendees: attendees.map((a) => ({
+          emailAddress: { address: a.email, name: a.name ?? a.email },
+          type: 'required',
+        })),
+      }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new BadGatewayException(`Microsoft Graph rejected event creation (${resp.status}): ${errText.slice(0, 180)}`);
+    }
+    const created = (await resp.json()) as { id?: string; onlineMeeting?: { joinUrl?: string } };
+    if (!created.id || typeof created.id !== 'string' || !created.id.trim()) {
+      throw new BadGatewayException('Microsoft Graph response did not include an authoritative provider event ID');
+    }
+    return { providerEventId: created.id.trim(), meetingLink: created.onlineMeeting?.joinUrl ?? null };
   }
 
   async connectCalendarAccount(params: {
@@ -209,7 +812,7 @@ export class CalendarService {
     scopePreset?: CalendarScopePreset;
     timezone?: string;
     workingHours?: WorkingHoursConfig;
-    credentials?: { accessToken?: string; refreshToken?: string };
+    credentials?: CalendarOAuthCredentials;
   }) {
     const hasOAuth = Boolean(params.credentials?.accessToken || params.credentials?.refreshToken);
     const created = await prisma.calendarAccount.create({
@@ -245,8 +848,32 @@ export class CalendarService {
     if (existing.ownerUserId !== userId) {
       throw new ForbiddenException('Only the calendar owner can disconnect this calendar account');
     }
+    let revokedAtProvider = false;
+    const creds = this.decryptCredentials(existing.encryptedCredentials);
+    if (existing.provider === 'GOOGLE_CALENDAR' && (creds?.refreshToken || creds?.accessToken)) {
+      try {
+        const tokenToRevoke = creds.refreshToken || creds.accessToken!;
+        const r = await calendarHttpFetch(
+          `https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokenToRevoke)}`,
+          { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' } },
+        );
+        revokedAtProvider = r.ok;
+      } catch {
+        revokedAtProvider = false;
+      }
+    }
     await prisma.calendarAccount.delete({ where: { id: accountId } });
-    return { ok: true, deletedId: accountId };
+    await prisma.auditLog.create({
+      data: {
+        workspaceId,
+        userId,
+        action: 'calendar.oauth.disconnected',
+        resource: 'CalendarAccount',
+        resourceId: accountId,
+        details: { provider: existing.provider, revokedAtProvider },
+      },
+    });
+    return { ok: true, deletedId: accountId, revokedAtProvider };
   }
 
   async upsertEvent(params: {
@@ -528,6 +1155,7 @@ export class CalendarService {
         location: params.location?.trim() ?? null,
         notes: params.notes?.trim() ?? null,
         availabilityCheckedAt: new Date(),
+        expiresAt: new Date(Date.now() + 30 * 60 * 1000),
         status: 'PENDING_APPROVAL',
         version: 1,
         idempotencyKey: scopedKey,
@@ -543,16 +1171,23 @@ export class CalendarService {
   }
 
   /**
-   * Explicit user approval & booking with AI-VOICE Freshness Gate + Optimistic Version Lock.
-   * Re-verifies free/busy right before booking so stale slots NEVER double-book!
+   * Explicit user approval & booking with:
+   * 1. Mandatory expectedVersion & expiry check.
+   * 2. Atomic PENDING_APPROVAL -> BOOKING transition lock (zero concurrent duplicate bookings!).
+   * 3. AI-VOICE Freshness Gate checking BOTH local DB AND live Google/Microsoft freeBusy right before booking.
+   * 4. Real provider event creation using ONLY provider-returned event IDs (NEVER synthetic live IDs!).
    */
   async approveAndBookMeeting(params: {
     workspaceId: string;
     userId: string;
     role?: string;
     proposalId: string;
-    expectedVersion?: number;
+    expectedVersion: number;
   }) {
+    if (typeof params.expectedVersion !== 'number' || !Number.isInteger(params.expectedVersion) || params.expectedVersion < 1) {
+      throw new BadRequestException('expectedVersion is required for explicit version-bound meeting approval');
+    }
+
     const proposal = await prisma.meetingProposal.findFirst({
       where: { id: params.proposalId, workspaceId: params.workspaceId },
     });
@@ -563,34 +1198,30 @@ export class CalendarService {
     if (proposal.status !== 'PENDING_APPROVAL') {
       throw new ConflictException(`Meeting proposal is already ${proposal.status}`);
     }
-    if (typeof params.expectedVersion === 'number' && proposal.version !== params.expectedVersion) {
+    if (proposal.version !== params.expectedVersion) {
       throw new ConflictException('Meeting proposal version changed — please review latest details before approving');
     }
-
-    // AI-VOICE FRESHNESS GATE: re-check for overlapping events right before booking!
-    const accessibleIds = await this.getAccessibleCalendarIds(params.workspaceId, params.userId, params.role);
-    const conflict =
-      accessibleIds.length > 0
-        ? await prisma.calendarEvent.findFirst({
-            where: {
-              workspaceId: params.workspaceId,
-              calendarAccountId: { in: accessibleIds },
-              status: { not: 'CANCELLED' },
-              startAt: { lt: proposal.proposedEndAt },
-              endAt: { gt: proposal.proposedStartAt },
-            },
-            select: { id: true, title: true, startAt: true, endAt: true },
-          })
-        : null;
-
-    if (conflict) {
+    if (proposal.expiresAt && proposal.expiresAt.getTime() < Date.now()) {
       await prisma.meetingProposal.update({
         where: { id: proposal.id },
-        data: { status: 'STALE_CONFLICT', version: { increment: 1 } },
+        data: { status: 'CANCELLED', version: { increment: 1 } },
       });
-      throw new ConflictException(
-        `Slot is no longer free (conflicts with "${conflict.title}"). Proposal marked STALE_CONFLICT — pick a new time.`,
-      );
+      throw new ConflictException('Meeting proposal approval window expired — please check availability and propose again');
+    }
+
+    // Atomic compare-and-swap claim to prevent concurrent duplicate bookings!
+    const claimed = await prisma.meetingProposal.updateMany({
+      where: {
+        id: proposal.id,
+        workspaceId: params.workspaceId,
+        ownerUserId: params.userId,
+        status: 'PENDING_APPROVAL',
+        version: params.expectedVersion,
+      },
+      data: { status: 'BOOKING', version: { increment: 1 } },
+    });
+    if (claimed.count !== 1) {
+      throw new ConflictException('Concurrent booking or version mismatch detected — booking blocked to prevent duplicates');
     }
 
     const cal = proposal.calendarAccountId
@@ -598,60 +1229,125 @@ export class CalendarService {
       : null;
 
     const isLiveConnected = Boolean(cal && cal.status === 'CONNECTED' && cal.encryptedCredentials);
-    const bookedStatus = isLiveConnected ? 'BOOKED' : 'BOOKED_SANDBOX';
-    const providerEventId = `${isLiveConnected ? 'live' : 'sandbox'}_evt_${crypto.randomBytes(6).toString('hex')}`;
 
-    const [updatedProposal, createdEvent] = await prisma.$transaction(async (tx) => {
-      const p = await tx.meetingProposal.update({
-        where: { id: proposal.id },
-        data: {
-          status: bookedStatus,
-          providerEventId,
-          version: { increment: 1 },
-        },
-      });
-      let ev = null;
-      if (cal) {
-        ev = await tx.calendarEvent.create({
+    try {
+      // AI-VOICE FRESHNESS GATE (1): Local DB overlap check
+      const accessibleIds = await this.getAccessibleCalendarIds(params.workspaceId, params.userId, params.role);
+      const localConflict =
+        accessibleIds.length > 0
+          ? await prisma.calendarEvent.findFirst({
+              where: {
+                workspaceId: params.workspaceId,
+                calendarAccountId: { in: accessibleIds },
+                status: { not: 'CANCELLED' },
+                startAt: { lt: proposal.proposedEndAt },
+                endAt: { gt: proposal.proposedStartAt },
+              },
+              select: { id: true, title: true, startAt: true, endAt: true },
+            })
+          : null;
+
+      if (localConflict) {
+        await prisma.meetingProposal.update({
+          where: { id: proposal.id },
+          data: { status: 'STALE_CONFLICT', version: { increment: 1 } },
+        });
+        throw new ConflictException(
+          `Slot is no longer free (conflicts with "${localConflict.title}"). Proposal marked STALE_CONFLICT — pick a new time.`,
+        );
+      }
+
+      // AI-VOICE FRESHNESS GATE (2): Live provider availability revalidation right before booking
+      let providerEventId: string;
+      let meetingLink: string | null = null;
+      let bookedStatus: 'BOOKED' | 'BOOKED_SANDBOX';
+
+      if (isLiveConnected && cal) {
+        const liveCheck = await this.checkLiveProviderBusyConflict(cal, proposal.proposedStartAt, proposal.proposedEndAt);
+        if (liveCheck.conflict) {
+          await prisma.meetingProposal.update({
+            where: { id: proposal.id },
+            data: { status: 'STALE_CONFLICT', version: { increment: 1 } },
+          });
+          throw new ConflictException(
+            `Live calendar slot is no longer free (${liveCheck.reason}). Proposal marked STALE_CONFLICT — pick a new time.`,
+          );
+        }
+
+        // REAL PROVIDER EVENT CREATION — NEVER generates synthetic live event IDs!
+        const createdLive = await this.createLiveProviderEvent(cal, proposal);
+        providerEventId = createdLive.providerEventId;
+        meetingLink = createdLive.meetingLink;
+        bookedStatus = 'BOOKED';
+      } else {
+        providerEventId = `sandbox_evt_${crypto.randomBytes(6).toString('hex')}`;
+        bookedStatus = 'BOOKED_SANDBOX';
+      }
+
+      const [updatedProposal, createdEvent] = await prisma.$transaction(async (tx) => {
+        const p = await tx.meetingProposal.update({
+          where: { id: proposal.id },
           data: {
-            workspaceId: params.workspaceId,
-            calendarAccountId: cal.id,
-            ownerUserId: params.userId,
+            status: bookedStatus,
             providerEventId,
-            title: proposal.title,
-            description: proposal.notes,
-            location: proposal.location,
-            startAt: proposal.proposedStartAt,
-            endAt: proposal.proposedEndAt,
-            timezone: proposal.timezone,
-            status: 'CONFIRMED',
-            organizerEmail: cal.emailAddress,
-            attendeesJson: proposal.attendeesJson as Prisma.InputJsonValue,
+            version: { increment: 1 },
           },
         });
-      }
-      await tx.auditLog.create({
-        data: {
-          workspaceId: params.workspaceId,
-          userId: params.userId,
-          action: 'calendar.meeting.booked',
-          resource: 'MeetingProposal',
-          resourceId: proposal.id,
-          details: { bookedStatus, title: proposal.title, startAt: proposal.proposedStartAt.toISOString() },
-        },
+        let ev = null;
+        if (cal) {
+          ev = await tx.calendarEvent.create({
+            data: {
+              workspaceId: params.workspaceId,
+              calendarAccountId: cal.id,
+              ownerUserId: params.userId,
+              providerEventId,
+              title: proposal.title,
+              description: proposal.notes,
+              location: proposal.location,
+              meetingLink,
+              startAt: proposal.proposedStartAt,
+              endAt: proposal.proposedEndAt,
+              timezone: proposal.timezone,
+              status: 'CONFIRMED',
+              organizerEmail: cal.emailAddress,
+              attendeesJson: proposal.attendeesJson as Prisma.InputJsonValue,
+            },
+          });
+        }
+        await tx.auditLog.create({
+          data: {
+            workspaceId: params.workspaceId,
+            userId: params.userId,
+            action: 'calendar.meeting.booked',
+            resource: 'MeetingProposal',
+            resourceId: proposal.id,
+            details: { bookedStatus, providerEventId, title: proposal.title, startAt: proposal.proposedStartAt.toISOString() },
+          },
+        });
+        return [p, ev];
       });
-      return [p, ev];
-    });
 
-    return {
-      ok: true,
-      deliveryMode: isLiveConnected ? ('LIVE' as const) : ('SANDBOX_LOCAL' as const),
-      proposal: updatedProposal,
-      event: createdEvent,
-      notice: isLiveConnected
-        ? 'Meeting booked cleanly.'
-        : 'Meeting saved to your local/sandbox calendar (external Google/Outlook Calendar OAuth not connected — no external invites sent).',
-    };
+      return {
+        ok: true,
+        deliveryMode: bookedStatus === 'BOOKED' ? ('LIVE' as const) : ('SANDBOX_LOCAL' as const),
+        proposal: updatedProposal,
+        event: createdEvent,
+        notice:
+          bookedStatus === 'BOOKED'
+            ? `Meeting accepted by external calendar provider (event ID: ${providerEventId}).`
+            : 'Meeting saved to your local/sandbox calendar (external Google/Outlook Calendar OAuth not connected — no external invites sent).',
+      };
+    } catch (err) {
+      if (err instanceof ConflictException) {
+        throw err;
+      }
+      // Provider rejected or failed — mark FAILED honestly, NEVER report BOOKED or LIVE!
+      await prisma.meetingProposal.updateMany({
+        where: { id: proposal.id, status: 'BOOKING' },
+        data: { status: 'FAILED', version: { increment: 1 } },
+      });
+      throw err;
+    }
   }
 
   async cancelMeetingProposal(workspaceId: string, userId: string, proposalId: string) {

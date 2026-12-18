@@ -15,6 +15,8 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message: string | string[] = 'Internal server error';
     let details: unknown;
+    let code: string | undefined;
+    let warnings: unknown;
 
     if (exception instanceof ZodError) {
       status = HttpStatus.BAD_REQUEST;
@@ -28,6 +30,8 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       } else if (typeof resp === 'object' && resp !== null) {
         const obj = resp as Record<string, unknown>;
         message = (obj.message as string | string[]) ?? exception.message;
+        if (typeof obj.code === 'string') code = obj.code;
+        if (Array.isArray(obj.warnings)) warnings = obj.warnings;
       }
     } else if (exception instanceof Error) {
       this.logger.error(
@@ -40,6 +44,8 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       statusCode: status,
       error: HttpStatus[status] ?? 'ERROR',
       message,
+      ...(code ? { code } : {}),
+      ...(warnings ? { warnings } : {}),
       ...(details ? { details } : {}),
       timestamp: new Date().toISOString(),
     });

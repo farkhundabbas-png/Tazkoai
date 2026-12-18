@@ -259,7 +259,7 @@ export default function RiderPortalPage() {
                           });
                           const j = await resp.json();
                           if (!resp.ok) throw new Error(j.message || 'Proof upload failed');
-                          setProofPhotoUrl(j.proofPhotoUrl);
+                          setProofPhotoUrl(j.proofPhotoUrl || (j.proofUploaded ? `Uploaded (${Math.round((j.sizeBytes || 0) / 1024)} KB)` : ''));
                           setStatusMsg('📸 Delivery proof photo uploaded securely!');
                         } catch (err) {
                           setError(err instanceof Error ? err.message : 'Proof upload failed');

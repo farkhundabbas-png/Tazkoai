@@ -78,6 +78,24 @@ interface UiState {
   showToast: (msg: string) => void;
 }
 
+export function wipeAllOfflineBriefingClientCaches() {
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('tazko_offline_briefing_')) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const useUiStore = create<UiState>((set) => ({
   activeView: 'today',
   nextGenSection: 'payments',
@@ -93,13 +111,7 @@ export const useUiStore = create<UiState>((set) => ({
   navigateToFeature: (activeView, section) =>
     set((s) => ({ activeView, nextGenSection: section ?? s.nextGenSection })),
   setActiveWorkspaceId: (activeWorkspaceId) => {
-    if (typeof window !== 'undefined') {
-      try {
-        window.localStorage.removeItem('tazko_offline_briefing_v1');
-      } catch {
-        // ignore storage errors
-      }
-    }
+    wipeAllOfflineBriefingClientCaches();
     set({ activeWorkspaceId, selectedConversationId: null });
   },
   setSelectedConversationId: (selectedConversationId) => set({ selectedConversationId }),

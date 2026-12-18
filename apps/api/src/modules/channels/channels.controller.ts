@@ -7,6 +7,7 @@ import { getPlanEntitlements, type ChannelProvider } from '@tazko/shared';
 import { z } from 'zod';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
+import { CalendarService } from '../executive-mail/calendar.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -38,7 +39,10 @@ export class ChannelsController {
   private readonly widgetRateBucket = new Map<string, { count: number; resetAt: number }>();
   private readonly oauthStateStore = new Map<string, { workspaceId: string; provider: ChannelProvider; expiresAt: number }>();
 
-  constructor(@Inject(RealtimeService) private readonly realtime: RealtimeService) {}
+  constructor(
+    @Inject(RealtimeService) private readonly realtime: RealtimeService,
+    @Inject(CalendarService) private readonly calendarService: CalendarService,
+  ) {}
 
   @RequirePermission('inbox:read')
   @Get('workspaces/:workspaceId/channels')
@@ -162,9 +166,17 @@ export class ChannelsController {
     if (!state || !code) {
       throw new BadRequestException('OAuth callback missing required state or code parameter');
     }
+    const upper = providerRaw.toUpperCase();
+    if (upper === 'GOOGLE_CALENDAR' || upper === 'MICROSOFT_CALENDAR') {
+      return this.calendarService.completeCalendarOAuthCallback({
+        provider: upper,
+        state,
+        code,
+      });
+    }
     const entry = this.oauthStateStore.get(state);
     this.oauthStateStore.delete(state); // single-use CSRF state token!
-    if (!entry || entry.expiresAt < Date.now() || entry.provider !== providerRaw.toUpperCase()) {
+    if (!entry || entry.expiresAt < Date.now() || entry.provider !== upper) {
       throw new UnauthorizedException('Invalid or expired OAuth CSRF state token');
     }
     return {

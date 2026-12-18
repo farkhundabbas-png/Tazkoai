@@ -2,7 +2,7 @@
 
 import { apiFetch } from '@/lib/api';
 import { getDukanCopy } from '@/lib/dukanCopy';
-import { useUiStore, type NavView, type UserSummary, type WorkspaceSummary } from '@/lib/store';
+import { useUiStore, wipeAllOfflineBriefingClientCaches, type NavView, type UserSummary, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getLanguageByCode, TAZKO_LANGUAGES } from '@tazko/shared';
 import { useRouter } from 'next/navigation';
@@ -161,9 +161,7 @@ export function TazkoShell() {
         workspaceId: activeWorkspace.id,
         body: { mode },
       });
-      if (typeof window !== 'undefined') {
-        window.localStorage.removeItem('tazko_offline_briefing_v1');
-      }
+      wipeAllOfflineBriefingClientCaches();
       if (mode === 'PERSONAL_MAIL') {
         setActiveView('mail_talk');
       } else if (mode === 'DUKAN' && !['today', 'inbox', 'orders', 'khata', 'dukan_hub', 'admin'].includes(activeView)) {
@@ -208,7 +206,7 @@ export function TazkoShell() {
   async function logout() {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     window.localStorage.removeItem('tazko_token');
-    window.localStorage.removeItem('tazko_offline_briefing_v1');
+    wipeAllOfflineBriefingClientCaches();
     router.push('/login');
   }
 
@@ -515,6 +513,7 @@ export function TazkoShell() {
               <PersonalMailView
                 workspace={activeWorkspace}
                 activeTab={effectiveMailTab}
+                currentUserId={data.user.id}
                 onOpenVoice={() => setVoiceOpen(true)}
               />
             ) : (

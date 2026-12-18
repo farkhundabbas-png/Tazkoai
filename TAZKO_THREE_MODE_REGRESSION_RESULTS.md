@@ -9,8 +9,8 @@
 | Suite | Command | Result | Details |
 | --- | --- | --- | --- |
 | Monorepo Build (`@tazko/api`, `@tazko/worker`, `@tazko/web`) | `pnpm --filter @tazko/api run build`, `@tazko/worker`, `@tazko/web` | **PASS (0 errors)** | Clean TypeScript strict compilation & Next.js 15 production build |
-| Full Vitest Unit + Real PostgreSQL Integration Suite | `TAZKO_RUN_INTEGRATION=1 pnpm test` | **PASS (`12/12` files, `69/69` tests)** | Includes all 62 existing tests + 7 new `three-mode-executive-mail.test.ts` multi-assertion tests (`16.9s`) |
-| Full Playwright Automated Browser E2E Suite | `pnpm run test:e2e -- --reporter=list` | **PASS (`9/9` scenarios)** | `0` console/page errors across desktop, `375px`/`390px`/`320px` mobile, RTL, Dark Mode, Dukan 5-tab, Personal Mail 4-tab, and Business Pro (`25.2s`) |
+| Full Vitest Unit + Real PostgreSQL Integration Suite | `TAZKO_RUN_INTEGRATION=1 pnpm test` | **PASS (`13/13` files, `74/74` tests)** | Includes all 62 prior tests + 7 `three-mode-executive-mail.test.ts` + 5 new negative/positive `three-mode-security-closure.test.ts` (`14.68s`) |
+| Full Playwright Automated Browser E2E Suite | `pnpm run test:e2e -- --reporter=list` | **PASS (`9/9` scenarios)** | `0` console/page errors across desktop, `375px`/`390px`/`320px` mobile, RTL, Dark Mode, Dukan 5-tab, Personal Mail 4-tab + Full Mailbox + Offline Audio + Cache Wipe, and Business Pro (`30.6s`) |
 | Live Azure OpenAI (`gpt-5.6-luna`) Executive Voice Verification | Live `POST /api/v1/workspaces/:id/voice/turn` on owner workspace | **PASS (`3/3` turns)** | Natural Roman Urdu replies grounded in `get_calendar_schedule`, `get_waiting_on_radar`, and `get_personal_vault` with `provider=azure_openai/gpt-5.6-luna` and zero fallback |
 
 ## 2. New Three-Mode Integration Tests (`tests/integration/three-mode-executive-mail.test.ts`)
@@ -38,7 +38,15 @@
 - **Query 2:** `"Kin logon ke email reply ka intezar hai?"` -> `azure_openai/gpt-5.6-luna` -> *"Filhal kisi ke email reply ka intezar nahi hai; 24 ghanton se zyada purana bhi koi pending reply nahi."*
 - **Query 3:** `"Meri bookings ya bills vault mein kya hai?"` -> `azure_openai/gpt-5.6-luna` -> *"Aap ke personal vault mein filhaal koi booking ya bill mojood nahi hai."*
 
-## 5. Pending Owner Acceptance
+## 5. Security & Functional Closure Regression Suite (`tests/integration/three-mode-security-closure.test.ts`)
+
+1. **Calendar OAuth PKCE & Authoritative Booking:** Verified single-use PKCE state persistence & replay rejection (`401`), cross-provider callback rejection (`401`), real Google token exchange (`code_verifier` sent), event sync, missing `expectedVersion` (`400`), provider rejection (`502` + `FAILED`, NEVER synthetic live event ID), live `freeBusy` conflict (`409`), 2x simultaneous booking lock (`[201, 409]`), real provider `id` persistence, and Google token revocation on disconnect.
+2. **Scheduled Send Authorization & Tamper Detection:** Verified `PENDING_REVIEW` scheduling blocked (`403`, `approvedAt` remains `null`), missing/stale `expectedVersion` rejected (`400`/`409`), and post-schedule DB body tamper blocked by worker binding-hash verification (never executed).
+3. **Actual Pre-Send Guardrail Enforcement:** Verified forgotten attachment & CNIC/password secret leaks block direct composer (`409 PRE_SEND_GUARDRAIL_BLOCK`) and Action Queue execute (`409`), while explicit `acknowledgeWarnings: true` succeeds cleanly.
+4. **Honest Safe Unsubscribe (RFC 8058 + SSRF + `mailto:`):** Verified local mute never reports external unsubscribe (`LOCAL_MUTE_ONLY`), missing `confirmUnsubscribe: true` fails (`400`), no header reports `UNSUPPORTED`, loopback SSRF blocked (`403`), valid RFC 8058 POST returns `PROVIDER_ACCEPTED`, and `mailto:` creates an approval-gated `PENDING_REVIEW` draft (`MAILTO_DRAFT_CREATED`).
+5. **Offline Voice Audio, Thread Operations & Rider Proof Upload:** Verified playable WAV audio payload (`SYNTHETIC_LOCAL_WAV`), colleague isolation (`cached: false`), expired auto-purge, thread mark-unread/mark-read/archive, and public rider multipart PNG upload (`201`, `proofUploaded: true`, zero `workspaceId` leakage, DB `proofPhotoUrl` persisted).
+
+## 6. Pending Owner Acceptance
 
 - Live browser microphone walkthrough of `PERSONAL_MAIL` mode (`Talk`, `Smart Inbox`, `Calendar`, `My DNA`) in Roman Urdu & English.
 - Live Google Calendar / Microsoft Outlook Calendar OAuth connection once `GOOGLE_CLIENT_ID`/`SECRET` or `MICROSOFT_CLIENT_ID`/`SECRET` are supplied in `.env`.

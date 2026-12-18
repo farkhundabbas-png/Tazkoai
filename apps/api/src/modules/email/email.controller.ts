@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   ForbiddenException,
@@ -20,6 +21,10 @@ import { decryptSecret, encryptSecret } from '@tazko/security';
 import { AiGateway, type AiProviderConfig, type AiProviderName } from '@tazko/ai';
 import { type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { EmailConnectorsService, type EmailProviderCredentials, type EmailScopePreset } from './email-connectors.service.js';
+import {
+  evaluateOutboundEmailGuardrails,
+  hasBlockingHighGuardrails,
+} from '../executive-mail/executive-mail.service.js';
 import {
   appendSignatureOnce,
   buildAccountSignature,
@@ -85,6 +90,8 @@ const ingestEmailSchema = z.object({
   direction: z.enum(['INBOUND', 'OUTBOUND', 'DRAFT']).default('INBOUND'),
   projectTag: z.string().max(80).optional(),
   labels: z.array(z.string()).optional(),
+  listUnsubscribeHeader: z.string().max(1000).optional(),
+  listUnsubscribePostHeader: z.string().max(200).optional(),
   attachments: z
     .array(
       z.object({
@@ -109,6 +116,8 @@ const composeSendSchema = z.object({
   bodyHtml: z.string().optional(),
   appendSignature: z.boolean().default(true),
   scheduleFor: z.string().datetime().optional(),
+  attachmentCount: z.number().int().nonnegative().default(0),
+  acknowledgeWarnings: z.boolean().default(false),
 });
 
 @ApiTags('email')
@@ -637,7 +646,15 @@ export class EmailController {
     @Req() req: AuthenticatedRequest,
     @Param('workspaceId') workspaceId: string,
     @Param('threadId') threadId: string,
-    @Body() body: { priority?: string; reason?: string; isArchived?: boolean; isRead?: boolean },
+    @Body()
+    body: {
+      priority?: string;
+      reason?: string;
+      isArchived?: boolean;
+      isRead?: boolean;
+      labels?: string[];
+      projectTag?: string | null;
+    },
   ) {
     const authReq = req;
     const member = await this.assertMember(authReq, workspaceId);
@@ -656,12 +673,31 @@ export class EmailController {
         ...(body.reason ? { priorityReason: body.reason } : {}),
         ...(typeof body.isArchived === 'boolean' ? { isArchived: body.isArchived } : {}),
         ...(body.isRead === true ? { unreadCount: 0 } : {}),
+        ...(body.isRead === false ? { unreadCount: Math.max(1, thread.unreadCount) } : {}),
+        ...(Array.isArray(body.labels) ? { labelsJson: body.labels as Prisma.InputJsonValue } : {}),
+        ...(body.projectTag !== undefined ? { projectTag: body.projectTag } : {}),
       },
     });
-    if (body.isRead === true) {
-      await this.prisma.emailMessage.updateMany({ where: { threadId }, data: { isRead: true } });
+    if (typeof body.isRead === 'boolean') {
+      await this.prisma.emailMessage.updateMany({ where: { threadId }, data: { isRead: body.isRead } });
     }
-    return { thread: { id: updated.id, priority: updated.priority, priorityReason: updated.priorityReason, isArchived: updated.isArchived } };
+    if (typeof body.isArchived === 'boolean') {
+      await this.prisma.emailMessage.updateMany({
+        where: { threadId, folder: { in: ['INBOX', 'ARCHIVE'] } },
+        data: { folder: body.isArchived ? 'ARCHIVE' : 'INBOX' },
+      });
+    }
+    return {
+      thread: {
+        id: updated.id,
+        priority: updated.priority,
+        priorityReason: updated.priorityReason,
+        isArchived: updated.isArchived,
+        unreadCount: updated.unreadCount,
+        labels: Array.isArray(updated.labelsJson) ? updated.labelsJson : [],
+        projectTag: updated.projectTag,
+      },
+    };
   }
 
   /**
@@ -713,6 +749,8 @@ export class EmailController {
         labels: d.labels ?? ['INBOX'],
         sentAt: new Date(),
         receivedAt: new Date(),
+        listUnsubscribeHeader: d.listUnsubscribeHeader ?? null,
+        listUnsubscribePostHeader: d.listUnsubscribePostHeader ?? null,
         attachments: (d.attachments ?? []).map((a) => ({
           filename: sanitizeEmailFilename(a.filename),
           mimeType: a.mimeType,
@@ -805,6 +843,24 @@ export class EmailController {
         finalBodyPlain,
         ...saved,
       };
+    }
+
+    // ACTUAL PRE-SEND SAFEGUARD ENFORCEMENT on real composer sends!
+    const preSendWarnings = evaluateOutboundEmailGuardrails({
+      mode: d.mode,
+      subject,
+      bodyPlain: d.bodyPlain,
+      to: d.to,
+      cc: d.cc,
+      bcc: d.bcc,
+      attachmentCount: d.attachmentCount,
+    });
+    if (hasBlockingHighGuardrails(preSendWarnings) && !d.acknowledgeWarnings) {
+      throw new ConflictException({
+        code: 'PRE_SEND_GUARDRAIL_BLOCK',
+        message: 'Email blocked by high-severity pre-send safeguards. Review warnings or pass acknowledgeWarnings: true to send.',
+        warnings: preSendWarnings,
+      });
     }
 
     // Attempt real external provider send
@@ -983,6 +1039,8 @@ export class EmailController {
       labels: string[];
       sentAt?: Date | null;
       receivedAt: Date;
+      listUnsubscribeHeader?: string | null;
+      listUnsubscribePostHeader?: string | null;
       attachments: Array<{
         providerAttachmentId?: string | null;
         filename: string;
@@ -1100,6 +1158,8 @@ export class EmailController {
         sentAt: env.sentAt ?? null,
         receivedAt: env.receivedAt,
         contentHash,
+        listUnsubscribeHeader: env.listUnsubscribeHeader ?? null,
+        listUnsubscribePostHeader: env.listUnsubscribePostHeader ?? null,
       },
       update: {
         isRead: env.isRead,
