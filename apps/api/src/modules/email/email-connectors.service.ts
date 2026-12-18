@@ -5,11 +5,36 @@ import { prisma } from '@tazko/database';
 import { decryptSecret, encryptSecret, hashToken, validateSafeExternalUrlWithDns } from '@tazko/security';
 import {
   buildRfc822Email,
+  cleanEmailSnippet,
+  decodeHtmlEntities,
   htmlToPlainText,
   sanitizeEmailFilename,
   sanitizeEmailHtml,
   splitQuotedEmailBody,
 } from './email-utils.js';
+
+export type EmailSyncRange = '7d' | '30d' | '90d' | '1y' | 'all';
+
+export function normalizeSyncRange(raw?: string | null): EmailSyncRange {
+  const v = (raw ?? '').toLowerCase().trim();
+  if (v === '7d' || v === '30d' || v === '90d' || v === '1y' || v === 'all') return v;
+  return '30d';
+}
+
+export function computeSyncRangeAfterDate(range: EmailSyncRange, now = new Date()): Date | null {
+  if (range === 'all') return null;
+  const days = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : 365;
+  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+}
+
+export const OUTLOOK_SYNC_FOLDERS: Array<{ apiName: string; canonicalFolder: string }> = [
+  { apiName: 'inbox', canonicalFolder: 'INBOX' },
+  { apiName: 'sentitems', canonicalFolder: 'SENT' },
+  { apiName: 'drafts', canonicalFolder: 'DRAFTS' },
+  { apiName: 'archive', canonicalFolder: 'ARCHIVE' },
+  { apiName: 'junkemail', canonicalFolder: 'SPAM' },
+  { apiName: 'deleteditems', canonicalFolder: 'TRASH' },
+];
 
 type EmailFetchFn = typeof globalThis.fetch;
 let emailOAuthHttpFetch: EmailFetchFn = (...args) => globalThis.fetch(...args);
@@ -65,6 +90,8 @@ export interface SyncedEmailEnvelope {
   labels: string[];
   sentAt?: Date | null;
   receivedAt: Date;
+  listUnsubscribeHeader?: string | null;
+  listUnsubscribePostHeader?: string | null;
   attachments: Array<{
     providerAttachmentId?: string | null;
     filename: string;
@@ -413,122 +440,581 @@ export class EmailConnectorsService {
   }
 
   /**
-   * Incremental mailbox synchronization (Gmail history.list + threads.get; Microsoft Graph delta; IMAP checkpoint).
+   * Polite rate-limit & transient-error fetch wrapper for Gmail API & Microsoft Graph:
+   * - Retries HTTP 429, transient 5xx, and Gmail 403 rateLimitExceeded/quotaExceeded/backendError
+   *   using Retry-After or bounded jittered exponential backoff.
+   * - Never retries HTTP 401 so callers can cleanly refresh the OAuth access token once.
+   */
+  private async fetchProviderWithBackoff(url: string, init: RequestInit, maxAttempts = 4): Promise<Response> {
+    let lastResp: Response | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const resp = await emailOAuthHttpFetch(url, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(20000),
+      });
+      lastResp = resp;
+      if (resp.ok || resp.status === 401 || resp.status === 404) return resp;
+
+      let retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 504);
+      if (!retryable && resp.status === 403) {
+        const errClone = await resp.clone().json().catch(() => null) as {
+          error?: { errors?: Array<{ reason?: string }> };
+        } | null;
+        const reasons = (errClone?.error?.errors ?? []).map((e) => e.reason ?? '');
+        if (reasons.some((r) => GMAIL_RATE_LIMIT_REASONS.has(r))) retryable = true;
+      }
+      if (!retryable || attempt === maxAttempts - 1) return resp;
+
+      const retryAfterSec = Number(resp.headers.get('retry-after') ?? '0');
+      const delayMs = retryAfterSec > 0
+        ? Math.min(15_000, retryAfterSec * 1000)
+        : Math.min(12_000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    return lastResp!;
+  }
+
+  /**
+   * Fetches a single resumable historical page of Gmail messages across Inbox, Sent, Drafts, Archive, Spam & Trash.
+   * Supports full nextPageToken pagination without any 20- or 50-message cap.
+   */
+  async fetchGmailBackfillPage(params: {
+    creds: EmailProviderCredentials;
+    range: EmailSyncRange;
+    pageToken?: string | null;
+    pageSize?: number;
+    accountEmail?: string | null;
+    includeSpamTrash?: boolean;
+  }): Promise<{
+    ok: boolean;
+    authExpired?: boolean;
+    messages: SyncedEmailEnvelope[];
+    nextPageToken: string | null;
+    resultSizeEstimate: number | null;
+    baselineHistoryId: string | null;
+    error?: string;
+  }> {
+    if (!params.creds.accessToken) {
+      return {
+        ok: false,
+        authExpired: true,
+        messages: [],
+        nextPageToken: params.pageToken ?? null,
+        resultSizeEstimate: null,
+        baselineHistoryId: null,
+        error: 'Gmail not authenticated',
+      };
+    }
+    try {
+      const headers = { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' };
+      const pageSize = Math.max(10, Math.min(params.pageSize ?? 100, 200));
+
+      let baselineHistoryId: string | null = null;
+      if (!params.pageToken) {
+        const profResp = await this.fetchProviderWithBackoff(
+          'https://gmail.googleapis.com/gmail/v1/users/me/profile',
+          { headers },
+        );
+        if (profResp.status === 401) {
+          return {
+            ok: false,
+            authExpired: true,
+            messages: [],
+            nextPageToken: null,
+            resultSizeEstimate: null,
+            baselineHistoryId: null,
+            error: 'Gmail token expired (401)',
+          };
+        }
+        if (profResp.ok) {
+          const prof = (await profResp.json().catch(() => ({}))) as { historyId?: string };
+          baselineHistoryId = prof.historyId ?? null;
+        }
+      }
+
+      const qs = new URLSearchParams({
+        maxResults: String(pageSize),
+        includeSpamTrash: params.includeSpamTrash === false ? 'false' : 'true',
+      });
+      const afterDate = computeSyncRangeAfterDate(params.range);
+      if (afterDate) {
+        const y = afterDate.getUTCFullYear();
+        const m = String(afterDate.getUTCMonth() + 1).padStart(2, '0');
+        const d = String(afterDate.getUTCDate()).padStart(2, '0');
+        qs.set('q', `after:${y}/${m}/${d}`);
+      }
+      if (params.pageToken) qs.set('pageToken', params.pageToken);
+
+      const listResp = await this.fetchProviderWithBackoff(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages?${qs.toString()}`,
+        { headers },
+      );
+      if (listResp.status === 401) {
+        return {
+          ok: false,
+          authExpired: true,
+          messages: [],
+          nextPageToken: params.pageToken ?? null,
+          resultSizeEstimate: null,
+          baselineHistoryId,
+          error: 'Gmail token expired (401)',
+        };
+      }
+      if (!listResp.ok) {
+        return {
+          ok: false,
+          messages: [],
+          nextPageToken: params.pageToken ?? null,
+          resultSizeEstimate: null,
+          baselineHistoryId,
+          error: `Gmail messages.list HTTP ${listResp.status}`,
+        };
+      }
+
+      const listJson = (await listResp.json()) as {
+        messages?: Array<{ id?: string }>;
+        nextPageToken?: string;
+        resultSizeEstimate?: number;
+      };
+      const uniqueIds = Array.from(
+        new Set((listJson.messages ?? []).map((m) => m.id).filter((id): id is string => Boolean(id))),
+      );
+
+      const envelopes: SyncedEmailEnvelope[] = [];
+      const concurrency = 8;
+      for (let i = 0; i < uniqueIds.length; i += concurrency) {
+        const batch = uniqueIds.slice(i, i + concurrency);
+        const batchResults = await Promise.all(
+          batch.map(async (msgId) => {
+            const msgResp = await this.fetchProviderWithBackoff(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}?format=full`,
+              { headers },
+            );
+            if (!msgResp.ok) return null;
+            const raw = (await msgResp.json()) as Record<string, unknown>;
+            return this.mapGmailPayloadToEnvelope(raw, params.accountEmail);
+          }),
+        );
+        for (const env of batchResults) {
+          if (env) envelopes.push(env);
+        }
+      }
+
+      return {
+        ok: true,
+        messages: envelopes,
+        nextPageToken: listJson.nextPageToken ?? null,
+        resultSizeEstimate: typeof listJson.resultSizeEstimate === 'number' ? listJson.resultSizeEstimate : null,
+        baselineHistoryId,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        messages: [],
+        nextPageToken: params.pageToken ?? null,
+        resultSizeEstimate: null,
+        baselineHistoryId: null,
+        error: err instanceof Error ? err.message : 'Gmail backfill error',
+      };
+    }
+  }
+
+  /**
+   * Paginated Gmail incremental history.list sync (follows ALL history nextPageTokens so no event is ever skipped).
+   */
+  async fetchGmailIncrementalChanges(params: {
+    creds: EmailProviderCredentials;
+    startHistoryId: string;
+    accountEmail?: string | null;
+  }): Promise<{
+    ok: boolean;
+    authExpired?: boolean;
+    cursorResetRequired?: boolean;
+    messages: SyncedEmailEnvelope[];
+    nextHistoryId: string | null;
+    error?: string;
+  }> {
+    if (!params.creds.accessToken) {
+      return { ok: false, authExpired: true, messages: [], nextHistoryId: params.startHistoryId, error: 'Gmail not authenticated' };
+    }
+    try {
+      const headers = { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' };
+      let pageToken: string | undefined;
+      let latestHistoryId: string = params.startHistoryId;
+      const changedIds = new Set<string>();
+
+      for (let page = 0; page < 50; page++) {
+        const qs = new URLSearchParams({
+          startHistoryId: params.startHistoryId,
+          maxResults: '500',
+        });
+        qs.append('historyTypes', 'messageAdded');
+        qs.append('historyTypes', 'labelAdded');
+        qs.append('historyTypes', 'labelRemoved');
+        if (pageToken) qs.set('pageToken', pageToken);
+
+        const histResp = await this.fetchProviderWithBackoff(
+          `https://gmail.googleapis.com/gmail/v1/users/me/history?${qs.toString()}`,
+          { headers },
+        );
+        if (histResp.status === 401) {
+          return { ok: false, authExpired: true, messages: [], nextHistoryId: params.startHistoryId, error: 'Gmail token expired (401)' };
+        }
+        if (histResp.status === 404) {
+          return { ok: true, cursorResetRequired: true, messages: [], nextHistoryId: null };
+        }
+        if (!histResp.ok) {
+          return { ok: false, messages: [], nextHistoryId: params.startHistoryId, error: `Gmail history.list HTTP ${histResp.status}` };
+        }
+        const histJson = (await histResp.json()) as {
+          historyId?: string;
+          nextPageToken?: string;
+          history?: Array<{
+            messagesAdded?: Array<{ message?: { id?: string } }>;
+            labelsAdded?: Array<{ message?: { id?: string } }>;
+            labelsRemoved?: Array<{ message?: { id?: string } }>;
+          }>;
+        };
+        if (histJson.historyId) latestHistoryId = histJson.historyId;
+        for (const h of histJson.history ?? []) {
+          for (const a of h.messagesAdded ?? []) if (a.message?.id) changedIds.add(a.message.id);
+          for (const a of h.labelsAdded ?? []) if (a.message?.id) changedIds.add(a.message.id);
+          for (const a of h.labelsRemoved ?? []) if (a.message?.id) changedIds.add(a.message.id);
+        }
+        if (!histJson.nextPageToken) break;
+        pageToken = histJson.nextPageToken;
+      }
+
+      const ids = Array.from(changedIds);
+      const envelopes: SyncedEmailEnvelope[] = [];
+      const concurrency = 8;
+      for (let i = 0; i < ids.length; i += concurrency) {
+        const batch = ids.slice(i, i + concurrency);
+        const res = await Promise.all(
+          batch.map(async (msgId) => {
+            const msgResp = await this.fetchProviderWithBackoff(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}?format=full`,
+              { headers },
+            );
+            if (!msgResp.ok) return null;
+            const raw = (await msgResp.json()) as Record<string, unknown>;
+            return this.mapGmailPayloadToEnvelope(raw, params.accountEmail);
+          }),
+        );
+        for (const env of res) if (env) envelopes.push(env);
+      }
+
+      return { ok: true, messages: envelopes, nextHistoryId: latestHistoryId };
+    } catch (err) {
+      return {
+        ok: false,
+        messages: [],
+        nextHistoryId: params.startHistoryId,
+        error: err instanceof Error ? err.message : 'Gmail incremental sync error',
+      };
+    }
+  }
+
+  /**
+   * Fetches one resumable paginated page across Microsoft Graph mail folders (Inbox, Sent, Drafts, Archive, Junk/Spam, Deleted/Trash).
+   */
+  async fetchOutlookBackfillPage(params: {
+    creds: EmailProviderCredentials;
+    range: EmailSyncRange;
+    cursorJson?: string | null;
+    pageSize?: number;
+    accountEmail?: string | null;
+  }): Promise<{
+    ok: boolean;
+    authExpired?: boolean;
+    messages: SyncedEmailEnvelope[];
+    nextCursorJson: string | null;
+    deltaLinks: Record<string, string>;
+    done: boolean;
+    error?: string;
+  }> {
+    if (!params.creds.accessToken) {
+      return { ok: false, authExpired: true, messages: [], nextCursorJson: params.cursorJson ?? null, deltaLinks: {}, done: false, error: 'Outlook not authenticated' };
+    }
+    try {
+      const mailboxPrefix = params.creds.sharedMailbox
+        ? `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(params.creds.sharedMailbox)}`
+        : 'https://graph.microsoft.com/v1.0/me';
+      const pageSize = Math.max(10, Math.min(params.pageSize ?? 100, 200));
+
+      let cursor: { folderIdx: number; nextLink: string | null; deltaLinks: Record<string, string> } = {
+        folderIdx: 0,
+        nextLink: null,
+        deltaLinks: {},
+      };
+      if (params.cursorJson) {
+        try {
+          const parsed = JSON.parse(params.cursorJson) as typeof cursor;
+          if (typeof parsed.folderIdx === 'number') cursor = parsed;
+        } catch {
+          // start fresh
+        }
+      }
+
+      if (cursor.folderIdx >= OUTLOOK_SYNC_FOLDERS.length) {
+        return { ok: true, messages: [], nextCursorJson: null, deltaLinks: cursor.deltaLinks, done: true };
+      }
+
+      const folderSpec = OUTLOOK_SYNC_FOLDERS[cursor.folderIdx]!;
+      const afterDate = computeSyncRangeAfterDate(params.range);
+      const selectFields =
+        'id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,replyTo,body,bodyPreview,isRead,isDraft,importance,receivedDateTime,sentDateTime,hasAttachments,internetMessageHeaders';
+      const filterParam = afterDate ? `&$filter=receivedDateTime ge ${afterDate.toISOString()}` : '';
+      const url =
+        cursor.nextLink ||
+        `${mailboxPrefix}/mailFolders/${folderSpec.apiName}/messages/delta?$top=${pageSize}&$select=${selectFields}${filterParam}`;
+
+      const resp = await this.fetchProviderWithBackoff(url, {
+        headers: { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' },
+      });
+      if (resp.status === 401) {
+        return {
+          ok: false,
+          authExpired: true,
+          messages: [],
+          nextCursorJson: params.cursorJson ?? null,
+          deltaLinks: cursor.deltaLinks,
+          done: false,
+          error: 'Outlook token expired (401)',
+        };
+      }
+      if (resp.status === 404 && !cursor.nextLink) {
+        const nextIdx = cursor.folderIdx + 1;
+        const done = nextIdx >= OUTLOOK_SYNC_FOLDERS.length;
+        return {
+          ok: true,
+          messages: [],
+          nextCursorJson: done ? null : JSON.stringify({ folderIdx: nextIdx, nextLink: null, deltaLinks: cursor.deltaLinks }),
+          deltaLinks: cursor.deltaLinks,
+          done,
+        };
+      }
+      if (!resp.ok) {
+        return {
+          ok: false,
+          messages: [],
+          nextCursorJson: params.cursorJson ?? null,
+          deltaLinks: cursor.deltaLinks,
+          done: false,
+          error: `Microsoft Graph HTTP ${resp.status}`,
+        };
+      }
+
+      const json = (await resp.json()) as {
+        value?: Array<Record<string, unknown>>;
+        '@odata.nextLink'?: string;
+        '@odata.deltaLink'?: string;
+      };
+      const envelopes = (json.value ?? [])
+        .filter((m) => !('@removed' in m))
+        .map((m) => this.mapGraphMessageToEnvelope(m, folderSpec.canonicalFolder, params.accountEmail));
+
+      const nextDeltaLinks = { ...cursor.deltaLinks };
+      if (json['@odata.deltaLink']) {
+        nextDeltaLinks[folderSpec.apiName] = json['@odata.deltaLink'];
+      }
+
+      if (json['@odata.nextLink']) {
+        return {
+          ok: true,
+          messages: envelopes,
+          nextCursorJson: JSON.stringify({
+            folderIdx: cursor.folderIdx,
+            nextLink: json['@odata.nextLink'],
+            deltaLinks: nextDeltaLinks,
+          }),
+          deltaLinks: nextDeltaLinks,
+          done: false,
+        };
+      }
+
+      const nextIdx = cursor.folderIdx + 1;
+      const done = nextIdx >= OUTLOOK_SYNC_FOLDERS.length;
+      return {
+        ok: true,
+        messages: envelopes,
+        nextCursorJson: done ? null : JSON.stringify({ folderIdx: nextIdx, nextLink: null, deltaLinks: nextDeltaLinks }),
+        deltaLinks: nextDeltaLinks,
+        done,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        messages: [],
+        nextCursorJson: params.cursorJson ?? null,
+        deltaLinks: {},
+        done: false,
+        error: err instanceof Error ? err.message : 'Outlook backfill error',
+      };
+    }
+  }
+
+  /**
+   * Paginated Microsoft Graph incremental delta sync across all tracked Outlook folders.
+   */
+  async fetchOutlookIncrementalChanges(params: {
+    creds: EmailProviderCredentials;
+    checkpoint?: string | null;
+    accountEmail?: string | null;
+  }): Promise<{
+    ok: boolean;
+    authExpired?: boolean;
+    cursorResetRequired?: boolean;
+    messages: SyncedEmailEnvelope[];
+    nextCheckpoint: string | null;
+    error?: string;
+  }> {
+    if (!params.creds.accessToken) {
+      return { ok: false, authExpired: true, messages: [], nextCheckpoint: params.checkpoint ?? null, error: 'Outlook not authenticated' };
+    }
+    let deltaLinks: Record<string, string> = {};
+    if (params.checkpoint) {
+      if (params.checkpoint.startsWith('{')) {
+        try {
+          deltaLinks = JSON.parse(params.checkpoint) as Record<string, string>;
+        } catch {
+          deltaLinks = {};
+        }
+      } else if (params.checkpoint.startsWith('https://graph.microsoft.com/')) {
+        deltaLinks = { inbox: params.checkpoint };
+      }
+    }
+    const keys = Object.keys(deltaLinks);
+    if (keys.length === 0) {
+      return { ok: true, cursorResetRequired: true, messages: [], nextCheckpoint: null };
+    }
+
+    const envelopes: SyncedEmailEnvelope[] = [];
+    const updatedLinks: Record<string, string> = { ...deltaLinks };
+    try {
+      for (const apiName of keys) {
+        const canonicalFolder =
+          OUTLOOK_SYNC_FOLDERS.find((f) => f.apiName === apiName)?.canonicalFolder ?? 'INBOX';
+        let nextUrl: string | undefined = deltaLinks[apiName];
+        for (let page = 0; page < 50 && nextUrl; page++) {
+          const resp = await this.fetchProviderWithBackoff(nextUrl, {
+            headers: { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' },
+          });
+          if (resp.status === 401) {
+            return { ok: false, authExpired: true, messages: [], nextCheckpoint: params.checkpoint ?? null, error: 'Outlook token expired (401)' };
+          }
+          if (resp.status === 410) {
+            return { ok: true, cursorResetRequired: true, messages: [], nextCheckpoint: null };
+          }
+          if (!resp.ok) {
+            return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: `Microsoft Graph delta HTTP ${resp.status}` };
+          }
+          const json = (await resp.json()) as {
+            value?: Array<Record<string, unknown>>;
+            '@odata.nextLink'?: string;
+            '@odata.deltaLink'?: string;
+          };
+          for (const m of json.value ?? []) {
+            if (!('@removed' in m)) {
+              envelopes.push(this.mapGraphMessageToEnvelope(m, canonicalFolder, params.accountEmail));
+            }
+          }
+          if (json['@odata.deltaLink']) {
+            updatedLinks[apiName] = json['@odata.deltaLink'];
+          }
+          nextUrl = json['@odata.nextLink'];
+        }
+      }
+      return { ok: true, messages: envelopes, nextCheckpoint: JSON.stringify(updatedLinks) };
+    } catch (err) {
+      return {
+        ok: false,
+        messages: [],
+        nextCheckpoint: params.checkpoint ?? null,
+        error: err instanceof Error ? err.message : 'Outlook incremental sync error',
+      };
+    }
+  }
+
+  /**
+   * Backward-compatible wrapper preserved for existing callers; now delegates to paginated sync!
    */
   async syncMailbox(params: {
     provider: string;
     creds: EmailProviderCredentials;
     checkpoint?: string | null;
     maxMessages?: number;
+    range?: EmailSyncRange;
+    accountEmail?: string | null;
   }): Promise<{
     ok: boolean;
+    authExpired?: boolean;
     messages: SyncedEmailEnvelope[];
     nextCheckpoint: string | null;
     cursorResetRequired?: boolean;
     error?: string;
   }> {
     const p = params.provider.toUpperCase();
-    const max = Math.min(params.maxMessages ?? 20, 50);
+    const range = params.range ?? '30d';
 
     if (p === 'GMAIL') {
-      if (!params.creds.accessToken) {
-        return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: 'Gmail not authenticated' };
+      if (params.checkpoint) {
+        const inc = await this.fetchGmailIncrementalChanges({
+          creds: params.creds,
+          startHistoryId: params.checkpoint,
+          accountEmail: params.accountEmail,
+        });
+        if (!inc.cursorResetRequired) {
+          return {
+            ok: inc.ok,
+            authExpired: inc.authExpired,
+            messages: inc.messages,
+            nextCheckpoint: inc.nextHistoryId,
+            error: inc.error,
+          };
+        }
       }
-      try {
-        const headers = { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' };
-        let messageIds: string[] = [];
-        let nextCheckpoint: string | null = params.checkpoint ?? null;
-        let cursorResetRequired = false;
-
-        if (params.checkpoint) {
-          const histResp = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(params.checkpoint)}&historyTypes=messageAdded&maxResults=${max}`,
-            { headers, signal: AbortSignal.timeout(15000) },
-          );
-          if (histResp.status === 404) {
-            cursorResetRequired = true;
-          } else if (histResp.ok) {
-            const histJson = (await histResp.json()) as {
-              historyId?: string;
-              history?: Array<{ messagesAdded?: Array<{ message?: { id?: string } }> }>;
-            };
-            nextCheckpoint = histJson.historyId ?? nextCheckpoint;
-            for (const h of histJson.history ?? []) {
-              for (const added of h.messagesAdded ?? []) {
-                if (added.message?.id) messageIds.push(added.message.id);
-              }
-            }
-          }
-        }
-
-        if (!params.checkpoint || cursorResetRequired) {
-          const listResp = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${max}`,
-            { headers, signal: AbortSignal.timeout(15000) },
-          );
-          if (!listResp.ok) {
-            return { ok: false, messages: [], nextCheckpoint, error: `Gmail messages.list HTTP ${listResp.status}` };
-          }
-          const listJson = (await listResp.json()) as { messages?: Array<{ id?: string }> };
-          messageIds = (listJson.messages ?? []).map((m) => m.id).filter((id): id is string => Boolean(id));
-          const profResp = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
-            headers,
-            signal: AbortSignal.timeout(10000),
-          });
-          if (profResp.ok) {
-            const prof = (await profResp.json()) as { historyId?: string };
-            if (prof.historyId) nextCheckpoint = prof.historyId;
-          }
-        }
-
-        const uniqueIds = Array.from(new Set(messageIds)).slice(0, max);
-        const envelopes: SyncedEmailEnvelope[] = [];
-        for (const msgId of uniqueIds) {
-          const msgResp = await fetch(
-            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}?format=full`,
-            { headers, signal: AbortSignal.timeout(15000) },
-          );
-          if (!msgResp.ok) continue;
-          const raw = (await msgResp.json()) as Record<string, unknown>;
-          envelopes.push(this.mapGmailPayloadToEnvelope(raw));
-        }
-        return { ok: true, messages: envelopes, nextCheckpoint, cursorResetRequired };
-      } catch (err) {
-        return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: err instanceof Error ? err.message : 'Gmail sync error' };
-      }
+      const page = await this.fetchGmailBackfillPage({
+        creds: params.creds,
+        range,
+        pageSize: params.maxMessages ?? 100,
+        accountEmail: params.accountEmail,
+      });
+      return {
+        ok: page.ok,
+        authExpired: page.authExpired,
+        messages: page.messages,
+        nextCheckpoint: page.baselineHistoryId ?? params.checkpoint ?? null,
+        cursorResetRequired: Boolean(params.checkpoint),
+        error: page.error,
+      };
     }
 
     if (p === 'OUTLOOK') {
-      if (!params.creds.accessToken) {
-        return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: 'Outlook not authenticated' };
-      }
-      try {
-        const mailboxPrefix = params.creds.sharedMailbox
-          ? `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(params.creds.sharedMailbox)}`
-          : 'https://graph.microsoft.com/v1.0/me';
-        const url = params.checkpoint?.startsWith('https://graph.microsoft.com/')
-          ? params.checkpoint
-          : `${mailboxPrefix}/mailFolders/inbox/messages/delta?$top=${max}&$select=id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,replyTo,body,bodyPreview,isRead,isDraft,importance,receivedDateTime,sentDateTime,hasAttachments`;
-        const resp = await fetch(url, {
-          headers: { Authorization: `Bearer ${params.creds.accessToken}`, Accept: 'application/json' },
-          signal: AbortSignal.timeout(15000),
+      if (params.checkpoint) {
+        const inc = await this.fetchOutlookIncrementalChanges({
+          creds: params.creds,
+          checkpoint: params.checkpoint,
+          accountEmail: params.accountEmail,
         });
-        if (!resp.ok) {
-          return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: `Microsoft Graph delta HTTP ${resp.status}` };
+        if (!inc.cursorResetRequired) {
+          return inc;
         }
-        const json = (await resp.json()) as {
-          value?: Array<Record<string, unknown>>;
-          '@odata.deltaLink'?: string;
-        };
-        const envelopes: SyncedEmailEnvelope[] = (json.value ?? []).map((m) => this.mapGraphMessageToEnvelope(m));
-        return {
-          ok: true,
-          messages: envelopes,
-          nextCheckpoint: json['@odata.deltaLink'] ?? params.checkpoint ?? null,
-        };
-      } catch (err) {
-        return { ok: false, messages: [], nextCheckpoint: params.checkpoint ?? null, error: err instanceof Error ? err.message : 'Outlook sync error' };
       }
+      const page = await this.fetchOutlookBackfillPage({
+        creds: params.creds,
+        range,
+        pageSize: params.maxMessages ?? 100,
+        accountEmail: params.accountEmail,
+      });
+      return {
+        ok: page.ok,
+        authExpired: page.authExpired,
+        messages: page.messages,
+        nextCheckpoint: Object.keys(page.deltaLinks).length > 0 ? JSON.stringify(page.deltaLinks) : params.checkpoint ?? null,
+        cursorResetRequired: Boolean(params.checkpoint),
+        error: page.error,
+      };
     }
 
     return {
@@ -655,7 +1141,7 @@ export class EmailConnectorsService {
     };
   }
 
-  private mapGmailPayloadToEnvelope(raw: Record<string, unknown>): SyncedEmailEnvelope {
+  private mapGmailPayloadToEnvelope(raw: Record<string, unknown>, accountEmail?: string | null): SyncedEmailEnvelope {
     const payload = (raw.payload ?? {}) as {
       headers?: Array<{ name?: string; value?: string }>;
       body?: { data?: string };
@@ -698,7 +1184,9 @@ export class EmailConnectorsService {
     walk(payload as Record<string, unknown>);
 
     const rawHtml = htmlParts.join('\n');
-    const bodyPlain = (plainParts.join('\n\n') || htmlToPlainText(rawHtml)).slice(0, 16_000);
+    const rawPlain = plainParts.length > 0 ? decodeHtmlEntities(plainParts.join('\n\n')) : htmlToPlainText(rawHtml);
+    const fallbackSnippet = typeof raw.snippet === 'string' ? cleanEmailSnippet(raw.snippet, 400) : '';
+    const bodyPlain = (rawPlain || fallbackSnippet).slice(0, 16_000);
     const split = splitQuotedEmailBody(bodyPlain);
     const { sanitized } = rawHtml ? sanitizeEmailHtml(rawHtml) : { sanitized: null };
     const parseList = (v: string) =>
@@ -706,10 +1194,33 @@ export class EmailConnectorsService {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    const fromRaw = header('From');
+    const fromRaw = decodeHtmlEntities(header('From'));
     const emailMatch = fromRaw.match(/<([^>]+)>/);
     const fromEmail = (emailMatch?.[1] ?? fromRaw).trim() || 'unknown@unknown';
     const fromName = emailMatch ? fromRaw.replace(/<[^>]+>/, '').replace(/"/g, '').trim() : null;
+    const isSentByOwner =
+      labels.includes('SENT') ||
+      (Boolean(accountEmail) && fromEmail.toLowerCase() === accountEmail!.toLowerCase());
+
+    const folder = labels.includes('SPAM')
+      ? 'SPAM'
+      : labels.includes('TRASH')
+        ? 'TRASH'
+        : labels.includes('DRAFT')
+          ? 'DRAFTS'
+          : labels.includes('INBOX')
+            ? 'INBOX'
+            : labels.includes('SENT')
+              ? 'SENT'
+              : 'ARCHIVE';
+
+    const direction: 'INBOUND' | 'OUTBOUND' | 'DRAFT' = labels.includes('DRAFT')
+      ? 'DRAFT'
+      : isSentByOwner && !labels.includes('INBOX')
+        ? 'OUTBOUND'
+        : isSentByOwner && Boolean(accountEmail) && fromEmail.toLowerCase() === accountEmail!.toLowerCase()
+          ? 'OUTBOUND'
+          : 'INBOUND';
 
     return {
       providerMessageId: String(raw.id ?? crypto.randomUUID()),
@@ -717,14 +1228,14 @@ export class EmailConnectorsService {
       internetMessageId: header('Message-ID') || null,
       inReplyTo: header('In-Reply-To') || null,
       references: (header('References') || '').split(/\s+/).filter(Boolean).slice(0, 30),
-      direction: labels.includes('SENT') ? 'OUTBOUND' : labels.includes('DRAFT') ? 'DRAFT' : 'INBOUND',
+      direction,
       fromEmail,
       fromName,
       replyTo: header('Reply-To') || null,
       toRecipients: parseList(header('To')),
       ccRecipients: parseList(header('Cc')),
       bccRecipients: parseList(header('Bcc')),
-      subject: header('Subject') || '(No Subject)',
+      subject: decodeHtmlEntities(header('Subject')) || '(No Subject)',
       bodyPlain,
       latestVisibleText: split.latestVisibleText,
       bodyHtmlSanitized: sanitized,
@@ -732,19 +1243,25 @@ export class EmailConnectorsService {
       isRead: !labels.includes('UNREAD'),
       isDraft: labels.includes('DRAFT'),
       isImportant: labels.includes('IMPORTANT') || labels.includes('STARRED'),
-      folder: labels.includes('SENT') ? 'SENT' : labels.includes('DRAFT') ? 'DRAFTS' : labels.includes('INBOX') ? 'INBOX' : 'ARCHIVE',
+      folder,
       labels,
       sentAt: header('Date') ? new Date(header('Date')) : null,
       receivedAt: raw.internalDate ? new Date(Number(raw.internalDate)) : new Date(),
+      listUnsubscribeHeader: header('List-Unsubscribe') || null,
+      listUnsubscribePostHeader: header('List-Unsubscribe-Post') || null,
       attachments,
     };
   }
 
-  private mapGraphMessageToEnvelope(m: Record<string, unknown>): SyncedEmailEnvelope {
+  private mapGraphMessageToEnvelope(
+    m: Record<string, unknown>,
+    canonicalFolder = 'INBOX',
+    accountEmail?: string | null,
+  ): SyncedEmailEnvelope {
     const bodyObj = (m.body ?? {}) as { contentType?: string; content?: string };
     const isHtml = String(bodyObj.contentType ?? '').toLowerCase() === 'html';
     const rawContent = String(bodyObj.content ?? m.bodyPreview ?? '');
-    const bodyPlain = (isHtml ? htmlToPlainText(rawContent) : rawContent).slice(0, 16_000);
+    const bodyPlain = (isHtml ? htmlToPlainText(rawContent) : decodeHtmlEntities(rawContent)).slice(0, 16_000);
     const split = splitQuotedEmailBody(bodyPlain);
     const { sanitized } = isHtml ? sanitizeEmailHtml(rawContent) : { sanitized: null };
     const fromObj = (m.from as { emailAddress?: { address?: string; name?: string } } | undefined)?.emailAddress;
@@ -754,6 +1271,19 @@ export class EmailConnectorsService {
             .map((r) => (r as { emailAddress?: { address?: string } })?.emailAddress?.address ?? '')
             .filter(Boolean)
         : [];
+    const headersArr = Array.isArray(m.internetMessageHeaders)
+      ? (m.internetMessageHeaders as Array<{ name?: string; value?: string }>)
+      : [];
+    const graphHeader = (name: string) =>
+      headersArr.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? null;
+    const fromEmail = (fromObj?.address ?? 'unknown@unknown').trim();
+    const isDraft = Boolean(m.isDraft) || canonicalFolder === 'DRAFTS';
+    const isOutbound =
+      canonicalFolder === 'SENT' ||
+      (Boolean(accountEmail) && fromEmail.toLowerCase() === accountEmail!.toLowerCase());
+    const labels: string[] = [canonicalFolder];
+    if (!m.isRead) labels.push('UNREAD');
+    if (String(m.importance ?? '').toLowerCase() === 'high') labels.push('IMPORTANT');
 
     return {
       providerMessageId: String(m.id ?? crypto.randomUUID()),
@@ -761,25 +1291,27 @@ export class EmailConnectorsService {
       internetMessageId: typeof m.internetMessageId === 'string' ? m.internetMessageId : null,
       inReplyTo: null,
       references: [],
-      direction: m.isDraft ? 'DRAFT' : 'INBOUND',
-      fromEmail: fromObj?.address ?? 'unknown@unknown',
-      fromName: fromObj?.name ?? null,
+      direction: isDraft ? 'DRAFT' : isOutbound ? 'OUTBOUND' : 'INBOUND',
+      fromEmail,
+      fromName: fromObj?.name ? decodeHtmlEntities(fromObj.name) : null,
       replyTo: null,
       toRecipients: mapRecips(m.toRecipients),
       ccRecipients: mapRecips(m.ccRecipients),
       bccRecipients: [],
-      subject: String(m.subject ?? '(No Subject)'),
+      subject: decodeHtmlEntities(String(m.subject ?? '')) || '(No Subject)',
       bodyPlain,
       latestVisibleText: split.latestVisibleText,
       bodyHtmlSanitized: sanitized,
       hasQuotedContent: split.hasQuotedContent,
       isRead: Boolean(m.isRead),
-      isDraft: Boolean(m.isDraft),
+      isDraft,
       isImportant: String(m.importance ?? '').toLowerCase() === 'high',
-      folder: m.isDraft ? 'DRAFTS' : 'INBOX',
-      labels: [],
+      folder: canonicalFolder,
+      labels,
       sentAt: typeof m.sentDateTime === 'string' ? new Date(m.sentDateTime) : null,
       receivedAt: typeof m.receivedDateTime === 'string' ? new Date(m.receivedDateTime) : new Date(),
+      listUnsubscribeHeader: graphHeader('List-Unsubscribe'),
+      listUnsubscribePostHeader: graphHeader('List-Unsubscribe-Post'),
       attachments: [],
     };
   }

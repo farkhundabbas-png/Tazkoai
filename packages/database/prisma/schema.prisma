@@ -971,7 +971,16 @@ model CommunicationAccount {
   encryptedCredentials String?
   oauthScopesJson     Json      @default("[]")
   imapConfigJson      Json?
-  syncCheckpoint      String?   // Gmail historyId | Graph deltaLink | IMAP UID
+  syncCheckpoint      String?   // Gmail historyId | Graph deltaLink JSON | IMAP UID
+  syncRange           String    @default("30d") // 7d | 30d | 90d | 1y | all
+  backfillStatus      String    @default("IDLE") // IDLE | QUEUED | SYNCING | COMPLETED | CANCELLED | ERROR
+  backfillPageToken   String?
+  backfillSyncedCount Int       @default(0)
+  backfillTotalEst    Int?
+  backfillStartedAt   DateTime?
+  backfillCompletedAt DateTime?
+  syncCancelRequested Boolean   @default(false)
+  lastFullRangeSynced String?
   lastSyncedAt        DateTime?
   lastError           String?
   signatureName       String?
@@ -1009,6 +1018,11 @@ model EmailThread {
   priorityReason     String?
   priorityLockedByUser Boolean @default(false)
   needsReply         Boolean   @default(false)
+  folder             String    @default("INBOX") // INBOX | SENT | DRAFTS | ARCHIVE | SPAM | TRASH
+  hasSent            Boolean   @default(false)
+  hasDraft           Boolean   @default(false)
+  isSpam             Boolean   @default(false)
+  isTrash            Boolean   @default(false)
   isArchived         Boolean   @default(false)
   isStarred          Boolean   @default(false)
   labelsJson         Json      @default("[]")
@@ -1027,6 +1041,7 @@ model EmailThread {
 
   @@unique([accountId, providerThreadId])
   @@index([workspaceId, lastMessageAt])
+  @@index([workspaceId, accountId, folder, lastMessageAt])
   @@index([workspaceId, priority, needsReply])
 }
 

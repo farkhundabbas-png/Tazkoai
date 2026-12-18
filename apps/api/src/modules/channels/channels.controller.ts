@@ -1,5 +1,6 @@
 import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, HttpException, HttpStatus, Inject, Param, Post, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
+import crypto from 'node:crypto';
 import { ApiTags } from '@nestjs/swagger';
 import { CONNECTOR_REGISTRY, getConnector, type ConnectorCredentials } from '@tazko/connectors';
 import { prisma } from '@tazko/database';
@@ -9,6 +10,7 @@ import { z } from 'zod';
 import { PublicRoute, RequirePermission, type AuthenticatedRequest } from '../../common/auth.guard.js';
 import { RealtimeService } from '../../common/realtime.gateway.js';
 import { EmailConnectorsService } from '../email/email-connectors.service.js';
+import { EmailSyncService } from '../email/email-sync.service.js';
 import { CalendarService } from '../executive-mail/calendar.service.js';
 
 const ENC_KEY = () => process.env.ENCRYPTION_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -45,6 +47,7 @@ export class ChannelsController {
     @Inject(RealtimeService) private readonly realtime: RealtimeService,
     @Inject(CalendarService) private readonly calendarService: CalendarService,
     @Inject(EmailConnectorsService) private readonly emailConnectors: EmailConnectorsService,
+    @Inject(EmailSyncService) private readonly emailSync: EmailSyncService,
   ) {}
 
   @RequirePermission('inbox:read')
@@ -160,6 +163,39 @@ export class ChannelsController {
   }
 
   @PublicRoute()
+  @Post('internal/worker/email-sync')
+  async executeWorkerEmailSync(
+    @Headers('x-worker-secret') workerSecret: string | undefined,
+    @Body()
+    body: {
+      workspaceId?: string;
+      accountId?: string;
+      mode?: 'incremental' | 'backfill';
+      range?: string;
+      maxPages?: number;
+    },
+  ) {
+    const expected = process.env.SESSION_SECRET ?? 'tazko-dev-worker-secret';
+    const provided = workerSecret ?? '';
+    const ok =
+      provided.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(expected, 'utf8'));
+    if (!ok) {
+      throw new UnauthorizedException('Invalid internal worker secret');
+    }
+    if (!body?.workspaceId || !body?.accountId) {
+      throw new BadRequestException('workspaceId and accountId are required');
+    }
+    return this.emailSync.runAccountSync({
+      workspaceId: body.workspaceId,
+      accountId: body.accountId,
+      mode: body.mode === 'backfill' ? 'backfill' : 'incremental',
+      range: (body.range as '7d' | '30d' | '90d' | '1y' | 'all' | undefined),
+      maxPages: body.maxPages ?? 5,
+    });
+  }
+
+  @PublicRoute()
   @Get('oauth/:provider/callback')
   async handleOAuthCallback(
     @Param('provider') providerRaw: string,
@@ -208,6 +244,8 @@ export class ChannelsController {
         state,
         code,
       });
+      // Immediately enqueue durable 30-day historical backfill (no blocking on OAuth redirect!)
+      await this.emailSync.enqueueBackfillJob(result.workspaceId, result.accountId, '30d', true).catch(() => {});
       if (wantsHtmlRedirect) {
         reply.redirect(`${webBase}/?oauth=connected&provider=${encodeURIComponent(upper.toLowerCase())}`);
         return;

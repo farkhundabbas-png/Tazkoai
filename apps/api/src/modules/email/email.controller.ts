@@ -20,7 +20,13 @@ import { Prisma, prisma } from '@tazko/database';
 import { decryptSecret, encryptSecret } from '@tazko/security';
 import { AiGateway, type AiProviderConfig, type AiProviderName } from '@tazko/ai';
 import { type AuthenticatedRequest } from '../../common/auth.guard.js';
-import { EmailConnectorsService, type EmailProviderCredentials, type EmailScopePreset } from './email-connectors.service.js';
+import {
+  EmailConnectorsService,
+  normalizeSyncRange,
+  type EmailProviderCredentials,
+  type EmailScopePreset,
+} from './email-connectors.service.js';
+import { EmailSyncService } from './email-sync.service.js';
 import {
   evaluateOutboundEmailGuardrails,
   hasBlockingHighGuardrails,
@@ -129,6 +135,7 @@ export class EmailController {
 
   constructor(
     @Inject(EmailConnectorsService) private readonly connectors: EmailConnectorsService,
+    @Inject(EmailSyncService) private readonly emailSync: EmailSyncService,
   ) {}
 
   private async assertMember(req: AuthenticatedRequest, workspaceId: string) {
@@ -185,6 +192,7 @@ export class EmailController {
     const member = await this.assertMember(authReq, workspaceId);
     const rows = await this.prisma.communicationAccount.findMany({
       where: { workspaceId, provider: { in: ['GMAIL', 'OUTLOOK', 'IMAP_SMTP'] } },
+      include: { _count: { select: { threads: true, messages: true } } },
       orderBy: [{ ownershipScope: 'asc' }, { createdAt: 'asc' }],
     });
     const visible = rows.filter((a) => this.canAccessAccount(a, authReq.auth!.userId, member?.role));
@@ -200,6 +208,15 @@ export class EmailController {
         allowedUserIds: Array.isArray(a.allowedUserIdsJson) ? a.allowedUserIdsJson : [],
         status: a.status,
         syncStatus: a.syncStatus,
+        syncRange: a.syncRange,
+        backfillStatus: a.backfillStatus,
+        backfillSyncedCount: a.backfillSyncedCount,
+        backfillTotalEst: a.backfillTotalEst,
+        backfillStartedAt: a.backfillStartedAt,
+        backfillCompletedAt: a.backfillCompletedAt,
+        lastFullRangeSynced: a.lastFullRangeSynced,
+        threadCount: a._count.threads,
+        messageCount: a._count.messages,
         canRead: a.canRead,
         canSend: a.canSend,
         canDraft: a.canDraft,
@@ -332,6 +349,7 @@ export class EmailController {
         ...(typeof body.canDraft === 'boolean' ? { canDraft: body.canDraft } : {}),
         ...(typeof body.defaultLanguage === 'string' ? { defaultLanguage: body.defaultLanguage } : {}),
         ...(typeof body.defaultTone === 'string' ? { defaultTone: body.defaultTone } : {}),
+        ...(typeof body.syncRange === 'string' ? { syncRange: normalizeSyncRange(body.syncRange) } : {}),
         ...(typeof body.signatureName === 'string' ? { signatureName: body.signatureName } : {}),
         ...(typeof body.signatureTitle === 'string' ? { signatureTitle: body.signatureTitle } : {}),
         ...(typeof body.signatureCompany === 'string' ? { signatureCompany: body.signatureCompany } : {}),
@@ -429,6 +447,15 @@ export class EmailController {
     @Req() req: AuthenticatedRequest,
     @Param('workspaceId') workspaceId: string,
     @Param('accountId') accountId: string,
+    @Body()
+    body?: {
+      mode?: 'incremental' | 'backfill';
+      range?: string;
+      resetCursor?: boolean;
+      async?: boolean;
+      maxPages?: number;
+      pageSize?: number;
+    },
   ) {
     const authReq = req;
     const member = await this.assertMember(authReq, workspaceId);
@@ -437,33 +464,127 @@ export class EmailController {
     if (!this.canAccessAccount(account, authReq.auth!.userId, member?.role)) {
       throw new ForbiddenException('Access denied');
     }
-    const creds = this.decryptAccountCreds(account.encryptedCredentials);
-    const synced = await this.connectors.syncMailbox({
-      provider: account.provider,
-      creds,
-      checkpoint: account.syncCheckpoint,
+
+    const range = body?.range ? normalizeSyncRange(body.range) : normalizeSyncRange(account.syncRange);
+    const requestedBackfill = body?.mode === 'backfill' || Boolean(body?.range && body.range !== account.lastFullRangeSynced);
+
+    if (body?.async && requestedBackfill) {
+      await this.emailSync.enqueueBackfillJob(workspaceId, accountId, range, body?.resetCursor !== false);
+      // Run page 1 immediately in background (non-blocking) or let worker pick it up cleanly
+      void this.emailSync
+        .runAccountSync({ workspaceId, accountId, mode: 'backfill', range, resetCursor: false, maxPages: 3, pageSize: body?.pageSize ?? 100 })
+        .catch(() => {});
+      return {
+        ok: true,
+        queued: true,
+        accountId,
+        mode: 'backfill',
+        range,
+        backfillStatus: 'QUEUED',
+      };
+    }
+
+    const result = await this.emailSync.runAccountSync({
+      workspaceId,
+      accountId,
+      mode: requestedBackfill ? 'backfill' : (body?.mode ?? 'incremental'),
+      range,
+      resetCursor: Boolean(body?.resetCursor),
+      maxPages: body?.maxPages ?? (requestedBackfill ? 10 : 5),
+      pageSize: body?.pageSize ?? 100,
     });
-    let persisted = 0;
-    for (const env of synced.messages) {
-      await this.upsertEmailEnvelope(workspaceId, account.id, env);
-      persisted += 1;
+
+    return {
+      accountId,
+      ...result,
+    };
+  }
+
+  @Get('accounts/:accountId/sync-status')
+  async getAccountSyncStatus(
+    @Req() req: AuthenticatedRequest,
+    @Param('workspaceId') workspaceId: string,
+    @Param('accountId') accountId: string,
+  ) {
+    const authReq = req;
+    const member = await this.assertMember(authReq, workspaceId);
+    const account = await this.prisma.communicationAccount.findFirst({
+      where: { id: accountId, workspaceId },
+      include: { _count: { select: { threads: true, messages: true } } },
+    });
+    if (!account) throw new NotFoundException('Email account not found');
+    if (!this.canAccessAccount(account, authReq.auth!.userId, member?.role)) {
+      throw new ForbiddenException('Access denied');
+    }
+    return {
+      accountId: account.id,
+      provider: account.provider,
+      status: account.status,
+      syncStatus: account.syncStatus,
+      syncRange: account.syncRange,
+      backfillStatus: account.backfillStatus,
+      backfillSyncedCount: account.backfillSyncedCount,
+      backfillTotalEst: account.backfillTotalEst,
+      backfillStartedAt: account.backfillStartedAt,
+      backfillCompletedAt: account.backfillCompletedAt,
+      lastFullRangeSynced: account.lastFullRangeSynced,
+      hasResumeCursor: Boolean(account.backfillPageToken),
+      cancelRequested: account.syncCancelRequested,
+      lastSyncedAt: account.lastSyncedAt,
+      lastError: account.lastError,
+      threadCount: account._count.threads,
+      messageCount: account._count.messages,
+    };
+  }
+
+  @Post('accounts/:accountId/sync/cancel')
+  async cancelAccountSync(
+    @Req() req: AuthenticatedRequest,
+    @Param('workspaceId') workspaceId: string,
+    @Param('accountId') accountId: string,
+  ) {
+    const authReq = req;
+    const member = await this.assertMember(authReq, workspaceId);
+    const account = await this.prisma.communicationAccount.findFirst({ where: { id: accountId, workspaceId } });
+    if (!account) throw new NotFoundException('Email account not found');
+    if (!this.canAccessAccount(account, authReq.auth!.userId, member?.role)) {
+      throw new ForbiddenException('Access denied');
     }
     await this.prisma.communicationAccount.update({
       where: { id: accountId },
       data: {
-        syncStatus: synced.ok ? 'OK' : 'ERROR',
-        syncCheckpoint: synced.nextCheckpoint,
-        lastSyncedAt: synced.ok ? new Date() : account.lastSyncedAt,
-        lastError: synced.ok ? null : synced.error ?? 'Sync failed',
+        syncCancelRequested: true,
+        backfillStatus: account.backfillStatus === 'QUEUED' ? 'CANCELLED' : account.backfillStatus,
+        syncStatus: account.syncStatus === 'SYNCING' ? 'OK' : account.syncStatus,
       },
     });
-    return {
-      ok: synced.ok,
-      accountId,
-      persistedCount: persisted,
-      cursorResetRequired: Boolean(synced.cursorResetRequired),
-      error: synced.error ?? null,
-    };
+    await this.prisma.backgroundJob.updateMany({
+      where: {
+        workspaceId,
+        jobType: 'EMAIL_BACKFILL_SYNC',
+        status: 'QUEUED',
+        payload: { path: ['accountId'], equals: accountId },
+      },
+      data: { status: 'COMPLETED', completedAt: new Date(), lastError: 'Cancelled by user' },
+    });
+    return { ok: true, accountId, cancelled: true };
+  }
+
+  @Post('accounts/:accountId/reclassify')
+  async reclassifyAccount(
+    @Req() req: AuthenticatedRequest,
+    @Param('workspaceId') workspaceId: string,
+    @Param('accountId') accountId: string,
+  ) {
+    const authReq = req;
+    const member = await this.assertMember(authReq, workspaceId);
+    const account = await this.prisma.communicationAccount.findFirst({ where: { id: accountId, workspaceId } });
+    if (!account) throw new NotFoundException('Email account not found');
+    if (!this.canAccessAccount(account, authReq.auth!.userId, member?.role)) {
+      throw new ForbiddenException('Access denied');
+    }
+    const stats = await this.emailSync.reclassifyAccountThreads(workspaceId, accountId);
+    return { ok: true, accountId, ...stats };
   }
 
   // ---- Email Threads, Messages & Intelligence ----
@@ -475,57 +596,188 @@ export class EmailController {
     @Query('accountId') accountId?: string,
     @Query('provider') provider?: string,
     @Query('priority') priority?: string,
+    @Query('filter') filterRaw?: string,
     @Query('needsReply') needsReply?: string,
     @Query('unreadOnly') unreadOnly?: string,
     @Query('projectTag') projectTag?: string,
     @Query('search') search?: string,
-    @Query('folder') folder?: string,
+    @Query('folder') folderRaw?: string,
+    @Query('limit') limitRaw?: string,
+    @Query('offset') offsetRaw?: string,
   ) {
     const authReq = req;
     const member = await this.assertMember(authReq, workspaceId);
     const accessibleIds = await this.getAccessibleAccountIds(workspaceId, authReq.auth!.userId, member?.role);
-    if (accessibleIds.length === 0) return { threads: [], total: 0 };
+    const emptyCounts = { inbox: 0, sent: 0, drafts: 0, archive: 0, spam: 0, trash: 0, all: 0, important: 0, unread: 0, noise: 0 };
+    if (accessibleIds.length === 0) {
+      return { threads: [], total: 0, hasMore: false, nextOffset: 0, folderCounts: emptyCounts };
+    }
 
     if (accountId && !accessibleIds.includes(accountId)) {
       throw new ForbiddenException('Cannot access this email account');
     }
 
-    const where: Prisma.EmailThreadWhereInput = {
+    const baseScope: Prisma.EmailThreadWhereInput = {
       workspaceId,
       accountId: accountId ? accountId : { in: accessibleIds },
       ...(provider ? { account: { provider: provider.toUpperCase() } } : {}),
-      ...(priority ? { priority: priority.toUpperCase() } : {}),
-      ...(needsReply === 'true' ? { needsReply: true } : {}),
-      ...(unreadOnly === 'true' ? { unreadCount: { gt: 0 } } : {}),
-      ...(projectTag ? { projectTag: { contains: projectTag, mode: 'insensitive' } } : {}),
-      ...(folder === 'ARCHIVE' ? { isArchived: true } : { isArchived: false }),
-      ...(search
-        ? {
-            OR: [
-              { subject: { contains: search, mode: 'insensitive' } },
-              { snippet: { contains: search, mode: 'insensitive' } },
-              { projectTag: { contains: search, mode: 'insensitive' } },
-            ],
-          }
-        : {}),
     };
 
-    const threads = await this.prisma.emailThread.findMany({
-      where,
-      include: {
-        account: { select: { id: true, provider: true, displayName: true, emailAddress: true, ownershipScope: true } },
-        messages: {
-          orderBy: { receivedAt: 'desc' },
-          take: 1,
-          include: { attachments: { select: { id: true, filename: true, mimeType: true, sizeBytes: true } } },
-        },
-      },
-      orderBy: { lastMessageAt: 'desc' },
-      take: 60,
-    });
+    const folderUpper = (folderRaw ?? '').toUpperCase().trim();
+    const filterLower = (filterRaw ?? '').toLowerCase().trim();
+    const folderWhere: Prisma.EmailThreadWhereInput =
+      folderUpper === 'ALL'
+        ? { isSpam: false, isTrash: false }
+        : folderUpper === 'INBOX'
+          ? { folder: 'INBOX', isArchived: false, isSpam: false, isTrash: false }
+          : folderUpper === 'SENT'
+            ? { OR: [{ folder: 'SENT' }, { hasSent: true }], isTrash: false }
+            : folderUpper === 'DRAFTS'
+              ? { OR: [{ folder: 'DRAFTS' }, { hasDraft: true }], isTrash: false }
+              : folderUpper === 'ARCHIVE'
+                ? { OR: [{ folder: 'ARCHIVE' }, { isArchived: true }], isSpam: false, isTrash: false }
+                : folderUpper === 'SPAM'
+                  ? { OR: [{ folder: 'SPAM' }, { isSpam: true }] }
+                  : folderUpper === 'TRASH'
+                    ? { OR: [{ folder: 'TRASH' }, { isTrash: true }] }
+                    : // Default when folder omitted: active non-archived, non-spam, non-trash threads (backward-compatible)
+                      { isArchived: false, isSpam: false, isTrash: false };
 
+    const filterWhere: Prisma.EmailThreadWhereInput =
+      filterLower === 'important'
+        ? { priority: { in: ['URGENT', 'IMPORTANT'] } }
+        : filterLower === 'unread'
+          ? { unreadCount: { gt: 0 } }
+          : filterLower === 'noise'
+            ? { priority: 'LOW' }
+            : filterLower === 'meetings'
+              ? {
+                  OR: [
+                    { subject: { contains: 'meeting', mode: 'insensitive' } },
+                    { subject: { contains: 'calendar', mode: 'insensitive' } },
+                    { subject: { contains: 'invite', mode: 'insensitive' } },
+                    { subject: { contains: 'zoom', mode: 'insensitive' } },
+                    { subject: { contains: 'call', mode: 'insensitive' } },
+                    { snippet: { contains: 'meeting', mode: 'insensitive' } },
+                  ],
+                }
+              : filterLower === 'bills_travel'
+                ? {
+                    OR: [
+                      { subject: { contains: 'invoice', mode: 'insensitive' } },
+                      { subject: { contains: 'bill', mode: 'insensitive' } },
+                      { subject: { contains: 'receipt', mode: 'insensitive' } },
+                      { subject: { contains: 'statement', mode: 'insensitive' } },
+                      { subject: { contains: 'flight', mode: 'insensitive' } },
+                      { subject: { contains: 'booking', mode: 'insensitive' } },
+                      { subject: { contains: 'payment', mode: 'insensitive' } },
+                      { snippet: { contains: 'invoice', mode: 'insensitive' } },
+                    ],
+                  }
+                : {};
+
+    const searchTrim = (search ?? '').trim();
+    const searchWhere: Prisma.EmailThreadWhereInput = searchTrim
+      ? {
+          OR: [
+            { subject: { contains: searchTrim, mode: 'insensitive' } },
+            { snippet: { contains: searchTrim, mode: 'insensitive' } },
+            { projectTag: { contains: searchTrim, mode: 'insensitive' } },
+            {
+              messages: {
+                some: {
+                  OR: [
+                    { fromEmail: { contains: searchTrim, mode: 'insensitive' } },
+                    { fromName: { contains: searchTrim, mode: 'insensitive' } },
+                    { bodyPlain: { contains: searchTrim, mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
+          ],
+        }
+      : {};
+
+    const where: Prisma.EmailThreadWhereInput = {
+      AND: [
+        baseScope,
+        folderWhere,
+        filterWhere,
+        searchWhere,
+        ...(priority ? [{ priority: priority.toUpperCase() }] : []),
+        ...(needsReply === 'true' ? [{ needsReply: true }] : []),
+        ...(unreadOnly === 'true' ? [{ unreadCount: { gt: 0 } }] : []),
+        ...(projectTag ? [{ projectTag: { contains: projectTag, mode: 'insensitive' as const } }] : []),
+      ],
+    };
+
+    const limit = Math.max(1, Math.min(Number(limitRaw ?? '40') || 40, 100));
+    const offset = Math.max(0, Number(offsetRaw ?? '0') || 0);
+
+    const [
+      total,
+      threads,
+      inboxCount,
+      sentCount,
+      draftsCount,
+      archiveCount,
+      spamCount,
+      trashCount,
+      allActiveCount,
+      importantCount,
+      unreadCount,
+      noiseCount,
+    ] = await Promise.all([
+      this.prisma.emailThread.count({ where }),
+      this.prisma.emailThread.findMany({
+        where,
+        include: {
+          account: { select: { id: true, provider: true, displayName: true, emailAddress: true, ownershipScope: true } },
+          messages: {
+            orderBy: { receivedAt: 'desc' },
+            take: 1,
+            include: { attachments: { select: { id: true, filename: true, mimeType: true, sizeBytes: true } } },
+          },
+        },
+        orderBy: { lastMessageAt: 'desc' },
+        skip: offset,
+        take: limit,
+      }),
+      this.prisma.emailThread.count({ where: { ...baseScope, folder: 'INBOX', isArchived: false, isSpam: false, isTrash: false } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, OR: [{ folder: 'SENT' }, { hasSent: true }], isTrash: false } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, OR: [{ folder: 'DRAFTS' }, { hasDraft: true }], isTrash: false } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, OR: [{ folder: 'ARCHIVE' }, { isArchived: true }], isSpam: false, isTrash: false } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, OR: [{ folder: 'SPAM' }, { isSpam: true }] } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, OR: [{ folder: 'TRASH' }, { isTrash: true }] } }),
+      this.prisma.emailThread.count({ where: { ...baseScope, isSpam: false, isTrash: false } }),
+      this.prisma.emailThread.count({
+        where: { ...baseScope, isArchived: false, isSpam: false, isTrash: false, priority: { in: ['URGENT', 'IMPORTANT'] } },
+      }),
+      this.prisma.emailThread.count({
+        where: { ...baseScope, isArchived: false, isSpam: false, isTrash: false, unreadCount: { gt: 0 } },
+      }),
+      this.prisma.emailThread.count({
+        where: { ...baseScope, isArchived: false, isSpam: false, isTrash: false, priority: 'LOW' },
+      }),
+    ]);
+
+    const nextOffset = offset + threads.length;
     return {
-      total: threads.length,
+      total,
+      hasMore: nextOffset < total,
+      nextOffset,
+      folderCounts: {
+        inbox: inboxCount,
+        sent: sentCount,
+        drafts: draftsCount,
+        archive: archiveCount,
+        spam: spamCount,
+        trash: trashCount,
+        all: allActiveCount,
+        important: importantCount,
+        unread: unreadCount,
+        noise: noiseCount,
+      },
       threads: threads.map((t) => ({
         id: t.id,
         accountId: t.accountId,
@@ -538,6 +790,11 @@ export class EmailController {
         priority: t.priority,
         priorityReason: t.priorityReason,
         needsReply: t.needsReply,
+        folder: t.folder,
+        hasSent: t.hasSent,
+        hasDraft: t.hasDraft,
+        isSpam: t.isSpam,
+        isTrash: t.isTrash,
         isArchived: t.isArchived,
         isStarred: t.isStarred,
         projectTag: t.projectTag,
@@ -1017,187 +1274,11 @@ export class EmailController {
   private async upsertEmailEnvelope(
     workspaceId: string,
     accountId: string,
-    env: {
-      providerMessageId: string;
-      providerThreadId: string;
-      internetMessageId?: string | null;
-      inReplyTo?: string | null;
-      references: string[];
-      direction: 'INBOUND' | 'OUTBOUND' | 'DRAFT';
-      fromEmail: string;
-      fromName?: string | null;
-      replyTo?: string | null;
-      toRecipients: string[];
-      ccRecipients: string[];
-      bccRecipients: string[];
-      subject: string;
-      bodyPlain: string;
-      latestVisibleText: string;
-      bodyHtmlSanitized?: string | null;
-      hasQuotedContent: boolean;
-      isRead: boolean;
-      isDraft: boolean;
-      isImportant: boolean;
-      folder: string;
-      labels: string[];
-      sentAt?: Date | null;
-      receivedAt: Date;
-      listUnsubscribeHeader?: string | null;
-      listUnsubscribePostHeader?: string | null;
-      attachments: Array<{
-        providerAttachmentId?: string | null;
-        filename: string;
-        mimeType: string;
-        sizeBytes: number;
-        isInline: boolean;
-      }>;
-    },
+    env: Parameters<EmailSyncService['upsertEmailEnvelope']>[2],
     projectTag?: string,
     extraAttachments?: Array<{ filename: string; mimeType: string; sizeBytes: number; extractedText?: string }>,
   ) {
-    // Check RecipientProfile for VIP/management priority signal
-    const recipientProfile = await this.prisma.recipientProfile.findUnique({
-      where: { workspaceId_emailOrHandle: { workspaceId, emailOrHandle: env.fromEmail.toLowerCase() } },
-    });
-
-    const priorityInfo = classifyCommunicationPriority({
-      subject: env.subject,
-      latestText: env.latestVisibleText,
-      senderEmail: env.fromEmail,
-      recipientCategory: recipientProfile?.category,
-      isVipSender: recipientProfile?.isVip,
-      labels: env.labels,
-      isReplyPending: env.direction === 'INBOUND' && !env.isDraft,
-    });
-
-    const existingThread = await this.prisma.emailThread.findUnique({
-      where: { accountId_providerThreadId: { accountId, providerThreadId: env.providerThreadId } },
-    });
-
-    const participants = Array.from(
-      new Set([
-        ...(Array.isArray(existingThread?.participantsJson) ? existingThread.participantsJson.map(String) : []),
-        env.fromEmail,
-        ...env.toRecipients,
-      ]),
-    );
-
-    const thread = existingThread
-      ? await this.prisma.emailThread.update({
-          where: { id: existingThread.id },
-          data: {
-            participantsJson: participants as Prisma.InputJsonValue,
-            snippet: env.latestVisibleText.slice(0, 220),
-            messageCount: { increment: 1 },
-            unreadCount: env.isRead ? existingThread.unreadCount : existingThread.unreadCount + 1,
-            ...(existingThread.priorityLockedByUser
-              ? {}
-              : { priority: priorityInfo.priority, priorityReason: priorityInfo.reason }),
-            needsReply: env.direction === 'INBOUND' ? priorityInfo.needsReply : false,
-            ...(projectTag ? { projectTag } : {}),
-            openQuestionsJson: priorityInfo.extractedQuestions as Prisma.InputJsonValue,
-            deadlinesJson: priorityInfo.extractedDeadlines as Prisma.InputJsonValue,
-            incrementalSummary: `Latest from ${env.fromName || env.fromEmail}: ${env.latestVisibleText.slice(0, 240)}`,
-            lastMessageAt: env.receivedAt,
-          },
-        })
-      : await this.prisma.emailThread.create({
-          data: {
-            workspaceId,
-            accountId,
-            providerThreadId: env.providerThreadId,
-            subject: env.subject,
-            participantsJson: participants as Prisma.InputJsonValue,
-            snippet: env.latestVisibleText.slice(0, 220),
-            messageCount: 1,
-            unreadCount: env.isRead ? 0 : 1,
-            priority: priorityInfo.priority,
-            priorityReason: priorityInfo.reason,
-            needsReply: env.direction === 'INBOUND' ? priorityInfo.needsReply : false,
-            labelsJson: env.labels as Prisma.InputJsonValue,
-            projectTag: projectTag ?? null,
-            openQuestionsJson: priorityInfo.extractedQuestions as Prisma.InputJsonValue,
-            deadlinesJson: priorityInfo.extractedDeadlines as Prisma.InputJsonValue,
-            incrementalSummary: `${env.fromName || env.fromEmail}: ${env.latestVisibleText.slice(0, 240)}`,
-            lastMessageAt: env.receivedAt,
-          },
-        });
-
-    const contentHash = computeEmailContentHash({
-      subject: env.subject,
-      bodyPlain: env.bodyPlain,
-      fromEmail: env.fromEmail,
-      receivedAt: env.receivedAt,
-    });
-
-    const msg = await this.prisma.emailMessage.upsert({
-      where: { accountId_providerMessageId: { accountId, providerMessageId: env.providerMessageId } },
-      create: {
-        workspaceId,
-        accountId,
-        threadId: thread.id,
-        providerMessageId: env.providerMessageId,
-        internetMessageId: env.internetMessageId ?? null,
-        inReplyTo: env.inReplyTo ?? null,
-        referencesJson: env.references as Prisma.InputJsonValue,
-        direction: env.direction,
-        fromEmail: env.fromEmail,
-        fromName: env.fromName ?? null,
-        replyTo: env.replyTo ?? null,
-        toRecipientsJson: env.toRecipients as Prisma.InputJsonValue,
-        ccRecipientsJson: env.ccRecipients as Prisma.InputJsonValue,
-        bccRecipientsJson: env.bccRecipients as Prisma.InputJsonValue,
-        subject: env.subject,
-        bodyPlain: env.bodyPlain,
-        latestVisibleText: env.latestVisibleText,
-        bodyHtmlSanitized: env.bodyHtmlSanitized ?? null,
-        hasQuotedContent: env.hasQuotedContent,
-        isRead: env.isRead,
-        isDraft: env.isDraft,
-        isImportant: env.isImportant || priorityInfo.priority === 'URGENT' || priorityInfo.priority === 'IMPORTANT',
-        folder: env.folder,
-        labelsJson: env.labels as Prisma.InputJsonValue,
-        deliveryStatus: env.direction === 'DRAFT' ? 'DRAFT' : env.direction === 'OUTBOUND' ? 'SENT' : 'RECEIVED',
-        sentAt: env.sentAt ?? null,
-        receivedAt: env.receivedAt,
-        contentHash,
-        listUnsubscribeHeader: env.listUnsubscribeHeader ?? null,
-        listUnsubscribePostHeader: env.listUnsubscribePostHeader ?? null,
-      },
-      update: {
-        isRead: env.isRead,
-        labelsJson: env.labels as Prisma.InputJsonValue,
-      },
-    });
-
-    // Persist attachment metadata (+ optional extracted text from ingest)
-    const attachmentsToCreate = extraAttachments ?? env.attachments;
-    const createdAttachments: string[] = [];
-    for (const att of attachmentsToCreate) {
-      const createdAtt = await this.prisma.emailAttachment.create({
-        data: {
-          workspaceId,
-          accountId,
-          messageId: msg.id,
-          providerAttachmentId: 'providerAttachmentId' in att ? (att.providerAttachmentId ?? null) : null,
-          filename: sanitizeEmailFilename(att.filename),
-          mimeType: att.mimeType,
-          sizeBytes: att.sizeBytes,
-          isInline: 'isInline' in att ? Boolean(att.isInline) : false,
-          extractedText: 'extractedText' in att ? (att.extractedText ?? null) : null,
-        },
-      });
-      createdAttachments.push(createdAtt.id);
-    }
-
-    return {
-      threadId: thread.id,
-      messageId: msg.id,
-      priority: priorityInfo.priority,
-      priorityReason: priorityInfo.reason,
-      needsReply: priorityInfo.needsReply,
-      attachmentIds: createdAttachments,
-    };
+    return this.emailSync.upsertEmailEnvelope(workspaceId, accountId, env, projectTag, extraAttachments);
   }
 
   private async resolveWorkspaceProviderConfigs(workspaceId: string): Promise<AiProviderConfig[]> {

@@ -442,6 +442,30 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
             },
           });
         }
+      } else if (claimed.jobType === 'EMAIL_BACKFILL_SYNC' || claimed.jobType === 'EMAIL_INCREMENTAL_SYNC') {
+        const accountId = String(payload.accountId ?? '');
+        if (accountId) {
+          const apiBase = process.env.PUBLIC_API_URL ?? `http://127.0.0.1:${process.env.API_PORT ?? 4000}`;
+          const secret = process.env.SESSION_SECRET ?? 'tazko-dev-worker-secret';
+          const resp = await fetch(`${apiBase}/api/v1/internal/worker/email-sync`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-worker-secret': secret,
+            },
+            body: JSON.stringify({
+              workspaceId,
+              accountId,
+              mode: claimed.jobType === 'EMAIL_BACKFILL_SYNC' ? 'backfill' : 'incremental',
+              range: typeof payload.range === 'string' ? payload.range : undefined,
+              maxPages: claimed.jobType === 'EMAIL_BACKFILL_SYNC' ? 5 : 2,
+            }),
+            signal: AbortSignal.timeout(120_000),
+          });
+          if (!resp.ok) {
+            throw new Error(`Worker email sync HTTP ${resp.status}`);
+          }
+        }
       } else if (claimed.jobType === 'DAILY_BRIEFING_DISPATCH' || claimed.jobType === 'PAYMENT_EMAIL_RECONCILE') {
         await prisma.notification.create({
           data: {
@@ -476,12 +500,50 @@ export async function processNextJob(onlyWorkspaceId?: string): Promise<boolean>
   }
 }
 
+async function enqueuePeriodicIncrementalEmailSyncs() {
+  const staleCutoff = new Date(Date.now() - 3 * 60 * 1000);
+  const dueAccounts = await prisma.communicationAccount.findMany({
+    where: {
+      provider: { in: ['GMAIL', 'OUTLOOK'] },
+      status: 'CONNECTED',
+      syncStatus: { not: 'SYNCING' },
+      OR: [{ lastSyncedAt: null }, { lastSyncedAt: { lt: staleCutoff } }],
+    },
+    select: { id: true, workspaceId: true, syncCheckpoint: true, syncRange: true },
+    take: 20,
+  });
+  for (const acc of dueAccounts) {
+    const jobType = acc.syncCheckpoint ? 'EMAIL_INCREMENTAL_SYNC' : 'EMAIL_BACKFILL_SYNC';
+    const existing = await prisma.backgroundJob.findFirst({
+      where: {
+        workspaceId: acc.workspaceId,
+        jobType: { in: ['EMAIL_INCREMENTAL_SYNC', 'EMAIL_BACKFILL_SYNC'] },
+        status: { in: ['QUEUED', 'PROCESSING'] },
+        payload: { path: ['accountId'], equals: acc.id },
+      },
+    });
+    if (!existing) {
+      await prisma.backgroundJob.create({
+        data: {
+          workspaceId: acc.workspaceId,
+          queue: 'email_sync',
+          jobType,
+          status: 'QUEUED',
+          maxAttempts: 3,
+          payload: { accountId: acc.id, range: acc.syncRange || '30d' },
+        },
+      });
+    }
+  }
+}
+
 async function runLoop() {
-  console.log('TAZKO Worker started (unified PostgreSQL FOR UPDATE SKIP LOCKED queue with Next-Gen automations)');
+  console.log('TAZKO Worker started (unified PostgreSQL FOR UPDATE SKIP LOCKED queue with Next-Gen automations & Email Sync)');
   let tick = 0;
   while (true) {
     try {
       if (tick % 30 === 0) await recoverStaleJobs();
+      if (tick % 120 === 10) await enqueuePeriodicIncrementalEmailSyncs();
       tick++;
       const processed = await processNextJob();
       if (!processed) {

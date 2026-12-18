@@ -11,6 +11,13 @@ export interface MailEmailAccount {
   isPrivate: boolean;
   status: string;
   syncStatus?: string;
+  syncRange?: string;
+  backfillStatus?: string;
+  backfillSyncedCount?: number;
+  backfillTotalEst?: number | null;
+  lastFullRangeSynced?: string | null;
+  threadCount?: number;
+  messageCount?: number;
   canSend?: boolean;
   aiProcessingAllowed?: boolean;
   defaultLanguage?: string;
@@ -39,6 +46,11 @@ export interface MailThreadRow {
   priority: string;
   priorityReason: string | null;
   needsReply: boolean;
+  folder?: string;
+  hasSent?: boolean;
+  hasDraft?: boolean;
+  isSpam?: boolean;
+  isTrash?: boolean;
   isArchived?: boolean;
   projectTag?: string | null;
   incrementalSummary?: string | null;

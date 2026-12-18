@@ -15,6 +15,11 @@ interface EmailAccount {
   isPrivate: boolean;
   status: string;
   syncStatus: string;
+  syncRange?: string;
+  backfillStatus?: string;
+  backfillSyncedCount?: number;
+  backfillTotalEst?: number | null;
+  messageCount?: number;
   canSend: boolean;
   aiProcessingAllowed: boolean;
   defaultLanguage: string;
@@ -162,8 +167,12 @@ export function SmartEmailAndDnaView({
   const [activeTab, setActiveTab] = useState<'inbox' | 'composer' | 'accounts' | 'dna' | 'queue' | 'executive' | 'calendar' | 'vault'>('inbox');
   const [pendingGuardrailWarnings, setPendingGuardrailWarnings] = useState<Array<{ code: string; severity: string; title: string; detail: string }>>([]);
   const [filterAccountId, setFilterAccountId] = useState<string>('');
+  const [filterFolder, setFilterFolder] = useState<string>('INBOX');
   const [filterPriority, setFilterPriority] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [proSyncRange, setProSyncRange] = useState<string>('30d');
+  const [extraThreads, setExtraThreads] = useState<EmailThreadRow[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [showHtml, setShowHtml] = useState(false);
 
@@ -212,19 +221,31 @@ export function SmartEmailAndDnaView({
       apiFetch<{ accounts: EmailAccount[] }>(`/api/v1/workspaces/${workspace.id}/email/accounts`, {
         workspaceId: workspace.id,
       }),
+    refetchInterval: (q) =>
+      (q.state.data?.accounts ?? []).some(
+        (a) => a.syncStatus === 'SYNCING' || a.backfillStatus === 'SYNCING' || a.backfillStatus === 'QUEUED',
+      )
+        ? 2500
+        : false,
   });
 
   const { data: threadsData } = useQuery({
-    queryKey: ['email-threads', workspace.id, filterAccountId, filterPriority, searchQuery],
+    queryKey: ['email-threads', workspace.id, filterAccountId, filterFolder, filterPriority, searchQuery],
     queryFn: () => {
       const q = new URLSearchParams();
       if (filterAccountId) q.set('accountId', filterAccountId);
+      if (filterFolder) q.set('folder', filterFolder);
       if (filterPriority) q.set('priority', filterPriority);
       if (searchQuery.trim()) q.set('search', searchQuery.trim());
-      return apiFetch<{ threads: EmailThreadRow[]; total: number }>(
-        `/api/v1/workspaces/${workspace.id}/email/threads?${q.toString()}`,
-        { workspaceId: workspace.id },
-      );
+      q.set('limit', '40');
+      q.set('offset', '0');
+      setExtraThreads([]);
+      return apiFetch<{
+        threads: EmailThreadRow[];
+        total: number;
+        hasMore?: boolean;
+        folderCounts?: Record<string, number>;
+      }>(`/api/v1/workspaces/${workspace.id}/email/threads?${q.toString()}`, { workspaceId: workspace.id });
     },
   });
 
@@ -270,7 +291,48 @@ export function SmartEmailAndDnaView({
   });
 
   const accounts = accountsData?.accounts ?? [];
-  const threads = threadsData?.threads ?? [];
+  const firstThreads = threadsData?.threads ?? [];
+  const threads = [...firstThreads, ...extraThreads.filter((e) => !firstThreads.some((f) => f.id === e.id))];
+  const totalThreads = threadsData?.total ?? threads.length;
+  const hasMoreThreads = threads.length < totalThreads;
+  const folderCounts = threadsData?.folderCounts ?? {};
+  const activeSyncAccount = accounts.find((a) => a.id === filterAccountId) ?? accounts[0] ?? null;
+
+  async function triggerProSync(accountId: string, mode: 'incremental' | 'backfill') {
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: { mode, range: proSyncRange, async: mode === 'backfill', resetCursor: mode === 'backfill' },
+      });
+      void qc.invalidateQueries({ queryKey: ['email-accounts', workspace.id] });
+      void qc.invalidateQueries({ queryKey: ['email-threads', workspace.id] });
+      showToast(mode === 'backfill' ? `Started ${proSyncRange} historical backfill.` : 'Checked for new emails.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Email sync failed');
+    }
+  }
+
+  async function loadMoreProThreads() {
+    if (loadingMore || !hasMoreThreads) return;
+    setLoadingMore(true);
+    try {
+      const q = new URLSearchParams();
+      if (filterAccountId) q.set('accountId', filterAccountId);
+      if (filterFolder) q.set('folder', filterFolder);
+      if (filterPriority) q.set('priority', filterPriority);
+      if (searchQuery.trim()) q.set('search', searchQuery.trim());
+      q.set('limit', '40');
+      q.set('offset', String(threads.length));
+      const res = await apiFetch<{ threads: EmailThreadRow[] }>(
+        `/api/v1/workspaces/${workspace.id}/email/threads?${q.toString()}`,
+        { workspaceId: workspace.id },
+      );
+      setExtraThreads((prev) => [...prev, ...(res.threads ?? [])]);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
   const selectedThread = threadDetailData?.thread ?? null;
   const selectedThreadAlerts = (securityAlertsData?.alerts ?? []).filter((a) => a.threadId === selectedThread?.id);
   const dnaProfiles = dnaData?.profiles ?? [];
@@ -604,6 +666,19 @@ export function SmartEmailAndDnaView({
               </select>
               <select
                 className="px-2.5 py-1.5 text-xs tazko-input"
+                value={filterFolder}
+                onChange={(e) => setFilterFolder(e.target.value)}
+              >
+                <option value="INBOX">Inbox ({folderCounts.inbox ?? 0})</option>
+                <option value="SENT">Sent ({folderCounts.sent ?? 0})</option>
+                <option value="DRAFTS">Drafts ({folderCounts.drafts ?? 0})</option>
+                <option value="ARCHIVE">Archive ({folderCounts.archive ?? 0})</option>
+                <option value="SPAM">Spam ({folderCounts.spam ?? 0})</option>
+                <option value="TRASH">Trash ({folderCounts.trash ?? 0})</option>
+                <option value="ALL">All Mail ({folderCounts.all ?? 0})</option>
+              </select>
+              <select
+                className="px-2.5 py-1.5 text-xs tazko-input"
                 value={filterPriority}
                 onChange={(e) => setFilterPriority(e.target.value)}
               >
@@ -611,9 +686,49 @@ export function SmartEmailAndDnaView({
                 <option value="URGENT">Urgent</option>
                 <option value="IMPORTANT">Important</option>
                 <option value="REQUIRES_ATTENTION">Requires Attention</option>
+                <option value="INFORMATIONAL">Informational</option>
                 <option value="ROUTINE">Routine</option>
+                <option value="LOW">Noise / Low</option>
               </select>
             </div>
+
+            {activeSyncAccount && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl border text-[11px]" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={proSyncRange}
+                    onChange={(e) => setProSyncRange(e.target.value)}
+                    className="px-2 py-1 rounded-lg text-[11px] tazko-input"
+                  >
+                    <option value="7d">7 days</option>
+                    <option value="30d">30 days</option>
+                    <option value="90d">90 days</option>
+                    <option value="1y">1 year</option>
+                    <option value="all">All emails</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void triggerProSync(activeSyncAccount.id, 'backfill')}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-bold"
+                  >
+                    Backfill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void triggerProSync(activeSyncAccount.id, 'incremental')}
+                    className="px-2 py-1 rounded-lg border font-semibold"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    ↻ Refresh
+                  </button>
+                </div>
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {activeSyncAccount.backfillStatus === 'SYNCING'
+                    ? `Syncing ${activeSyncAccount.backfillSyncedCount ?? 0}…`
+                    : `${activeSyncAccount.messageCount ?? 0} msgs synced`}
+                </span>
+              </div>
+            )}
 
             {threads.length === 0 ? (
               <div className="p-6 text-center text-xs rounded-xl border border-dashed" style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)' }}>
@@ -650,6 +765,17 @@ export function SmartEmailAndDnaView({
                     )}
                   </button>
                 ))}
+                {hasMoreThreads && (
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void loadMoreProThreads()}
+                    className="w-full py-2 rounded-xl border text-xs font-bold hover:border-indigo-400"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    {loadingMore ? 'Loading...' : `Load more (${threads.length} of ${totalThreads})`}
+                  </button>
+                )}
               </div>
             )}
           </div>

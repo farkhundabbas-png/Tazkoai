@@ -44,18 +44,87 @@ export function sanitizeEmailHtml(html: string): { sanitized: string; blockedRem
   return { sanitized: safe.trim(), blockedRemoteImages };
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  rsquo: '’',
+  lsquo: '‘',
+  rdquo: '”',
+  ldquo: '“',
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  bull: '•',
+  middot: '·',
+  euro: '€',
+  pound: '£',
+  yen: '¥',
+  zwnj: '',
+  zwj: '',
+  shy: '',
+  lrm: '',
+  rlm: '',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+};
+
+/**
+ * Decodes decimal (`&#8199;`), hex (`&#x200c;`), and named (`&nbsp;`, `&rsquo;`, `&zwnj;`) HTML entities
+ * and strips invisible email preheader spacer characters (`\u034F`, `\u2007`, `\u200B-\u200F`, `\uFEFF`).
+ */
+export function decodeHtmlEntities(input: string): string {
+  if (!input) return '';
+  let decoded = input;
+  // Decode up to 2 passes for double-encoded entities (e.g., &amp;nbsp;)
+  for (let pass = 0; pass < 2; pass++) {
+    const next = decoded
+      .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&#(\d+);/g, (_m, dec) => {
+        const cp = Number.parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&([a-zA-Z]+);/g, (m, name) => {
+        const key = String(name).toLowerCase();
+        return key in NAMED_HTML_ENTITIES ? NAMED_HTML_ENTITIES[key]! : m;
+      });
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return decoded
+    // Strip invisible preheader padding (CGJ U+034F, Figure Space U+2007, zero-width & soft-hyphen spacers)
+    .replace(/[\u034F\u00AD\u2007\u200B-\u200F\u2028-\u202F\u2060-\u206F\uFEFF]/g, '')
+    .replace(/[\u00A0\u2000-\u2006\u2008-\u200A\u3000]+/g, ' ');
+}
+
+export function cleanEmailSnippet(text: string, maxLen = 220): string {
+  return decodeHtmlEntities(text || '')
+    .replace(/https?:\/\/\S{45,}/gi, '[link]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
 export function htmlToPlainText(html: string): string {
-  return (html || '')
-    .replace(/<\s*(script|style)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+  const stripped = (html || '')
+    .replace(/<\s*(script|style|head|title)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
+    .replace(/<\/(p|div|li|tr|h[1-6]|table|section|article)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(stripped)
     .replace(/[ \t]+\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -217,93 +286,181 @@ export function classifyCommunicationPriority(input: {
   recipientCategory?: string | null;
   isVipSender?: boolean;
   labels?: string[];
+  listUnsubscribeHeader?: string | null;
   hasConfirmedDeadline?: boolean;
   isReplyPending?: boolean;
 }): {
   priority: 'URGENT' | 'IMPORTANT' | 'REQUIRES_ATTENTION' | 'ROUTINE' | 'INFORMATIONAL' | 'LOW';
   reason: string;
   needsReply: boolean;
+  isNoise: boolean;
   extractedDeadlines: string[];
   extractedQuestions: string[];
 } {
-  const combined = `${input.subject ?? ''}\n${input.latestText}`;
+  const cleanSubject = decodeHtmlEntities(input.subject ?? '');
+  const cleanText = decodeHtmlEntities(input.latestText || '');
+  const combined = `${cleanSubject}\n${cleanText}`;
   const lower = combined.toLowerCase();
+  const senderLower = (input.senderEmail ?? '').trim().toLowerCase();
+  const senderDomain = senderLower.includes('@') ? senderLower.split('@')[1] ?? '' : '';
   const labels = (input.labels ?? []).map((l) => l.toUpperCase());
 
-  // Promo / newsletter / automated trap detection — NEVER classify promos as URGENT!
-  const isPromoOrAuto =
-    labels.includes('CATEGORY_PROMOTIONS') ||
-    labels.includes('SPAM') ||
-    /unsubscribe|no-?reply@|newsletter|limited time offer|flash sale|% off|promo code/i.test(
-      `${input.senderEmail ?? ''} ${lower}`,
+  const isExec = input.recipientCategory === 'SENIOR_MANAGEMENT' || input.recipientCategory === 'MANAGER' || Boolean(input.isVipSender);
+
+  // Official government, regulatory, embassy, legal, or critical account security alerts (NEVER demote to Noise!)
+  const isGovernmentOrOfficial =
+    /\.gov(\.[a-z]{2})?$|(\.edu(\.[a-z]{2})?$)|(\bgov\.ae\b|\bgov\.pk\b|\bicp\.gov\.ae\b|\bmofa\b|\bimmigration\b|\bpassport\b|\bvisa\b|\bemirates id\b|\btax authority\b)/i.test(
+      `${senderDomain} ${cleanSubject}`,
+    );
+  const isSecurityOrCriticalAccount =
+    /\b(security alert|suspicious sign[- ]?in|password changed|unauthorized access|account suspended|verification required|action required|payment failed|wire transfer|court notice)\b/i.test(
+      cleanSubject,
     );
 
   // Extract explicit questions & deadline mentions from latestVisibleText ONLY (never quoted history!)
-  const sentences = (input.latestText || '')
+  const sentences = cleanText
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length > 4);
-  const extractedQuestions = sentences.filter((s) => s.includes('?') || /^(can you|could you|please confirm|kya aap|bata dein)/i.test(s)).slice(0, 4);
+    .filter((s) => s.length > 4 && s.length < 300);
+  const extractedQuestions = sentences
+    .filter((s) => s.includes('?') || /^(can you|could you|please confirm|kya aap|bata dein)/i.test(s))
+    .slice(0, 4);
   const extractedDeadlines = sentences
     .filter((s) => /\b(by\s+(today|tomorrow|monday|tuesday|wednesday|thursday|friday|\d{1,2}\s*(am|pm))|deadline|due\s+(date|by|on)|before\s+\d)/i.test(s))
     .slice(0, 3);
 
-  if (isPromoOrAuto) {
+  // Bulk marketing / promotional / social / forum noise detection
+  const isSpamOrTrash = labels.includes('SPAM') || labels.includes('TRASH');
+  const isGmailNoiseCategory =
+    labels.includes('CATEGORY_PROMOTIONS') ||
+    labels.includes('CATEGORY_SOCIAL') ||
+    labels.includes('CATEGORY_FORUMS');
+  const isMarketingSender =
+    /^(news|newsletter|marketing|promo|offers|deals|campaign|digest|loyalty|hello|team|info|updates|notifications|noreply|no-reply|donotreply|do-not-reply|mailer|bounce)[@._-]/i.test(
+      senderLower,
+    ) ||
+    /^(em|email|mail|news|promo|marketing|loyalty-program|updates|mg)\./i.test(senderDomain);
+  const hasUnsubscribe = Boolean(input.listUnsubscribeHeader?.trim());
+  const hasPromoCopy = /\b(limited time offer|flash sale|% off|promo code|special offer|exclusive deal|shop now|view in browser|manage preferences|unsubscribe)\b/i.test(
+    lower,
+  );
+
+  // 1. Spam / Trash / Promotional / Social / Forum / Marketing Blasts -> strictly LOW (Noise)
+  if (
+    isSpamOrTrash ||
+    (!isExec && !isGovernmentOrOfficial && (isGmailNoiseCategory || (hasUnsubscribe && hasPromoCopy) || (isMarketingSender && hasPromoCopy)))
+  ) {
     return {
       priority: 'LOW',
-      reason: 'Automated notification or promotional email — excluded from urgent alerts even if promotional urgency words appear.',
+      reason: isSpamOrTrash
+        ? 'Marked as Spam or Trash by mail provider.'
+        : 'Promotional, social, or newsletter email — filtered into Noise.',
       needsReply: false,
+      isNoise: true,
       extractedDeadlines: [],
       extractedQuestions: [],
     };
   }
 
-  const isExec = input.recipientCategory === 'SENIOR_MANAGEMENT' || input.recipientCategory === 'MANAGER' || input.isVipSender;
+  // 2. Automated transactional / exchange / utility / job-board updates (CATEGORY_UPDATES or noreply@)
+  //    -> INFORMATIONAL (NOT Important & NOT Noise, unless critical security/government!)
+  const isAutomatedUpdate =
+    (labels.includes('CATEGORY_UPDATES') || isMarketingSender || hasUnsubscribe) &&
+    !isExec &&
+    !isGovernmentOrOfficial &&
+    !isSecurityOrCriticalAccount;
+
   const isApproval = /\b(approval|approve|sign[- ]?off|manzoori|confirm budget|po approval)\b/i.test(lower);
   const isComplaint = /\b(complaint|broken|wrong item|damaged|refund|escalat|dispute|nahi mila|kharab)\b/i.test(lower);
   const isPaymentOrQuote = /\b(invoice|quotation|quote|payment|unpaid|overdue|udhaar|balance|proposal)\b/i.test(lower);
 
+  if (isAutomatedUpdate) {
+    // Pure newsletters/digests with List-Unsubscribe and no bill/receipt/security relevance go to Noise (LOW)
+    const isBillOrReceipt = /\b(invoice|bill|statement|receipt|booking|flight|ticket|order #|delivery|subscription|renewal|payment received|account summary)\b/i.test(
+      lower,
+    );
+    if (!isBillOrReceipt && (hasUnsubscribe || /\b(digest|weekly|daily|job alert|new post|commented on|liked your|invited you to connect)\b/i.test(lower))) {
+      return {
+        priority: 'LOW',
+        reason: 'Automated digest or bulk update — grouped under Noise.',
+        needsReply: false,
+        isNoise: true,
+        extractedDeadlines: [],
+        extractedQuestions: [],
+      };
+    }
+    return {
+      priority: 'INFORMATIONAL',
+      reason: isBillOrReceipt
+        ? 'Automated billing, statement, or booking notification.'
+        : 'Automated service update — no reply required.',
+      needsReply: false,
+      isNoise: false,
+      extractedDeadlines,
+      extractedQuestions: [],
+    };
+  }
+
+  // 3. Urgent: VIP/Management + approval/deadline, or explicit escalation/complaint, or critical security alert
   if (isExec && (isApproval || input.hasConfirmedDeadline || extractedDeadlines.length > 0)) {
     return {
       priority: 'URGENT',
       reason: `${input.recipientCategory === 'SENIOR_MANAGEMENT' ? 'Senior management' : 'VIP'} ${isApproval ? 'approval request' : 'message'} with a time-sensitive requirement.`,
       needsReply: true,
+      isNoise: false,
       extractedDeadlines,
       extractedQuestions,
     };
   }
 
-  if (isComplaint) {
+  if (isComplaint || isSecurityOrCriticalAccount) {
     return {
       priority: 'URGENT',
-      reason: 'Customer complaint or issue escalation detected — requires prompt attention.',
-      needsReply: true,
+      reason: isSecurityOrCriticalAccount
+        ? 'Critical account security or action-required notice.'
+        : 'Customer complaint or issue escalation detected — requires prompt attention.',
+      needsReply: !isSecurityOrCriticalAccount,
+      isNoise: false,
       extractedDeadlines,
       extractedQuestions,
     };
   }
 
-  if (isExec || isApproval || (isPaymentOrQuote && extractedQuestions.length > 0)) {
+  // 4. Important: Government/Official, VIP/Exec, Approval request, Gmail IMPORTANT/STARRED on human email, or commercial inquiry with direct question
+  const isGmailHumanImportant =
+    (labels.includes('IMPORTANT') || labels.includes('STARRED')) &&
+    !isGmailNoiseCategory &&
+    !isMarketingSender &&
+    !hasUnsubscribe;
+
+  if (isGovernmentOrOfficial || isExec || isApproval || isGmailHumanImportant || (isPaymentOrQuote && extractedQuestions.length > 0)) {
     return {
       priority: 'IMPORTANT',
-      reason: isExec
-        ? 'From VIP / management contact requiring follow-up.'
-        : isApproval
-          ? 'Contains an approval or sign-off request.'
-          : 'Commercial quotation, invoice, or payment inquiry awaiting response.',
-      needsReply: true,
+      reason: isGovernmentOrOfficial
+        ? 'Official government or regulatory correspondence.'
+        : isExec
+          ? 'From VIP / management contact requiring follow-up.'
+          : isApproval
+            ? 'Contains an approval or sign-off request.'
+            : isGmailHumanImportant
+              ? 'Direct high-priority email marked important or starred.'
+              : 'Commercial quotation, invoice, or payment inquiry awaiting response.',
+      needsReply: !isGovernmentOrOfficial || extractedQuestions.length > 0,
+      isNoise: false,
       extractedDeadlines,
       extractedQuestions,
     };
   }
 
-  if (extractedQuestions.length > 0 || input.isReplyPending || isPaymentOrQuote) {
+  // 5. Direct human correspondence with questions, deadlines, or personal category
+  if (extractedQuestions.length > 0 || extractedDeadlines.length > 0 || (labels.includes('CATEGORY_PERSONAL') && !isMarketingSender)) {
     return {
       priority: 'REQUIRES_ATTENTION',
       reason: extractedQuestions.length > 0
-        ? 'Contains an unanswered direct question.'
-        : 'Business communication requiring review or follow-up.',
-      needsReply: true,
+        ? 'Direct email containing an unanswered question.'
+        : 'Direct personal or business message requiring review.',
+      needsReply: Boolean(input.isReplyPending),
+      isNoise: false,
       extractedDeadlines,
       extractedQuestions,
     };
@@ -314,6 +471,7 @@ export function classifyCommunicationPriority(input: {
       priority: 'INFORMATIONAL',
       reason: 'Informational update — no reply required.',
       needsReply: false,
+      isNoise: false,
       extractedDeadlines,
       extractedQuestions: [],
     };
@@ -323,6 +481,7 @@ export function classifyCommunicationPriority(input: {
     priority: 'ROUTINE',
     reason: 'Standard incoming communication.',
     needsReply: Boolean(input.isReplyPending),
+    isNoise: false,
     extractedDeadlines,
     extractedQuestions,
   };

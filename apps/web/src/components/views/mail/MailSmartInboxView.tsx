@@ -13,8 +13,11 @@ import {
   ChevronRight,
   Clock,
   FileSearch,
+  FileText,
   Forward,
+  History,
   Inbox,
+  Loader2,
   Mail,
   MailCheck,
   MailOpen,
@@ -24,12 +27,15 @@ import {
   RefreshCw,
   Reply,
   ReplyAll,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
+  ShieldBan,
   Sparkles,
   Star,
   Ticket,
+  Trash2,
   UserCheck,
   Users,
   Volume2,
@@ -47,7 +53,33 @@ import {
   type MailWaitingOnItem,
 } from './mail-utils';
 
-type InboxFilter = 'all' | 'important' | 'unread' | 'waiting' | 'meetings' | 'vault' | 'noise';
+type InboxFilter =
+  | 'all'
+  | 'inbox'
+  | 'sent'
+  | 'drafts'
+  | 'archive'
+  | 'spam'
+  | 'trash'
+  | 'important'
+  | 'unread'
+  | 'waiting'
+  | 'meetings'
+  | 'vault'
+  | 'noise';
+
+interface FolderCounts {
+  inbox: number;
+  sent: number;
+  drafts: number;
+  archive: number;
+  spam: number;
+  trash: number;
+  all: number;
+  important: number;
+  unread: number;
+  noise: number;
+}
 
 interface ThreadDetail {
   id: string;
@@ -104,11 +136,25 @@ export function MailSmartInboxView({
   const { showToast, language } = useUiStore();
   const qc = useQueryClient();
 
-  const [activeFilter, setActiveFilter] = useState<InboxFilter>('all');
+  const [activeFilter, setActiveFilter] = useState<InboxFilter>('inbox');
   const [accountFilterId, setAccountFilterId] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [pageSize] = useState(40);
+  const [extraThreads, setExtraThreads] = useState<MailThreadRow[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [syncRangeSelection, setSyncRangeSelection] = useState<Record<string, string>>({});
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [showHtml, setShowHtml] = useState(false);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 260);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setExtraThreads([]);
+  }, [activeFilter, accountFilterId, debouncedSearch, workspace.id]);
 
   // Contextual AI panels inside selected thread (hidden until user clicks)
   const [openContextPanel, setOpenContextPanel] = useState<'none' | 'summary' | 'xray' | 'relationship'>('none');
@@ -165,19 +211,56 @@ export function MailSmartInboxView({
       apiFetch<{ accounts: MailEmailAccount[] }>(`/api/v1/workspaces/${workspace.id}/email/accounts`, {
         workspaceId: workspace.id,
       }),
+    refetchInterval: (query) => {
+      const list = query.state.data?.accounts ?? [];
+      const busy = list.some(
+        (a) => a.syncStatus === 'SYNCING' || a.backfillStatus === 'SYNCING' || a.backfillStatus === 'QUEUED',
+      );
+      return busy ? 2500 : false;
+    },
   });
 
+  const buildThreadsQuery = (offset: number) => {
+    const q = new URLSearchParams();
+    if (accountFilterId) q.set('accountId', accountFilterId);
+    if (debouncedSearch) q.set('search', debouncedSearch);
+    q.set('limit', String(pageSize));
+    q.set('offset', String(offset));
+    if (activeFilter === 'inbox') q.set('folder', 'INBOX');
+    else if (activeFilter === 'sent') q.set('folder', 'SENT');
+    else if (activeFilter === 'drafts') q.set('folder', 'DRAFTS');
+    else if (activeFilter === 'archive') q.set('folder', 'ARCHIVE');
+    else if (activeFilter === 'spam') q.set('folder', 'SPAM');
+    else if (activeFilter === 'trash') q.set('folder', 'TRASH');
+    else if (activeFilter === 'all') q.set('folder', 'ALL');
+    else {
+      q.set('folder', 'INBOX');
+      if (activeFilter === 'important') q.set('filter', 'important');
+      else if (activeFilter === 'unread') q.set('filter', 'unread');
+      else if (activeFilter === 'meetings') q.set('filter', 'meetings');
+      else if (activeFilter === 'vault') q.set('filter', 'bills_travel');
+      else if (activeFilter === 'noise') q.set('filter', 'noise');
+    }
+    return q.toString();
+  };
+
+  const isAnyAccountSyncing = (accountsData?.accounts ?? []).some(
+    (a) => a.syncStatus === 'SYNCING' || a.backfillStatus === 'SYNCING' || a.backfillStatus === 'QUEUED',
+  );
+
   const { data: threadsData, isLoading: threadsLoading } = useQuery({
-    queryKey: ['email-threads', workspace.id, accountFilterId, searchQuery],
-    queryFn: () => {
-      const q = new URLSearchParams();
-      if (accountFilterId) q.set('accountId', accountFilterId);
-      if (searchQuery.trim()) q.set('search', searchQuery.trim());
-      return apiFetch<{ threads: MailThreadRow[]; total: number }>(
-        `/api/v1/workspaces/${workspace.id}/email/threads?${q.toString()}`,
-        { workspaceId: workspace.id },
-      );
-    },
+    queryKey: ['email-threads', workspace.id, accountFilterId, activeFilter, debouncedSearch],
+    queryFn: () =>
+      apiFetch<{
+        threads: MailThreadRow[];
+        total: number;
+        hasMore: boolean;
+        nextOffset: number;
+        folderCounts?: FolderCounts;
+      }>(`/api/v1/workspaces/${workspace.id}/email/threads?${buildThreadsQuery(0)}`, {
+        workspaceId: workspace.id,
+      }),
+    refetchInterval: isAnyAccountSyncing ? 3500 : false,
   });
 
   const { data: threadDetailData, isLoading: detailLoading } = useQuery({
@@ -245,24 +328,55 @@ export function MailSmartInboxView({
   });
 
   const accounts = accountsData?.accounts ?? [];
-  const allThreads = threadsData?.threads ?? [];
+  const firstPageThreads = threadsData?.threads ?? [];
+  const filteredThreads = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: MailThreadRow[] = [];
+    for (const t of [...firstPageThreads, ...extraThreads]) {
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        combined.push(t);
+      }
+    }
+    return combined;
+  }, [firstPageThreads, extraThreads]);
+  const totalThreadsCount = threadsData?.total ?? filteredThreads.length;
+  const hasMoreThreads = filteredThreads.length < totalThreadsCount;
+  const folderCounts: FolderCounts = threadsData?.folderCounts ?? {
+    inbox: 0,
+    sent: 0,
+    drafts: 0,
+    archive: 0,
+    spam: 0,
+    trash: 0,
+    all: 0,
+    important: 0,
+    unread: 0,
+    noise: 0,
+  };
   const selectedThread = threadDetailData?.thread ?? null;
   const selectedThreadAlerts = (securityAlerts?.alerts ?? []).filter((a) => a.threadId === selectedThread?.id);
   const pendingActions = (actionsData?.items ?? []).filter((a) =>
     ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'SCHEDULED'].includes(a.status),
   );
 
-  const filteredThreads = useMemo(() => {
-    const meetingRx = /\b(meet|meeting|calendar|invite|zoom|teams|call|agenda|schedule)\b/i;
-    const billTravelRx = /\b(invoice|bill|receipt|flight|booking|hotel|ticket|subscription|payment|renewal)\b/i;
-    return allThreads.filter((t) => {
-      if (activeFilter === 'important') return ['URGENT', 'IMPORTANT', 'REQUIRES_ATTENTION'].includes(t.priority);
-      if (activeFilter === 'unread') return t.unreadCount > 0;
-      if (activeFilter === 'meetings') return meetingRx.test(`${t.subject} ${t.snippet ?? ''}`);
-      if (activeFilter === 'vault') return billTravelRx.test(`${t.subject} ${t.snippet ?? ''}`);
-      return true;
-    });
-  }, [allThreads, activeFilter]);
+  async function loadMoreThreads() {
+    if (loadingMore || !hasMoreThreads) return;
+    setLoadingMore(true);
+    try {
+      const res = await apiFetch<{ threads: MailThreadRow[] }>(
+        `/api/v1/workspaces/${workspace.id}/email/threads?${buildThreadsQuery(filteredThreads.length)}`,
+        { workspaceId: workspace.id },
+      );
+      if (res.threads?.length) {
+        setExtraThreads((prev) => [...prev, ...res.threads]);
+      }
+    } catch (err) {
+      showToast(formatFriendlyMailError(err, 'Could not load more emails.'));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     setOpenContextPanel('none');
@@ -344,17 +458,55 @@ export function MailSmartInboxView({
     }
   }
 
-  async function handleSyncAccount(accountId: string) {
+  async function handleSyncAccount(accountId: string, opts?: { mode?: 'incremental' | 'backfill'; range?: string }) {
     try {
-      const res = await apiFetch<{ ok?: boolean; syncedCount?: number; message?: string }>(
-        `/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync`,
-        { method: 'POST', workspaceId: workspace.id },
-      );
+      const mode = opts?.mode ?? 'incremental';
+      const range = opts?.range;
+      const res = await apiFetch<{
+        ok?: boolean;
+        queued?: boolean;
+        persistedCount?: number;
+        newMessagesCount?: number;
+        hasMorePages?: boolean;
+        error?: string | null;
+      }>(`/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+        body: {
+          mode,
+          ...(range ? { range } : {}),
+          async: mode === 'backfill',
+          resetCursor: mode === 'backfill',
+        },
+      });
       void qc.invalidateQueries({ queryKey: ['email-threads', workspace.id] });
       void qc.invalidateQueries({ queryKey: ['email-accounts', workspace.id] });
-      showToast(res.message ?? `Mailbox synced (${res.syncedCount ?? 0} updates).`);
+      if (!res.ok) {
+        showToast(res.error ?? 'Mailbox sync failed.');
+      } else if (res.queued) {
+        showToast(`Historical backfill started (${range ?? '30d'}) — syncing in background.`);
+      } else {
+        showToast(
+          `Synced ${res.persistedCount ?? 0} message${(res.persistedCount ?? 0) === 1 ? '' : 's'}${
+            res.hasMorePages ? ' (continuing in background)' : ''
+          }.`,
+        );
+      }
     } catch (err) {
       showToast(formatFriendlyMailError(err, 'Mailbox sync failed.'));
+    }
+  }
+
+  async function handleCancelSync(accountId: string) {
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync/cancel`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+      });
+      void qc.invalidateQueries({ queryKey: ['email-accounts', workspace.id] });
+      showToast('Sync cancellation requested.');
+    } catch (err) {
+      showToast(formatFriendlyMailError(err, 'Could not cancel sync.'));
     }
   }
 
@@ -651,28 +803,31 @@ export function MailSmartInboxView({
     }
   }
 
-  const filterItems: Array<{ id: InboxFilter; label: string; icon: typeof Inbox; badge?: number }> = [
-    { id: 'all', label: 'All', icon: Inbox, badge: allThreads.length || undefined },
-    {
-      id: 'important',
-      label: 'Important',
-      icon: Star,
-      badge: allThreads.filter((t) => ['URGENT', 'IMPORTANT', 'REQUIRES_ATTENTION'].includes(t.priority)).length || undefined,
-    },
-    { id: 'unread', label: 'Unread', icon: Mail, badge: allThreads.filter((t) => t.unreadCount > 0).length || undefined },
+  const folderItems: Array<{ id: InboxFilter; label: string; icon: typeof Inbox; badge?: number }> = [
+    { id: 'inbox', label: 'Inbox', icon: Inbox, badge: folderCounts.inbox || undefined },
+    { id: 'sent', label: 'Sent', icon: Send, badge: folderCounts.sent || undefined },
+    { id: 'drafts', label: 'Drafts', icon: FileText, badge: folderCounts.drafts || undefined },
+    { id: 'archive', label: 'Archive', icon: Archive, badge: folderCounts.archive || undefined },
+    { id: 'spam', label: 'Spam', icon: ShieldBan, badge: folderCounts.spam || undefined },
+    { id: 'trash', label: 'Trash', icon: Trash2, badge: folderCounts.trash || undefined },
+  ];
+
+  const smartFilterItems: Array<{ id: InboxFilter; label: string; icon: typeof Inbox; badge?: number }> = [
+    { id: 'important', label: 'Important', icon: Star, badge: folderCounts.important || undefined },
+    { id: 'unread', label: 'Unread', icon: Mail, badge: folderCounts.unread || undefined },
     { id: 'waiting', label: 'Waiting on Them', icon: Clock, badge: waitingOn?.itemsCount || undefined },
     { id: 'meetings', label: 'Meetings', icon: CalendarClock },
     { id: 'vault', label: 'Bills & Travel', icon: Ticket, badge: vaultData?.count || undefined },
-    {
-      id: 'noise',
-      label: 'Noise',
-      icon: BellOff,
-      badge: ((screenerData?.firstTimeSenders.length ?? 0) + (screenerData?.noiseNewsletters.length ?? 0)) || undefined,
-    },
+    { id: 'noise', label: 'Noise', icon: BellOff, badge: folderCounts.noise || undefined },
   ];
 
+  const activeAccount = accounts.find((a) => a.id === accountFilterId) ?? accounts[0] ?? null;
+  const activeSyncRange = activeAccount
+    ? (syncRangeSelection[activeAccount.id] ?? activeAccount.syncRange ?? '30d')
+    : '30d';
+
   // Clean Disconnected Onboarding State (no fake emails!)
-  if (!accountsLoading && accounts.length === 0 && allThreads.length === 0) {
+  if (!accountsLoading && accounts.length === 0 && filteredThreads.length === 0) {
     return (
       <div className="max-w-3xl mx-auto py-8 sm:py-12 space-y-6">
         <section
@@ -865,9 +1020,48 @@ export function MailSmartInboxView({
             <span>Compose</span>
           </button>
 
-          {/* 7 Smart Filters */}
-          <nav aria-label="Inbox filters" className="space-y-0.5">
-            {filterItems.map((item) => {
+          {/* Folders with Accurate Server Counts */}
+          <nav aria-label="Mail folders" className="space-y-0.5">
+            <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              Folders
+            </div>
+            {folderItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeFilter === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`inbox-folder-${item.id}`}
+                  onClick={() => {
+                    setActiveFilter(item.id);
+                    setSelectedThreadId(null);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition min-h-[34px] ${
+                    isActive ? 'bg-indigo-600/12 text-indigo-700' : 'hover:bg-black/5'
+                  }`}
+                  style={isActive ? { color: 'var(--accent)', background: 'var(--bg-active)' } : { color: 'var(--text-secondary)' }}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Smart Views */}
+          <nav aria-label="Smart views" className="space-y-0.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              Smart Views
+            </div>
+            {smartFilterItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeFilter === item.id;
               return (
@@ -879,17 +1073,17 @@ export function MailSmartInboxView({
                     setActiveFilter(item.id);
                     setSelectedThreadId(null);
                   }}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition min-h-[38px] ${
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition min-h-[34px] ${
                     isActive ? 'bg-indigo-600/12 text-indigo-700' : 'hover:bg-black/5'
                   }`}
                   style={isActive ? { color: 'var(--accent)', background: 'var(--bg-active)' } : { color: 'var(--text-secondary)' }}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge !== undefined && (
-                    <span className="text-[11px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
                       {item.badge}
                     </span>
                   )}
@@ -982,32 +1176,142 @@ export function MailSmartInboxView({
           }`}
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          {/* Search Bar */}
-          <div className="p-3 border-b flex items-center gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search emails, senders, subjects..."
-                className="w-full pl-9 pr-3 py-2 text-xs tazko-input"
-              />
+          {/* Search Bar + Sync / Historical Backfill Controls */}
+          <div className="p-3 border-b space-y-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
+                <input
+                  type="search"
+                  data-testid="inbox-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search all synced emails, senders, bodies..."
+                  className="w-full pl-9 pr-3 py-2 text-xs tazko-input"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={onOpenVoice}
+                title="Ask TAZKO by voice"
+                aria-label="Ask TAZKO by voice"
+                className="p-2 rounded-xl border hover:border-indigo-400 shrink-0 min-h-[38px] min-w-[38px] flex items-center justify-center"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <Sparkles className="w-4 h-4 text-indigo-600" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onOpenVoice}
-              title="Ask TAZKO by voice"
-              aria-label="Ask TAZKO by voice"
-              className="p-2 rounded-xl border hover:border-indigo-400 shrink-0 min-h-[38px] min-w-[38px] flex items-center justify-center"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <Sparkles className="w-4 h-4 text-indigo-600" />
-            </button>
+
+            {activeAccount && (
+              <div
+                data-testid="inbox-sync-bar"
+                className="rounded-2xl border p-2.5 space-y-2 text-[11px]"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <History className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <select
+                      data-testid="inbox-sync-range-select"
+                      aria-label="Historical sync range"
+                      value={activeSyncRange}
+                      onChange={(e) =>
+                        setSyncRangeSelection((prev) => ({ ...prev, [activeAccount.id]: e.target.value }))
+                      }
+                      className="px-2 py-1 rounded-lg text-[11px] font-semibold tazko-input"
+                    >
+                      <option value="7d">7 days</option>
+                      <option value="30d">30 days</option>
+                      <option value="90d">90 days</option>
+                      <option value="1y">1 year</option>
+                      <option value="all">All emails</option>
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="inbox-backfill-btn"
+                      onClick={() =>
+                        void handleSyncAccount(activeAccount.id, { mode: 'backfill', range: activeSyncRange })
+                      }
+                      disabled={activeAccount.syncStatus === 'SYNCING' || activeAccount.backfillStatus === 'SYNCING'}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                    >
+                      Backfill
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="inbox-refresh-btn"
+                      onClick={() => void handleSyncAccount(activeAccount.id, { mode: 'incremental' })}
+                      disabled={activeAccount.syncStatus === 'SYNCING'}
+                      title="Check for new emails"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border font-semibold hover:border-indigo-400"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <RefreshCw className={`w-3 h-3 ${activeAccount.syncStatus === 'SYNCING' ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {activeAccount.lastSyncedAt
+                      ? `Synced ${formatRelativeTime(activeAccount.lastSyncedAt)}`
+                      : 'Not synced yet'}
+                    {typeof activeAccount.messageCount === 'number' ? ` · ${activeAccount.messageCount} msgs` : ''}
+                  </span>
+                </div>
+
+                {/* Live Sync Progress Bar + Cancel */}
+                {(activeAccount.syncStatus === 'SYNCING' ||
+                  activeAccount.backfillStatus === 'SYNCING' ||
+                  activeAccount.backfillStatus === 'QUEUED') && (
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5 text-indigo-700 font-semibold min-w-0">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span className="truncate">
+                        Syncing {activeAccount.backfillSyncedCount ?? 0}
+                        {activeAccount.backfillTotalEst ? ` of ~${activeAccount.backfillTotalEst}` : ''} emails…
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="inbox-cancel-sync-btn"
+                      onClick={() => void handleCancelSync(activeAccount.id)}
+                      className="px-2 py-0.5 rounded-lg border border-rose-200 text-rose-700 font-semibold hover:bg-rose-50 shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
+                {/* Error + Retry */}
+                {activeAccount.lastError && activeAccount.syncStatus === 'ERROR' && (
+                  <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">
+                    <span className="truncate">{formatFriendlyMailError(activeAccount.lastError)}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleSyncAccount(activeAccount.id, { mode: 'backfill', range: activeSyncRange })
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-600 text-white font-bold shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Retry</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* List Body */}
-          <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+          {/* List Body (Infinite Scroll + Load More) */}
+          <div
+            className="flex-1 overflow-y-auto divide-y"
+            style={{ borderColor: 'var(--border-subtle)' }}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (hasMoreThreads && !loadingMore && el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
+                void loadMoreThreads();
+              }
+            }}
+          >
             {activeFilter === 'waiting' ? (
               (waitingOn?.items.length ?? 0) === 0 ? (
                 <div className="p-8 text-center text-xs space-y-2" style={{ color: 'var(--text-muted)' }}>
@@ -1053,7 +1357,7 @@ export function MailSmartInboxView({
                   </div>
                 ))
               )
-            ) : activeFilter === 'noise' ? (
+            ) : activeFilter === 'noise' && filteredThreads.length === 0 ? (
               <div className="p-3.5 space-y-3">
                 <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
                   First-Time Senders &amp; Newsletters
@@ -1181,6 +1485,22 @@ export function MailSmartInboxView({
                   </button>
                 );
               })
+            )}
+            {activeFilter !== 'waiting' && hasMoreThreads && (
+              <div className="p-3 text-center">
+                <button
+                  type="button"
+                  data-testid="inbox-load-more-btn"
+                  disabled={loadingMore}
+                  onClick={() => void loadMoreThreads()}
+                  className="px-4 py-2 rounded-xl border text-xs font-bold hover:border-indigo-400 disabled:opacity-50"
+                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+                >
+                  {loadingMore
+                    ? 'Loading more...'
+                    : `Load more (${filteredThreads.length} of ${totalThreadsCount})`}
+                </button>
+              </div>
             )}
           </div>
         </section>
