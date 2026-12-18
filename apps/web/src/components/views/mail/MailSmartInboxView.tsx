@@ -5,19 +5,18 @@ import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
+  AlignJustify,
   Archive,
   ArrowLeft,
   BellOff,
   CalendarClock,
   CheckCircle2,
-  ChevronRight,
   Clock,
   FileSearch,
   FileText,
+  FolderOpen,
   Forward,
-  History,
   Inbox,
-  Loader2,
   Mail,
   MailCheck,
   MailOpen,
@@ -27,7 +26,7 @@ import {
   RefreshCw,
   Reply,
   ReplyAll,
-  RotateCcw,
+  Rows3,
   Search,
   Send,
   ShieldAlert,
@@ -41,7 +40,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   formatFriendlyMailError,
   formatRelativeTime,
@@ -52,6 +51,13 @@ import {
   type MailVaultItem,
   type MailWaitingOnItem,
 } from './mail-utils';
+import { MailSyncPopover } from './MailSyncPopover';
+import {
+  buildConstrainedEmailHtmlDoc,
+  useDesktopMailSplitters,
+  VirtualizedThreadList,
+  type MailListDensity,
+} from './VirtualizedThreadList';
 
 type InboxFilter =
   | 'all'
@@ -146,6 +152,30 @@ export function MailSmartInboxView({
   const [syncRangeSelection, setSyncRangeSelection] = useState<Record<string, string>>({});
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [showHtml, setShowHtml] = useState(false);
+  const [density, setDensity] = useState<MailListDensity>('compact');
+  const [mobilePane, setMobilePane] = useState<'folders' | 'list' | 'detail'>('list');
+  const [foldersDrawerOpen, setFoldersDrawerOpen] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number>(1200);
+  const { containerRef, folderWidth, listWidth, draggingHandle, startResize } = useDesktopMailSplitters({
+    folder: 216,
+    list: 356,
+  });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      if (el.clientWidth > 0) setContainerWidth(el.clientWidth);
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncWidth);
+    return () => window.removeEventListener('resize', syncWidth);
+  }, [containerRef]);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(searchQuery.trim()), 260);
@@ -356,11 +386,15 @@ export function MailSmartInboxView({
   };
   const selectedThread = threadDetailData?.thread ?? null;
   const selectedThreadAlerts = (securityAlerts?.alerts ?? []).filter((a) => a.threadId === selectedThread?.id);
+  const securityAlertThreadIds = useMemo(
+    () => new Set((securityAlerts?.alerts ?? []).map((a) => a.threadId)),
+    [securityAlerts],
+  );
   const pendingActions = (actionsData?.items ?? []).filter((a) =>
     ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'SCHEDULED'].includes(a.status),
   );
 
-  async function loadMoreThreads() {
+  const loadMoreThreads = useCallback(async () => {
     if (loadingMore || !hasMoreThreads) return;
     setLoadingMore(true);
     try {
@@ -376,7 +410,8 @@ export function MailSmartInboxView({
     } finally {
       setLoadingMore(false);
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadingMore, hasMoreThreads, workspace.id, filteredThreads.length, activeFilter, accountFilterId, debouncedSearch]);
 
   useEffect(() => {
     setOpenContextPanel('none');
@@ -829,66 +864,68 @@ export function MailSmartInboxView({
   // Clean Disconnected Onboarding State (no fake emails!)
   if (!accountsLoading && accounts.length === 0 && filteredThreads.length === 0) {
     return (
-      <div className="max-w-3xl mx-auto py-8 sm:py-12 space-y-6">
-        <section
-          data-testid="mail-inbox-disconnected-state"
-          className="rounded-3xl border p-8 sm:p-10 text-center space-y-6 shadow-sm"
-          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-        >
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-            <Mail className="w-7 h-7" />
-          </div>
-          <div className="space-y-2 max-w-lg mx-auto">
-            <h1 className="text-2xl font-extrabold tracking-tight" style={{ fontFamily: 'var(--font-display)' }}>
-              Connect your inbox to begin
-            </h1>
-            <p className="text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-              TAZKO summarizes priority threads, tracks waiting-on replies, checks attachments, and drafts replies in your voice — while keeping every mailbox private to you.
+      <div className="flex-1 h-full min-h-0 overflow-y-auto tazko-scroll px-4 py-8 sm:py-12">
+        <div className="max-w-3xl mx-auto space-y-6">
+          <section
+            data-testid="mail-inbox-disconnected-state"
+            className="rounded-3xl border p-8 sm:p-10 text-center space-y-6 shadow-sm"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+              <Mail className="w-7 h-7" />
+            </div>
+            <div className="space-y-2 max-w-lg mx-auto">
+              <h1 className="text-2xl font-extrabold tracking-tight" style={{ fontFamily: 'var(--font-display)' }}>
+                Connect your inbox to begin
+              </h1>
+              <p className="text-sm leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                TAZKO summarizes priority threads, tracks waiting-on replies, checks attachments, and drafts replies in your voice — while keeping every mailbox private to you.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+              <button
+                type="button"
+                data-testid="inbox-connect-gmail-btn"
+                onClick={() => void handleStartProviderOAuth('GMAIL')}
+                className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+              >
+                <Mail className="w-5 h-5 text-indigo-600" />
+                <span>Connect Gmail</span>
+              </button>
+              <button
+                type="button"
+                data-testid="inbox-connect-outlook-btn"
+                onClick={() => void handleStartProviderOAuth('OUTLOOK')}
+                className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+              >
+                <Inbox className="w-5 h-5 text-indigo-600" />
+                <span>Connect Outlook</span>
+              </button>
+              <button
+                type="button"
+                data-testid="inbox-connect-imap-btn"
+                onClick={() => {
+                  setOauthNotice(null);
+                  setConnectModal('IMAP_SMTP');
+                }}
+                className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+              >
+                <Plus className="w-5 h-5 text-indigo-600" />
+                <span>Configure IMAP / SMTP</span>
+              </button>
+            </div>
+
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              No messages are synced or sent until you connect an account and approve actions explicitly.
             </p>
-          </div>
+          </section>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-            <button
-              type="button"
-              data-testid="inbox-connect-gmail-btn"
-              onClick={() => void handleStartProviderOAuth('GMAIL')}
-              className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
-              style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-            >
-              <Mail className="w-5 h-5 text-indigo-600" />
-              <span>Connect Gmail</span>
-            </button>
-            <button
-              type="button"
-              data-testid="inbox-connect-outlook-btn"
-              onClick={() => void handleStartProviderOAuth('OUTLOOK')}
-              className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
-              style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-            >
-              <Inbox className="w-5 h-5 text-indigo-600" />
-              <span>Connect Outlook</span>
-            </button>
-            <button
-              type="button"
-              data-testid="inbox-connect-imap-btn"
-              onClick={() => {
-                setOauthNotice(null);
-                setConnectModal('IMAP_SMTP');
-              }}
-              className="flex flex-col items-center justify-center gap-2 p-4 rounded-2xl border font-semibold text-sm transition hover:border-indigo-400 hover:shadow-xs min-h-[84px]"
-              style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-            >
-              <Plus className="w-5 h-5 text-indigo-600" />
-              <span>Configure IMAP / SMTP</span>
-            </button>
-          </div>
-
-          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            No messages are synced or sent until you connect an account and approve actions explicitly.
-          </p>
-        </section>
-
-        {connectModal !== 'none' && renderConnectModal()}
+          {connectModal !== 'none' && renderConnectModal()}
+        </div>
       </div>
     );
   }
@@ -996,370 +1033,473 @@ export function MailSmartInboxView({
     );
   }
 
-  return (
-    <div data-testid="mail-smart-inbox-workspace" className="space-y-4">
-      {/* 3-Pane Email Workspace */}
+  const isThreePaneDesktop = containerWidth >= 740;
+  const isTwoPaneCompact = containerWidth >= 540 && containerWidth < 740;
+  const isSinglePaneMobile = containerWidth < 540;
+
+  const effectiveFolderWidth = isThreePaneDesktop
+    ? Math.min(folderWidth, Math.max(164, Math.floor(containerWidth * 0.22)))
+    : 240;
+  const effectiveListWidth = isThreePaneDesktop
+    ? Math.min(listWidth, Math.max(248, Math.floor(containerWidth * 0.36)))
+    : isTwoPaneCompact
+      ? Math.min(listWidth, Math.max(240, Math.floor(containerWidth * 0.44)))
+      : containerWidth;
+
+  const activeFolderMeta =
+    [...folderItems, ...smartFilterItems].find((item) => item.id === activeFilter) ?? folderItems[0]!;
+
+  const selectFolder = (id: InboxFilter) => {
+    setActiveFilter(id);
+    setSelectedThreadId(null);
+    setMobilePane('list');
+    setFoldersDrawerOpen(false);
+  };
+
+  const selectThread = (threadId: string) => {
+    setSelectedThreadId(threadId);
+    if (isSinglePaneMobile) {
+      setMobilePane('detail');
+    }
+  };
+
+  const renderFolderPanelContent = (showCloseButton: boolean) => (
+    <>
+      {/* Sticky Top Compose Header */}
       <div
-        className="rounded-3xl border overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[640px] shadow-xs"
-        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        className="shrink-0 p-2.5 border-b flex items-center gap-2"
+        style={{ borderColor: 'var(--border-subtle)' }}
       >
-        {/* LEFT PANE: Compose, 7 Filters & Connected Accounts */}
-        <aside
-          className={`lg:col-span-3 xl:col-span-2 border-b lg:border-b-0 lg:border-r p-3.5 flex flex-col gap-4 ${
-            selectedThreadId ? 'hidden lg:flex' : 'flex'
-          }`}
-          style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}
+        <button
+          type="button"
+          data-testid="inbox-compose-btn"
+          onClick={() => {
+            setFoldersDrawerOpen(false);
+            openComposer('NEW');
+          }}
+          className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition min-h-[36px]"
         >
+          <PenSquare className="w-3.5 h-3.5 shrink-0" />
+          <span>Compose</span>
+        </button>
+        {showCloseButton && (
           <button
             type="button"
-            data-testid="inbox-compose-btn"
-            onClick={() => openComposer('NEW')}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold shadow-xs transition min-h-[44px]"
+            aria-label="Close folders"
+            onClick={() => {
+              setFoldersDrawerOpen(false);
+              setMobilePane('list');
+            }}
+            className="p-2 rounded-lg border shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
           >
-            <PenSquare className="w-4 h-4" />
-            <span>Compose</span>
+            <X className="w-3.5 h-3.5" />
           </button>
+        )}
+      </div>
 
-          {/* Folders with Accurate Server Counts */}
-          <nav aria-label="Mail folders" className="space-y-0.5">
-            <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              Folders
-            </div>
-            {folderItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeFilter === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`inbox-folder-${item.id}`}
-                  onClick={() => {
-                    setActiveFilter(item.id);
-                    setSelectedThreadId(null);
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition min-h-[34px] ${
-                    isActive ? 'bg-indigo-600/12 text-indigo-700' : 'hover:bg-black/5'
-                  }`}
-                  style={isActive ? { color: 'var(--accent)', background: 'var(--bg-active)' } : { color: 'var(--text-secondary)' }}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && (
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Smart Views */}
-          <nav aria-label="Smart views" className="space-y-0.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              Smart Views
-            </div>
-            {smartFilterItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeFilter === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`inbox-filter-${item.id}`}
-                  onClick={() => {
-                    setActiveFilter(item.id);
-                    setSelectedThreadId(null);
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold transition min-h-[34px] ${
-                    isActive ? 'bg-indigo-600/12 text-indigo-700' : 'hover:bg-black/5'
-                  }`}
-                  style={isActive ? { color: 'var(--accent)', background: 'var(--bg-active)' } : { color: 'var(--text-secondary)' }}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && (
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Connected Accounts */}
-          <div className="pt-3 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                Mailboxes
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setOauthNotice(null);
-                  setConnectModal('IMAP_SMTP');
-                }}
-                aria-label="Add email account"
-                className="p-1 rounded-lg hover:bg-black/5 text-indigo-600"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="space-y-1">
-              <button
-                type="button"
-                onClick={() => setAccountFilterId('')}
-                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium truncate ${
-                  accountFilterId === '' ? 'font-bold text-indigo-700' : ''
-                }`}
-                style={accountFilterId === '' ? { background: 'var(--bg-active)', color: 'var(--accent)' } : { color: 'var(--text-secondary)' }}
-              >
-                All connected ({accounts.length})
-              </button>
-              {accounts.map((acc) => (
-                <div
-                  key={acc.id}
-                  className="flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-lg text-xs"
-                  style={accountFilterId === acc.id ? { background: 'var(--bg-active)' } : undefined}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setAccountFilterId(acc.id)}
-                    className="min-w-0 flex-1 text-left truncate font-medium"
-                    title={acc.emailAddress ?? acc.displayName}
-                  >
-                    {acc.displayName}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleSyncAccount(acc.id)}
-                    aria-label={`Sync ${acc.displayName}`}
-                    className="p-1 rounded hover:bg-black/5 shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
+      {/* Independently Scrolling Folders, Smart Views & Connected Mailboxes */}
+      <div
+        data-testid="inbox-folders-scroll"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden tazko-scroll p-2 space-y-3"
+      >
+        {/* Folders with Accurate Server Counts */}
+        <nav aria-label="Mail folders" className="space-y-0.5">
+          <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Folders
           </div>
+          {folderItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeFilter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`inbox-folder-${item.id}`}
+                onClick={() => selectFolder(item.id)}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition min-h-[32px] hover:bg-[var(--bg-hover)]"
+                style={
+                  isActive
+                    ? { color: 'var(--accent)', background: 'var(--bg-active)', fontWeight: 700 }
+                    : { color: 'var(--text-secondary)' }
+                }
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span
+                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums shrink-0"
+                    style={{
+                      background: isActive ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                      color: isActive ? 'var(--accent)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {item.badge.toLocaleString()}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
 
-          {/* Pending Approvals Trigger */}
-          <div className="mt-auto pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+        {/* Smart Views */}
+        <nav aria-label="Smart views" className="space-y-0.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Smart Views
+          </div>
+          {smartFilterItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeFilter === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`inbox-filter-${item.id}`}
+                onClick={() => selectFolder(item.id)}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition min-h-[32px] hover:bg-[var(--bg-hover)]"
+                style={
+                  isActive
+                    ? { color: 'var(--accent)', background: 'var(--bg-active)', fontWeight: 700 }
+                    : { color: 'var(--text-secondary)' }
+                }
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span
+                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums shrink-0"
+                    style={{
+                      background: isActive ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                      color: isActive ? 'var(--accent)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {item.badge.toLocaleString()}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Connected Mailboxes */}
+        <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center justify-between px-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              Mailboxes
+            </span>
             <button
               type="button"
-              data-testid="inbox-pending-approvals-btn"
-              onClick={() => setApprovalsOpen(true)}
-              className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition hover:border-indigo-400"
-              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+              onClick={() => {
+                setOauthNotice(null);
+                setConnectModal('IMAP_SMTP');
+              }}
+              aria-label="Add email account"
+              className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-indigo-600"
             >
-              <span className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-indigo-600" />
-                <span>Drafts &amp; Queue</span>
-              </span>
-              <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-700">
-                {pendingActions.length}
-              </span>
+              <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
-        </aside>
-
-        {/* CENTER PANE: Searchable Email List (or Contextual Filter List) */}
-        <section
-          className={`lg:col-span-4 xl:col-span-4 border-b lg:border-b-0 lg:border-r flex flex-col ${
-            selectedThreadId ? 'hidden lg:flex' : 'flex'
-          }`}
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          {/* Search Bar + Sync / Historical Backfill Controls */}
-          <div className="p-3 border-b space-y-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
-                <input
-                  type="search"
-                  data-testid="inbox-search-input"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search all synced emails, senders, bodies..."
-                  className="w-full pl-9 pr-3 py-2 text-xs tazko-input"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={onOpenVoice}
-                title="Ask TAZKO by voice"
-                aria-label="Ask TAZKO by voice"
-                className="p-2 rounded-xl border hover:border-indigo-400 shrink-0 min-h-[38px] min-w-[38px] flex items-center justify-center"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              >
-                <Sparkles className="w-4 h-4 text-indigo-600" />
-              </button>
-            </div>
-
-            {activeAccount && (
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setAccountFilterId('');
+                setFoldersDrawerOpen(false);
+                if (isSinglePaneMobile) setMobilePane('list');
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium truncate hover:bg-[var(--bg-hover)]"
+              style={
+                accountFilterId === ''
+                  ? { background: 'var(--bg-active)', color: 'var(--accent)', fontWeight: 700 }
+                  : { color: 'var(--text-secondary)' }
+              }
+            >
+              All connected ({accounts.length})
+            </button>
+            {accounts.map((acc) => (
               <div
-                data-testid="inbox-sync-bar"
-                className="rounded-2xl border p-2.5 space-y-2 text-[11px]"
-                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+                key={acc.id}
+                className="flex items-center justify-between gap-1 px-2 py-1 rounded-lg text-xs"
+                style={accountFilterId === acc.id ? { background: 'var(--bg-active)' } : undefined}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <History className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    <select
-                      data-testid="inbox-sync-range-select"
-                      aria-label="Historical sync range"
-                      value={activeSyncRange}
-                      onChange={(e) =>
-                        setSyncRangeSelection((prev) => ({ ...prev, [activeAccount.id]: e.target.value }))
-                      }
-                      className="px-2 py-1 rounded-lg text-[11px] font-semibold tazko-input"
-                    >
-                      <option value="7d">7 days</option>
-                      <option value="30d">30 days</option>
-                      <option value="90d">90 days</option>
-                      <option value="1y">1 year</option>
-                      <option value="all">All emails</option>
-                    </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountFilterId(acc.id);
+                    setFoldersDrawerOpen(false);
+                    if (isSinglePaneMobile) setMobilePane('list');
+                  }}
+                  className="min-w-0 flex-1 text-left truncate font-medium"
+                  style={{ color: accountFilterId === acc.id ? 'var(--accent)' : 'var(--text-secondary)' }}
+                  title={acc.emailAddress ?? acc.displayName}
+                >
+                  {acc.displayName}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncAccount(acc.id)}
+                  aria-label={`Sync ${acc.displayName}`}
+                  className="p-1 rounded hover:bg-[var(--bg-hover)] shrink-0"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <RefreshCw className={`w-3 h-3 ${acc.syncStatus === 'SYNCING' ? 'animate-spin text-indigo-600' : ''}`} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Sticky Bottom Drafts & Queue Trigger */}
+      <div className="shrink-0 p-2.5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+        <button
+          type="button"
+          data-testid="inbox-pending-approvals-btn"
+          onClick={() => {
+            setFoldersDrawerOpen(false);
+            setApprovalsOpen(true);
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition hover:border-indigo-400"
+          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <span className="flex items-center gap-1.5 truncate">
+            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="truncate">Drafts &amp; Queue</span>
+          </span>
+          <span
+            className="px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
+            {pendingActions.length}
+          </span>
+        </button>
+      </div>
+    </>
+  );
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid="mail-smart-inbox-workspace"
+      data-layout-mode={isThreePaneDesktop ? 'desktop-3pane' : isTwoPaneCompact ? 'compact-2pane' : 'mobile-1pane'}
+      className="flex-1 h-full min-h-0 min-w-0 flex overflow-hidden relative"
+      style={{ background: 'var(--bg-surface)' }}
+    >
+      {/* PANEL 1: Desktop Fixed/Resizable Folder Rail */}
+      {isThreePaneDesktop && (
+        <>
+          <aside
+            data-testid="inbox-panel-folders"
+            className="h-full min-h-0 shrink-0 flex flex-col overflow-hidden"
+            style={{ width: `${effectiveFolderWidth}px`, background: 'var(--bg-subtle)' }}
+          >
+            {renderFolderPanelContent(false)}
+          </aside>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize folder panel"
+            data-testid="inbox-resizer-left"
+            data-dragging={draggingHandle === 'folder' ? 'true' : 'false'}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              startResize('folder', e.clientX);
+            }}
+            className="tazko-mail-resizer"
+          />
+        </>
+      )}
+
+      {/* PANEL 1 (Mobile Full-Pane View OR Compact 2-Pane Overlay Drawer) */}
+      {isSinglePaneMobile && mobilePane === 'folders' && (
+        <aside
+          data-testid="inbox-panel-folders"
+          className="w-full h-full min-h-0 flex flex-col overflow-hidden"
+          style={{ background: 'var(--bg-subtle)' }}
+        >
+          {renderFolderPanelContent(true)}
+        </aside>
+      )}
+      {isTwoPaneCompact && foldersDrawerOpen && (
+        <div
+          className="absolute inset-0 z-30 bg-black/35 flex"
+          onClick={() => setFoldersDrawerOpen(false)}
+        >
+          <aside
+            data-testid="inbox-panel-folders"
+            className="w-60 max-w-[82%] h-full min-h-0 flex flex-col overflow-hidden border-r shadow-xl"
+            style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderFolderPanelContent(true)}
+          </aside>
+        </div>
+      )}
+
+      {/* PANEL 2: Email Thread List (Sticky Toolbar + Independently Scrolling Virtualized List) */}
+      {(!isSinglePaneMobile || mobilePane === 'list') && (
+        <>
+          <section
+            data-testid="inbox-panel-list"
+            className="h-full min-h-0 min-w-0 flex flex-col overflow-hidden shrink-0"
+            style={{
+              width: isSinglePaneMobile ? '100%' : `${effectiveListWidth}px`,
+              background: 'var(--bg-surface)',
+              borderRight: isSinglePaneMobile ? undefined : '1px solid var(--border-subtle)',
+            }}
+          >
+            {/* Sticky Compact List Header + Search + Sync Popover */}
+            <div
+              className="shrink-0 px-3 py-2 border-b space-y-2"
+              style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+            >
+              {/* Row 1: Folder Title + Density Toggle + Compact Sync Popover */}
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {!isThreePaneDesktop && (
                     <button
                       type="button"
-                      data-testid="inbox-backfill-btn"
-                      onClick={() =>
-                        void handleSyncAccount(activeAccount.id, { mode: 'backfill', range: activeSyncRange })
-                      }
-                      disabled={activeAccount.syncStatus === 'SYNCING' || activeAccount.backfillStatus === 'SYNCING'}
-                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                      data-testid="inbox-mobile-folders-btn"
+                      aria-label="Open mail folders"
+                      onClick={() => {
+                        if (isSinglePaneMobile) setMobilePane('folders');
+                        else setFoldersDrawerOpen(true);
+                      }}
+                      className="p-1.5 rounded-lg border hover:border-indigo-400 shrink-0"
+                      style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
                     >
-                      Backfill
+                      <FolderOpen className="w-3.5 h-3.5 text-indigo-600" />
                     </button>
-                    <button
-                      type="button"
-                      data-testid="inbox-refresh-btn"
-                      onClick={() => void handleSyncAccount(activeAccount.id, { mode: 'incremental' })}
-                      disabled={activeAccount.syncStatus === 'SYNCING'}
-                      title="Check for new emails"
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border font-semibold hover:border-indigo-400"
-                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-                    >
-                      <RefreshCw className={`w-3 h-3 ${activeAccount.syncStatus === 'SYNCING' ? 'animate-spin' : ''}`} />
-                      <span>Refresh</span>
-                    </button>
-                  </div>
-                  <span style={{ color: 'var(--text-muted)' }}>
-                    {activeAccount.lastSyncedAt
-                      ? `Synced ${formatRelativeTime(activeAccount.lastSyncedAt)}`
-                      : 'Not synced yet'}
-                    {typeof activeAccount.messageCount === 'number' ? ` · ${activeAccount.messageCount} msgs` : ''}
+                  )}
+                  <h2 className="text-xs font-extrabold truncate" style={{ fontFamily: 'var(--font-display)' }}>
+                    {activeFolderMeta.label}
+                  </h2>
+                  <span
+                    data-testid="inbox-list-total-count"
+                    className="text-[11px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums shrink-0"
+                    style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                  >
+                    {totalThreadsCount.toLocaleString()}
                   </span>
                 </div>
 
-                {/* Live Sync Progress Bar + Cancel */}
-                {(activeAccount.syncStatus === 'SYNCING' ||
-                  activeAccount.backfillStatus === 'SYNCING' ||
-                  activeAccount.backfillStatus === 'QUEUED') && (
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <div className="flex items-center gap-1.5 text-indigo-700 font-semibold min-w-0">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                      <span className="truncate">
-                        Syncing {activeAccount.backfillSyncedCount ?? 0}
-                        {activeAccount.backfillTotalEst ? ` of ~${activeAccount.backfillTotalEst}` : ''} emails…
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="inbox-cancel-sync-btn"
-                      onClick={() => void handleCancelSync(activeAccount.id)}
-                      className="px-2 py-0.5 rounded-lg border border-rose-200 text-rose-700 font-semibold hover:bg-rose-50 shrink-0"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
+                <div className="flex items-center gap-1 shrink-0">
+                  {/* Compact / Comfortable Density Toggle */}
+                  <button
+                    type="button"
+                    data-testid="inbox-density-toggle"
+                    onClick={() => setDensity((d) => (d === 'compact' ? 'comfortable' : 'compact'))}
+                    title={density === 'compact' ? 'Density: Compact (switch to Comfortable)' : 'Density: Comfortable (switch to Compact)'}
+                    aria-label="Toggle inbox row density"
+                    className="p-1.5 rounded-lg border hover:border-indigo-400 shrink-0"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    {density === 'compact' ? <AlignJustify className="w-3.5 h-3.5" /> : <Rows3 className="w-3.5 h-3.5" />}
+                  </button>
 
-                {/* Error + Retry */}
-                {activeAccount.lastError && activeAccount.syncStatus === 'ERROR' && (
-                  <div className="flex items-center justify-between gap-2 p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">
-                    <span className="truncate">{formatFriendlyMailError(activeAccount.lastError)}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleSyncAccount(activeAccount.id, { mode: 'backfill', range: activeSyncRange })
+                  {activeAccount && (
+                    <MailSyncPopover
+                      account={activeAccount}
+                      selectedRange={activeSyncRange}
+                      onChangeRange={(range) =>
+                        setSyncRangeSelection((prev) => ({ ...prev, [activeAccount.id]: range }))
                       }
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-600 text-white font-bold shrink-0"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Retry</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* List Body (Infinite Scroll + Load More) */}
-          <div
-            className="flex-1 overflow-y-auto divide-y"
-            style={{ borderColor: 'var(--border-subtle)' }}
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              if (hasMoreThreads && !loadingMore && el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
-                void loadMoreThreads();
-              }
-            }}
-          >
-            {activeFilter === 'waiting' ? (
-              (waitingOn?.items.length ?? 0) === 0 ? (
-                <div className="p-8 text-center text-xs space-y-2" style={{ color: 'var(--text-muted)' }}>
-                  <Clock className="w-6 h-6 mx-auto opacity-50" />
-                  <p>No sent emails are waiting on a reply.</p>
+                      onIncrementalSync={() => void handleSyncAccount(activeAccount.id, { mode: 'incremental' })}
+                      onBackfillSync={(range) => void handleSyncAccount(activeAccount.id, { mode: 'backfill', range })}
+                      onCancelSync={() => void handleCancelSync(activeAccount.id)}
+                    />
+                  )}
                 </div>
-              ) : (
-                waitingOn!.items.map((w) => (
-                  <div key={w.threadId} className="p-3.5 space-y-2 hover:bg-black/[0.02]">
-                    <div className="flex items-start justify-between gap-2">
+              </div>
+
+              {/* Row 2: Compact Search Bar + Voice AI Trigger */}
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search
+                    className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    style={{ color: 'var(--text-muted)' }}
+                  />
+                  <input
+                    type="search"
+                    data-testid="inbox-search-input"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search synced emails, senders..."
+                    className="w-full h-8 pl-8 pr-2.5 text-xs tazko-input"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenVoice}
+                  title="Ask TAZKO by voice"
+                  aria-label="Ask TAZKO by voice"
+                  className="h-8 w-8 rounded-lg border hover:border-indigo-400 shrink-0 flex items-center justify-center"
+                  style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                </button>
+              </div>
+            </div>
+
+            {/* Independently Scrolling List Body */}
+            {activeFilter === 'waiting' ? (
+              <div data-testid="inbox-list-scroll" className="flex-1 min-h-0 overflow-y-auto tazko-scroll">
+                {(waitingOn?.items.length ?? 0) === 0 ? (
+                  <div className="p-8 text-center text-xs space-y-2" style={{ color: 'var(--text-muted)' }}>
+                    <Clock className="w-6 h-6 mx-auto opacity-50" />
+                    <p>No sent emails are waiting on a reply.</p>
+                  </div>
+                ) : (
+                  waitingOn!.items.map((w) => (
+                    <div
+                      key={w.threadId}
+                      className="px-3 py-2.5 space-y-1.5 hover:bg-[var(--bg-hover)]"
+                      style={{ borderBottom: '1px solid var(--border-subtle)' }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => selectThread(w.threadId)}
+                          className="text-left font-semibold text-xs hover:text-indigo-600 truncate"
+                        >
+                          {w.subject}
+                        </button>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0 ${
+                            w.isOverdue ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {w.hoursWaiting}h
+                        </span>
+                      </div>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        Waiting on {w.recipientEmail}
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setSelectedThreadId(w.threadId)}
-                        className="text-left font-bold text-xs hover:text-indigo-600 line-clamp-1"
+                        onClick={() =>
+                          openComposer('NEW', {
+                            to: w.recipientEmail,
+                            subject: w.subject.startsWith('Re:') ? w.subject : `Re: ${w.subject}`,
+                            body: w.suggestedFollowUp,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:underline"
                       >
-                        {w.subject}
+                        <Sparkles className="w-3 h-3" />
+                        <span>Draft gentle follow-up</span>
                       </button>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                          w.isOverdue ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'
-                        }`}
-                      >
-                        {w.hoursWaiting}h
-                      </span>
                     </div>
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Waiting on {w.recipientEmail}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openComposer('NEW', {
-                          to: w.recipientEmail,
-                          subject: w.subject.startsWith('Re:') ? w.subject : `Re: ${w.subject}`,
-                          body: w.suggestedFollowUp,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:underline"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Draft gentle follow-up</span>
-                    </button>
-                  </div>
-                ))
-              )
+                  ))
+                )}
+              </div>
             ) : activeFilter === 'noise' && filteredThreads.length === 0 ? (
-              <div className="p-3.5 space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              <div data-testid="inbox-list-scroll" className="flex-1 min-h-0 overflow-y-auto tazko-scroll p-3 space-y-2.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
                   First-Time Senders &amp; Newsletters
                 </div>
                 {(screenerData?.firstTimeSenders.length ?? 0) === 0 && (screenerData?.noiseNewsletters.length ?? 0) === 0 ? (
@@ -1375,7 +1515,7 @@ export function MailSmartInboxView({
                   }))].map((s) => (
                     <div
                       key={s.senderEmail + s.latestSubject}
-                      className="p-3 rounded-2xl border space-y-2 text-xs"
+                      className="p-2.5 rounded-xl border space-y-1.5 text-xs"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       <div className="font-bold truncate">{s.senderName || s.senderEmail}</div>
@@ -1386,14 +1526,14 @@ export function MailSmartInboxView({
                         <button
                           type="button"
                           onClick={() => void decideSender(s.senderEmail, 'APPROVED')}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-semibold text-[11px]"
+                          className="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-semibold text-[11px]"
                         >
                           Allow
                         </button>
                         <button
                           type="button"
                           onClick={() => void decideSender(s.senderEmail, 'MUTED_NOISE')}
-                          className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold text-[11px]"
+                          className="px-2 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold text-[11px]"
                         >
                           Mute Locally
                         </button>
@@ -1401,7 +1541,7 @@ export function MailSmartInboxView({
                           <button
                             type="button"
                             onClick={() => void runSafeUnsubscribe(s.senderEmail)}
-                            className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-semibold text-[11px]"
+                            className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-semibold text-[11px]"
                           >
                             Safe Unsubscribe
                           </button>
@@ -1412,141 +1552,130 @@ export function MailSmartInboxView({
                 )}
               </div>
             ) : activeFilter === 'vault' && (vaultData?.items.length ?? 0) > 0 && filteredThreads.length === 0 ? (
-              <div className="p-3.5 space-y-2.5">
+              <div data-testid="inbox-list-scroll" className="flex-1 min-h-0 overflow-y-auto tazko-scroll p-3 space-y-2">
                 {vaultData!.items.map((v) => (
                   <div
                     key={v.id}
-                    className="p-3 rounded-2xl border space-y-1 text-xs"
+                    className="p-2.5 rounded-xl border space-y-1 text-xs"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold truncate">{v.title}</span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 shrink-0">
                         {v.category}
                       </span>
                     </div>
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
                       {v.vendor || 'Extracted record'} {v.amount ? `· ${v.currency ?? ''} ${v.amount}` : ''}
                     </div>
                   </div>
                 ))}
               </div>
-            ) : threadsLoading ? (
-              <div className="p-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                Loading conversations...
-              </div>
-            ) : filteredThreads.length === 0 ? (
-              <div className="p-8 text-center text-xs space-y-2" style={{ color: 'var(--text-muted)' }}>
-                <Inbox className="w-6 h-6 mx-auto opacity-50" />
-                <p>No emails match this filter.</p>
-              </div>
             ) : (
-              filteredThreads.map((t) => {
-                const isSelected = selectedThreadId === t.id;
-                const hasRisk = (securityAlerts?.alerts ?? []).some((a) => a.threadId === t.id);
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    data-testid={`inbox-thread-row-${t.id}`}
-                    onClick={() => setSelectedThreadId(t.id)}
-                    className={`w-full text-left p-3.5 transition flex flex-col gap-1 ${
-                      isSelected ? 'bg-indigo-50/70' : 'hover:bg-black/[0.02]'
-                    }`}
-                    style={isSelected ? { background: 'var(--bg-active)' } : undefined}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {t.unreadCount > 0 && <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0" />}
-                        <span className={`text-xs truncate ${t.unreadCount > 0 ? 'font-extrabold' : 'font-semibold'}`}>
-                          {t.latestMessage?.fromName || t.latestMessage?.fromEmail || t.account?.displayName || 'Sender'}
-                        </span>
-                      </div>
-                      <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                        {formatRelativeTime(t.lastMessageAt)}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span className={`text-xs truncate ${t.unreadCount > 0 ? 'font-bold' : ''}`}>{t.subject}</span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {hasRisk && <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />}
-                        {(t.latestMessage?.attachmentCount ?? 0) > 0 && (
-                          <Paperclip className="w-3 h-3" style={{ color: 'var(--text-muted)' }} />
-                        )}
-                      </div>
-                    </div>
-
-                    {t.snippet && (
-                      <p className="text-[11px] line-clamp-1" style={{ color: 'var(--text-muted)' }}>
-                        {t.snippet}
-                      </p>
-                    )}
-                  </button>
-                );
-              })
+              <VirtualizedThreadList
+                threads={filteredThreads}
+                totalCount={totalThreadsCount}
+                hasMore={hasMoreThreads}
+                loadingMore={loadingMore}
+                isLoading={threadsLoading}
+                density={density}
+                selectedThreadId={selectedThreadId}
+                securityAlertThreadIds={securityAlertThreadIds}
+                onSelectThread={selectThread}
+                onLoadMore={() => void loadMoreThreads()}
+                resetScrollKey={`${workspace.id}|${accountFilterId}|${activeFilter}|${debouncedSearch}`}
+              />
             )}
-            {activeFilter !== 'waiting' && hasMoreThreads && (
-              <div className="p-3 text-center">
-                <button
-                  type="button"
-                  data-testid="inbox-load-more-btn"
-                  disabled={loadingMore}
-                  onClick={() => void loadMoreThreads()}
-                  className="px-4 py-2 rounded-xl border text-xs font-bold hover:border-indigo-400 disabled:opacity-50"
-                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-                >
-                  {loadingMore
-                    ? 'Loading more...'
-                    : `Load more (${filteredThreads.length} of ${totalThreadsCount})`}
-                </button>
-              </div>
-            )}
-          </div>
-        </section>
+          </section>
 
-        {/* RIGHT PANE: Selected Thread & Contextual AI Intelligence */}
+          {!isSinglePaneMobile && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize email list panel"
+              data-testid="inbox-resizer-middle"
+              data-dragging={draggingHandle === 'list' ? 'true' : 'false'}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                startResize('list', e.clientX);
+              }}
+              className="tazko-mail-resizer"
+            />
+          )}
+        </>
+      )}
+
+      {/* PANEL 3: Reading Pane (Sticky Subject/Toolbar + Independently Scrolling Content) */}
+      {(!isSinglePaneMobile || mobilePane === 'detail') && (
         <section
-          className={`lg:col-span-5 xl:col-span-6 flex flex-col min-w-0 ${
-            selectedThreadId ? 'flex' : 'hidden lg:flex'
-          }`}
+          data-testid="inbox-panel-reader"
+          className="flex-1 min-w-0 h-full min-h-0 flex flex-col overflow-hidden"
+          style={{ background: 'var(--bg-surface)' }}
         >
           {!selectedThreadId ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+            <div className="flex-1 min-h-0 flex flex-col items-center justify-center p-8 text-center space-y-3">
+              {isSinglePaneMobile && (
+                <button
+                  type="button"
+                  data-testid="inbox-mobile-back-btn"
+                  onClick={() => setMobilePane('list')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold mb-2"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to list</span>
+                </button>
+              )}
+              <div
+                className="w-12 h-12 rounded-2xl flex items-center justify-center"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+              >
                 <MailOpen className="w-6 h-6" />
               </div>
               <div className="space-y-1 max-w-xs">
                 <h2 className="font-bold text-sm">Select an email to read</h2>
                 <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  Summarize long threads, ask about attachments, or draft replies in your Communication DNA without leaving your inbox.
+                  Summarize long threads, inspect attachments, or draft replies in your Communication DNA without leaving your inbox.
                 </p>
               </div>
             </div>
           ) : detailLoading || !selectedThread ? (
-            <div className="flex-1 flex items-center justify-center p-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <div className="flex-1 min-h-0 flex items-center justify-center p-8 text-xs" style={{ color: 'var(--text-muted)' }}>
               Loading thread...
             </div>
           ) : (
-            <div className="flex-1 flex flex-col min-h-0">
-              {/* Thread Action Header */}
-              <div className="p-4 border-b space-y-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-start gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedThreadId(null)}
-                      aria-label="Back to email list"
-                      className="lg:hidden p-1.5 rounded-lg border shrink-0"
-                      style={{ borderColor: 'var(--border-subtle)' }}
-                    >
-                      <ArrowLeft className="w-4 h-4" />
-                    </button>
-                    <div className="min-w-0">
-                      <h2 className="font-extrabold text-base leading-snug" style={{ fontFamily: 'var(--font-display)' }}>
-                        {selectedThread.subject}
+            <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+              {/* Sticky Thread Subject & Action Toolbar */}
+              <div
+                data-testid="inbox-reader-header"
+                className="shrink-0 px-4 py-2.5 border-b space-y-2"
+                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+              >
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    {isSinglePaneMobile && (
+                      <button
+                        type="button"
+                        data-testid="inbox-mobile-back-btn"
+                        onClick={() => {
+                          setSelectedThreadId(null);
+                          setMobilePane('list');
+                        }}
+                        aria-label="Back to email list"
+                        className="p-1.5 rounded-lg border shrink-0"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <h2
+                        className="font-extrabold text-sm sm:text-base leading-snug line-clamp-2 break-words"
+                        style={{ fontFamily: 'var(--font-display)' }}
+                      >
+                        {selectedThread.subject || '(No Subject)'}
                       </h2>
-                      <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
                         {selectedThread.account.displayName} · {selectedThread.messages.length} message
                         {selectedThread.messages.length === 1 ? '' : 's'}
                       </div>
@@ -1559,80 +1688,85 @@ export function MailSmartInboxView({
                       type="button"
                       onClick={() => openComposer('REPLY')}
                       title="Reply"
-                      className="p-2 rounded-xl border hover:border-indigo-400"
+                      aria-label="Reply"
+                      className="p-1.5 rounded-lg border hover:border-indigo-400"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      <Reply className="w-4 h-4" />
+                      <Reply className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => openComposer('REPLY_ALL')}
                       title="Reply All"
-                      className="p-2 rounded-xl border hover:border-indigo-400"
+                      aria-label="Reply All"
+                      className="p-1.5 rounded-lg border hover:border-indigo-400"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      <ReplyAll className="w-4 h-4" />
+                      <ReplyAll className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => openComposer('FORWARD')}
                       title="Forward"
-                      className="p-2 rounded-xl border hover:border-indigo-400"
+                      aria-label="Forward"
+                      className="p-1.5 rounded-lg border hover:border-indigo-400"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      <Forward className="w-4 h-4" />
+                      <Forward className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => void updateThreadFlags(selectedThread.id, { isRead: false })}
                       title="Mark unread"
-                      className="p-2 rounded-xl border hover:border-indigo-400"
+                      aria-label="Mark unread"
+                      className="p-1.5 rounded-lg border hover:border-indigo-400"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      <MailCheck className="w-4 h-4" />
+                      <MailCheck className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => void updateThreadFlags(selectedThread.id, { isArchived: true })}
                       title="Archive"
-                      className="p-2 rounded-xl border hover:border-indigo-400"
+                      aria-label="Archive"
+                      className="p-1.5 rounded-lg border hover:border-indigo-400"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      <Archive className="w-4 h-4" />
+                      <Archive className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
 
-                {/* Contextual AI Action Chips (clean, hidden until invoked) */}
+                {/* Compact Contextual AI Action Chips */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     data-testid="thread-ai-summarize-btn"
                     onClick={() => setOpenContextPanel(openContextPanel === 'summary' ? 'none' : 'summary')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
-                      openContextPanel === 'summary' ? 'bg-indigo-600 text-white border-indigo-600' : ''
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                      openContextPanel === 'summary' ? 'bg-indigo-600 text-white border-indigo-600' : 'hover:border-indigo-400'
                     }`}
                     style={openContextPanel === 'summary' ? undefined : { borderColor: 'var(--border-subtle)' }}
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Sparkles className="w-3 h-3" />
                     <span>Summarize</span>
                   </button>
                   <button
                     type="button"
                     onClick={readThreadAloud}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border hover:border-indigo-400"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border hover:border-indigo-400"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <Volume2 className="w-3.5 h-3.5" />
+                    <Volume2 className="w-3 h-3" />
                     <span>Read aloud</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => openComposer('REPLY')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border hover:border-indigo-400"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border hover:border-indigo-400"
                     style={{ borderColor: 'var(--border-subtle)' }}
                   >
-                    <PenSquare className="w-3.5 h-3.5" />
+                    <PenSquare className="w-3 h-3" />
                     <span>Draft reply</span>
                   </button>
                   {threadAttachments.length > 0 && (
@@ -1643,189 +1777,194 @@ export function MailSmartInboxView({
                         setXrayAttachmentId(threadAttachments[0]!.id);
                         setOpenContextPanel(openContextPanel === 'xray' ? 'none' : 'xray');
                       }}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
-                        openContextPanel === 'xray' ? 'bg-indigo-600 text-white border-indigo-600' : ''
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                        openContextPanel === 'xray' ? 'bg-indigo-600 text-white border-indigo-600' : 'hover:border-indigo-400'
                       }`}
                       style={openContextPanel === 'xray' ? undefined : { borderColor: 'var(--border-subtle)' }}
                     >
-                      <FileSearch className="w-3.5 h-3.5" />
+                      <FileSearch className="w-3 h-3" />
                       <span>Ask about attachment</span>
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => void loadRelationshipMemory()}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
-                      openContextPanel === 'relationship' ? 'bg-indigo-600 text-white border-indigo-600' : ''
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition ${
+                      openContextPanel === 'relationship' ? 'bg-indigo-600 text-white border-indigo-600' : 'hover:border-indigo-400'
                     }`}
                     style={openContextPanel === 'relationship' ? undefined : { borderColor: 'var(--border-subtle)' }}
                   >
-                    <Users className="w-3.5 h-3.5" />
+                    <Users className="w-3 h-3" />
                     <span>Relationship</span>
                   </button>
                 </div>
               </div>
 
-              {/* Contextual Security Alert Banner (only shown if thread has warnings) */}
-              {selectedThreadAlerts.length > 0 && (
-                <div
-                  data-testid="contextual-thread-security-alert"
-                  className="mx-4 mt-3 p-3.5 rounded-2xl border border-rose-200 bg-rose-50/90 text-rose-950 text-xs space-y-1"
-                >
-                  <div className="flex items-center gap-1.5 font-bold text-rose-800">
-                    <ShieldAlert className="w-4 h-4 shrink-0" />
-                    <span>Security notice on this thread</span>
-                  </div>
-                  {selectedThreadAlerts.map((a) => (
-                    <p key={a.alertType + a.explanation} className="leading-relaxed">
-                      <strong>{a.alertType.replace(/_/g, ' ')}:</strong> {a.explanation}
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              {/* Contextual AI Drawer (3-Line Summary / Attachment X-Ray / Relationship Memory) */}
-              {openContextPanel === 'summary' && (
-                <div
-                  data-testid="three-line-summary-card"
-                  className="mx-4 mt-3 p-4 rounded-2xl border text-xs space-y-2"
-                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-1.5 text-indigo-700">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Three-Line Summary</span>
-                    </span>
-                    <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close summary">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  {threeLineLoading ? (
-                    <p style={{ color: 'var(--text-muted)' }}>Summarizing thread...</p>
-                  ) : threeLineData ? (
-                    <div className="space-y-1.5 leading-relaxed">
-                      <div>
-                        <strong>Action needed:</strong> {threeLineData.threeLineSummary.actionNeeded}
-                      </div>
-                      <div>
-                        <strong>Decisions:</strong>{' '}
-                        {threeLineData.threeLineSummary.keyDecisions.join(' · ') || 'None recorded yet'}
-                      </div>
-                      <div>
-                        <strong>Open questions:</strong>{' '}
-                        {threeLineData.threeLineSummary.openQuestions.join(' · ') || 'None open'}
-                      </div>
+              {/* Independently Scrolling Message & Contextual AI Body */}
+              <div
+                data-testid="inbox-reader-scroll"
+                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden tazko-scroll p-4 space-y-3"
+                style={{ background: 'var(--bg-app)' }}
+              >
+                {/* Contextual Security Alert Banner (only shown if thread has warnings) */}
+                {selectedThreadAlerts.length > 0 && (
+                  <div
+                    data-testid="contextual-thread-security-alert"
+                    className="p-3 rounded-2xl border border-rose-200 bg-rose-50/90 text-rose-950 text-xs space-y-1"
+                  >
+                    <div className="flex items-center gap-1.5 font-bold text-rose-800">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      <span>Security notice on this thread</span>
                     </div>
-                  ) : (
-                    <p style={{ color: 'var(--text-muted)' }}>Unable to generate summary for this thread.</p>
-                  )}
-                </div>
-              )}
+                    {selectedThreadAlerts.map((a) => (
+                      <p key={a.alertType + a.explanation} className="leading-relaxed break-words">
+                        <strong>{a.alertType.replace(/_/g, ' ')}:</strong> {a.explanation}
+                      </p>
+                    ))}
+                  </div>
+                )}
 
-              {openContextPanel === 'xray' && (
-                <div
-                  className="mx-4 mt-3 p-4 rounded-2xl border text-xs space-y-2.5"
-                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-1.5 text-indigo-700">
-                      <FileSearch className="w-3.5 h-3.5" />
-                      <span>Attachment X-Ray (Grounded Citations)</span>
-                    </span>
-                    <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close attachment X-Ray">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <select
-                      value={xrayAttachmentId || threadAttachments[0]?.id || ''}
-                      onChange={(e) => setXrayAttachmentId(e.target.value)}
-                      className="px-2.5 py-2 rounded-xl text-xs tazko-input"
-                    >
-                      {threadAttachments.map((att) => (
-                        <option key={att.id} value={att.id}>
-                          {att.filename}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={xrayQuestion}
-                      onChange={(e) => setXrayQuestion(e.target.value)}
-                      placeholder="Ask about payment terms, deadlines, clauses..."
-                      className="flex-1 px-3 py-2 rounded-xl text-xs tazko-input"
-                    />
-                    <button
-                      type="button"
-                      disabled={xrayBusy}
-                      onClick={() => void runAttachmentXray()}
-                      className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white font-bold text-xs shrink-0"
-                    >
-                      {xrayBusy ? 'Checking...' : 'Ask'}
-                    </button>
-                  </div>
-                  {xrayResult && (
-                    <div className="p-3 rounded-xl border space-y-1.5" style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}>
-                      <p className="font-semibold">{xrayResult.answer}</p>
-                      {xrayResult.citations.length > 0 && (
-                        <div className="space-y-1 pt-1">
-                          {xrayResult.citations.slice(0, 3).map((c, idx) => (
-                            <blockquote
-                              key={idx}
-                              className="pl-2.5 border-l-2 border-indigo-400 italic text-[11px]"
-                              style={{ color: 'var(--text-secondary)' }}
-                            >
-                              “{c.quote}”
-                            </blockquote>
-                          ))}
+                {/* Contextual AI Drawer (3-Line Summary / Attachment X-Ray / Relationship Memory) */}
+                {openContextPanel === 'summary' && (
+                  <div
+                    data-testid="three-line-summary-card"
+                    className="p-3.5 rounded-2xl border text-xs space-y-2"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold flex items-center gap-1.5 text-indigo-600">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Three-Line Summary</span>
+                      </span>
+                      <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close summary">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {threeLineLoading ? (
+                      <p style={{ color: 'var(--text-muted)' }}>Summarizing thread...</p>
+                    ) : threeLineData ? (
+                      <div className="space-y-1.5 leading-relaxed break-words">
+                        <div>
+                          <strong>Action needed:</strong> {threeLineData.threeLineSummary.actionNeeded}
                         </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {openContextPanel === 'relationship' && (
-                <div
-                  className="mx-4 mt-3 p-4 rounded-2xl border text-xs space-y-2"
-                  style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-1.5 text-indigo-700">
-                      <UserCheck className="w-3.5 h-3.5" />
-                      <span>Relationship Memory</span>
-                    </span>
-                    <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close relationship memory">
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  {relBusy ? (
-                    <p style={{ color: 'var(--text-muted)' }}>Checking authorized history...</p>
-                  ) : relData ? (
-                    <div className="space-y-1.5">
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        {relData.authorizedEmailsCount} prior authorized emails with <strong>{relData.query}</strong>
-                      </div>
-                      {relData.recentAuthorizedEmails.slice(0, 3).map((e) => (
-                        <div key={e.threadId} className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          · {e.subject}
+                        <div>
+                          <strong>Decisions:</strong>{' '}
+                          {threeLineData.threeLineSummary.keyDecisions.join(' · ') || 'None recorded yet'}
                         </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              )}
+                        <div>
+                          <strong>Open questions:</strong>{' '}
+                          {threeLineData.threeLineSummary.openQuestions.join(' · ') || 'None open'}
+                        </div>
+                      </div>
+                    ) : (
+                      <p style={{ color: 'var(--text-muted)' }}>Unable to generate summary for this thread.</p>
+                    )}
+                  </div>
+                )}
 
-              {/* Messages Body */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                {openContextPanel === 'xray' && (
+                  <div
+                    className="p-3.5 rounded-2xl border text-xs space-y-2.5"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold flex items-center gap-1.5 text-indigo-600">
+                        <FileSearch className="w-3.5 h-3.5" />
+                        <span>Attachment X-Ray (Grounded Citations)</span>
+                      </span>
+                      <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close attachment X-Ray">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <select
+                        value={xrayAttachmentId || threadAttachments[0]?.id || ''}
+                        onChange={(e) => setXrayAttachmentId(e.target.value)}
+                        className="px-2.5 py-2 rounded-xl text-xs tazko-input"
+                      >
+                        {threadAttachments.map((att) => (
+                          <option key={att.id} value={att.id}>
+                            {att.filename}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={xrayQuestion}
+                        onChange={(e) => setXrayQuestion(e.target.value)}
+                        placeholder="Ask about payment terms, deadlines, clauses..."
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl text-xs tazko-input"
+                      />
+                      <button
+                        type="button"
+                        disabled={xrayBusy}
+                        onClick={() => void runAttachmentXray()}
+                        className="px-3.5 py-2 rounded-xl bg-indigo-600 text-white font-bold text-xs shrink-0"
+                      >
+                        {xrayBusy ? 'Checking...' : 'Ask'}
+                      </button>
+                    </div>
+                    {xrayResult && (
+                      <div className="p-3 rounded-xl border space-y-1.5" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}>
+                        <p className="font-semibold break-words">{xrayResult.answer}</p>
+                        {xrayResult.citations.length > 0 && (
+                          <div className="space-y-1 pt-1">
+                            {xrayResult.citations.slice(0, 3).map((c, idx) => (
+                              <blockquote
+                                key={idx}
+                                className="pl-2.5 border-l-2 border-indigo-400 italic text-[11px] break-words"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                “{c.quote}”
+                              </blockquote>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {openContextPanel === 'relationship' && (
+                  <div
+                    className="p-3.5 rounded-2xl border text-xs space-y-2"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold flex items-center gap-1.5 text-indigo-600">
+                        <UserCheck className="w-3.5 h-3.5" />
+                        <span>Relationship Memory</span>
+                      </span>
+                      <button type="button" onClick={() => setOpenContextPanel('none')} aria-label="Close relationship memory">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {relBusy ? (
+                      <p style={{ color: 'var(--text-muted)' }}>Checking authorized history...</p>
+                    ) : relData ? (
+                      <div className="space-y-1.5">
+                        <div style={{ color: 'var(--text-secondary)' }}>
+                          {relData.authorizedEmailsCount} prior authorized emails with <strong>{relData.query}</strong>
+                        </div>
+                        {relData.recentAuthorizedEmails.slice(0, 3).map((e) => (
+                          <div key={e.threadId} className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            · {e.subject}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* Thread Messages */}
                 {selectedThread.messages.map((m) => (
                   <article
                     key={m.id}
-                    className="rounded-2xl border p-4 space-y-3"
+                    className="rounded-2xl border p-4 space-y-3 min-w-0 overflow-hidden"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <div className="min-w-0 flex-1">
                         <div className="font-bold text-xs truncate">
                           {m.fromName || m.fromEmail}
                           <span className="font-normal ml-1.5" style={{ color: 'var(--text-muted)' }}>
@@ -1837,27 +1976,34 @@ export function MailSmartInboxView({
                           {m.ccRecipients.length > 0 ? ` · CC: ${m.ccRecipients.join(', ')}` : ''}
                         </div>
                       </div>
-                      <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                      <span className="text-[11px] shrink-0 tabular-nums" style={{ color: 'var(--text-muted)' }}>
                         {formatRelativeTime(m.receivedAt)}
                       </span>
                     </div>
 
-                    {m.bodyHtmlSanitized && showHtml ? (
-                      <iframe
-                        sandbox=""
-                        title={`Email ${m.id}`}
-                        srcDoc={m.bodyHtmlSanitized}
-                        className="w-full min-h-[200px] rounded-xl border bg-white"
-                      />
+                    {m.bodyHtmlSanitized && (showHtml || (!m.latestVisibleText?.trim() && !m.bodyPlain?.trim())) ? (
+                      <div className="w-full max-w-full overflow-hidden rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <iframe
+                          sandbox=""
+                          referrerPolicy="no-referrer"
+                          title={`Email ${m.id}`}
+                          srcDoc={buildConstrainedEmailHtmlDoc(m.bodyHtmlSanitized)}
+                          className="w-full max-w-full h-[460px] bg-white block"
+                        />
+                      </div>
                     ) : (
-                      <div className="text-sm whitespace-pre-wrap leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                      <div
+                        className="text-sm whitespace-pre-wrap leading-relaxed break-words [overflow-wrap:anywhere] max-w-full"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
                         {m.latestVisibleText || m.bodyPlain}
                       </div>
                     )}
 
-                    {m.bodyHtmlSanitized && (
+                    {m.bodyHtmlSanitized && (m.latestVisibleText?.trim() || m.bodyPlain?.trim()) && (
                       <button
                         type="button"
+                        data-testid="reader-toggle-html-btn"
                         onClick={() => setShowHtml((v) => !v)}
                         className="text-[11px] font-semibold text-indigo-600 hover:underline"
                       >
@@ -1875,11 +2021,11 @@ export function MailSmartInboxView({
                               setXrayAttachmentId(att.id);
                               setOpenContextPanel('xray');
                             }}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold hover:border-indigo-400"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold hover:border-indigo-400 max-w-full"
                             style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
                           >
-                            <Paperclip className="w-3 h-3 text-indigo-600" />
-                            <span>{att.filename}</span>
+                            <Paperclip className="w-3 h-3 text-indigo-600 shrink-0" />
+                            <span className="truncate">{att.filename}</span>
                           </button>
                         ))}
                       </div>
@@ -1890,7 +2036,7 @@ export function MailSmartInboxView({
             </div>
           )}
         </section>
-      </div>
+      )}
 
       {/* Compose / Reply / Forward Modal with Enforced Pre-Send Guardrails */}
       {composerOpen && (

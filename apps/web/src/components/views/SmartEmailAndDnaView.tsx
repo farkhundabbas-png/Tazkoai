@@ -3,7 +3,33 @@
 import { apiFetch } from '@/lib/api';
 import { useUiStore, type WorkspaceSummary } from '@/lib/store';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import {
+  AlignJustify,
+  Archive,
+  ArrowLeft,
+  FileText,
+  FolderOpen,
+  Forward,
+  Inbox,
+  MailCheck,
+  MailOpen,
+  PenSquare,
+  Reply,
+  Rows3,
+  Search,
+  Send,
+  ShieldBan,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { MailSyncPopover } from './mail/MailSyncPopover';
+import {
+  buildConstrainedEmailHtmlDoc,
+  useDesktopMailSplitters,
+  VirtualizedThreadList,
+  type MailListDensity,
+} from './mail/VirtualizedThreadList';
 import { PersonalMailView } from './PersonalMailView';
 
 interface EmailAccount {
@@ -175,6 +201,34 @@ export function SmartEmailAndDnaView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [showHtml, setShowHtml] = useState(false);
+  const [density, setDensity] = useState<MailListDensity>('compact');
+  const [mobilePane, setMobilePane] = useState<'folders' | 'list' | 'detail'>('list');
+  const [foldersDrawerOpen, setFoldersDrawerOpen] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number>(1200);
+  const { containerRef, folderWidth, listWidth, draggingHandle, startResize } = useDesktopMailSplitters({
+    folder: 212,
+    list: 356,
+  });
+
+  useEffect(() => {
+    setExtraThreads([]);
+  }, [workspace.id, filterAccountId, filterFolder, filterPriority, searchQuery]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      if (el.clientWidth > 0) setContainerWidth(el.clientWidth);
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncWidth);
+    return () => window.removeEventListener('resize', syncWidth);
+  }, [containerRef, activeTab]);
 
   // Adaptive Smart Composer state
   const [compChannel, setCompChannel] = useState<'EMAIL' | 'WHATSAPP' | 'TELEGRAM' | 'INSTAGRAM' | 'MESSENGER' | 'SMS' | 'NOTE'>('EMAIL');
@@ -229,7 +283,7 @@ export function SmartEmailAndDnaView({
         : false,
   });
 
-  const { data: threadsData } = useQuery({
+  const { data: threadsData, isLoading: threadsLoading } = useQuery({
     queryKey: ['email-threads', workspace.id, filterAccountId, filterFolder, filterPriority, searchQuery],
     queryFn: () => {
       const q = new URLSearchParams();
@@ -239,7 +293,6 @@ export function SmartEmailAndDnaView({
       if (searchQuery.trim()) q.set('search', searchQuery.trim());
       q.set('limit', '40');
       q.set('offset', '0');
-      setExtraThreads([]);
       return apiFetch<{
         threads: EmailThreadRow[];
         total: number;
@@ -298,22 +351,36 @@ export function SmartEmailAndDnaView({
   const folderCounts = threadsData?.folderCounts ?? {};
   const activeSyncAccount = accounts.find((a) => a.id === filterAccountId) ?? accounts[0] ?? null;
 
-  async function triggerProSync(accountId: string, mode: 'incremental' | 'backfill') {
+  async function triggerProSync(accountId: string, mode: 'incremental' | 'backfill', rangeOverride?: string) {
+    const chosenRange = rangeOverride ?? proSyncRange;
     try {
       await apiFetch(`/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync`, {
         method: 'POST',
         workspaceId: workspace.id,
-        body: { mode, range: proSyncRange, async: mode === 'backfill', resetCursor: mode === 'backfill' },
+        body: { mode, range: chosenRange, async: mode === 'backfill', resetCursor: mode === 'backfill' },
       });
       void qc.invalidateQueries({ queryKey: ['email-accounts', workspace.id] });
       void qc.invalidateQueries({ queryKey: ['email-threads', workspace.id] });
-      showToast(mode === 'backfill' ? `Started ${proSyncRange} historical backfill.` : 'Checked for new emails.');
+      showToast(mode === 'backfill' ? `Started ${chosenRange} historical backfill.` : 'Checked for new emails.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Email sync failed');
     }
   }
 
-  async function loadMoreProThreads() {
+  async function cancelProSync(accountId: string) {
+    try {
+      await apiFetch(`/api/v1/workspaces/${workspace.id}/email/accounts/${accountId}/sync/cancel`, {
+        method: 'POST',
+        workspaceId: workspace.id,
+      });
+      void qc.invalidateQueries({ queryKey: ['email-accounts', workspace.id] });
+      showToast('Sync cancellation requested.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to cancel sync');
+    }
+  }
+
+  const loadMoreProThreads = useCallback(async () => {
     if (loadingMore || !hasMoreThreads) return;
     setLoadingMore(true);
     try {
@@ -332,7 +399,12 @@ export function SmartEmailAndDnaView({
     } finally {
       setLoadingMore(false);
     }
-  }
+  }, [loadingMore, hasMoreThreads, filterAccountId, filterFolder, filterPriority, searchQuery, threads.length, workspace.id]);
+
+  const securityAlertThreadIds = useMemo(
+    () => new Set((securityAlertsData?.alerts ?? []).map((a) => a.threadId)),
+    [securityAlertsData],
+  );
   const selectedThread = threadDetailData?.thread ?? null;
   const selectedThreadAlerts = (securityAlertsData?.alerts ?? []).filter((a) => a.threadId === selectedThread?.id);
   const dnaProfiles = dnaData?.profiles ?? [];
@@ -590,31 +662,224 @@ export function SmartEmailAndDnaView({
     }
   }
 
-  return (
-    <div className="space-y-4" data-testid="smart-email-dna-view">
-      {/* Header & Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-extrabold" style={{ fontFamily: 'var(--font-display)' }}>
-            ✉️ Smart Email, Adaptive Composer & Personal Communication DNA
-          </h2>
-          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            Multiple private & shared email accounts · Thread intelligence · Channel-native AI · Recipient preferences · Safe Action Queue
-          </p>
+  const proFolders: Array<{ id: string; label: string; icon: typeof Inbox; count?: number }> = [
+    { id: 'INBOX', label: 'Inbox', icon: Inbox, count: folderCounts.inbox },
+    { id: 'SENT', label: 'Sent', icon: Send, count: folderCounts.sent },
+    { id: 'DRAFTS', label: 'Drafts', icon: FileText, count: folderCounts.drafts },
+    { id: 'ARCHIVE', label: 'Archive', icon: Archive, count: folderCounts.archive },
+    { id: 'SPAM', label: 'Spam', icon: ShieldBan, count: folderCounts.spam },
+    { id: 'TRASH', label: 'Trash', icon: Trash2, count: folderCounts.trash },
+    { id: 'ALL', label: 'All Mail', icon: MailOpen, count: folderCounts.all },
+  ];
+
+  const isThreePaneDesktop = containerWidth >= 740;
+  const isTwoPaneCompact = containerWidth >= 540 && containerWidth < 740;
+  const isSinglePaneMobile = containerWidth < 540;
+
+  const effectiveFolderWidth = isThreePaneDesktop
+    ? Math.min(folderWidth, Math.max(164, Math.floor(containerWidth * 0.22)))
+    : 236;
+  const effectiveListWidth = isThreePaneDesktop
+    ? Math.min(listWidth, Math.max(248, Math.floor(containerWidth * 0.36)))
+    : isTwoPaneCompact
+      ? Math.min(listWidth, Math.max(240, Math.floor(containerWidth * 0.44)))
+      : containerWidth;
+
+  const activeFolderLabel = proFolders.find((f) => f.id === filterFolder)?.label ?? 'Inbox';
+
+  const selectProFolder = (folderId: string) => {
+    setFilterFolder(folderId);
+    setSelectedThreadId(null);
+    setMobilePane('list');
+    setFoldersDrawerOpen(false);
+  };
+
+  const selectProThread = (threadId: string) => {
+    setSelectedThreadId(threadId);
+    if (isSinglePaneMobile) {
+      setMobilePane('detail');
+    }
+  };
+
+  const renderProFolderContent = (showClose: boolean) => (
+    <>
+      <div
+        className="shrink-0 p-2.5 border-b flex items-center gap-2"
+        style={{ borderColor: 'var(--border-subtle)' }}
+      >
+        <button
+          type="button"
+          data-testid="inbox-compose-btn"
+          onClick={() => {
+            setFoldersDrawerOpen(false);
+            setActiveTab('composer');
+          }}
+          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition min-h-[36px]"
+        >
+          <PenSquare className="w-3.5 h-3.5 shrink-0" />
+          <span>Compose</span>
+        </button>
+        {showClose && (
+          <button
+            type="button"
+            aria-label="Close folders"
+            onClick={() => {
+              setFoldersDrawerOpen(false);
+              setMobilePane('list');
+            }}
+            className="p-2 rounded-lg border shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      <div
+        data-testid="inbox-folders-scroll"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden tazko-scroll p-2 space-y-3"
+      >
+        <nav aria-label="Pro mail folders" className="space-y-0.5">
+          <div className="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Folders
+          </div>
+          {proFolders.map((f) => {
+            const Icon = f.icon;
+            const active = filterFolder === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                data-testid={`inbox-folder-${f.id.toLowerCase()}`}
+                onClick={() => selectProFolder(f.id)}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium transition min-h-[32px] hover:bg-[var(--bg-hover)]"
+                style={
+                  active
+                    ? { color: 'var(--accent)', background: 'var(--bg-active)', fontWeight: 700 }
+                    : { color: 'var(--text-secondary)' }
+                }
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{f.label}</span>
+                </span>
+                {f.count !== undefined && f.count > 0 && (
+                  <span
+                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums shrink-0"
+                    style={{
+                      background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                      color: active ? 'var(--accent)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {f.count.toLocaleString()}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-2 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Priority
+          </div>
+          <select
+            aria-label="Filter by priority"
+            className="w-full px-2.5 py-1.5 text-xs tazko-input"
+            value={filterPriority}
+            onChange={(e) => setFilterPriority(e.target.value)}
+          >
+            <option value="">All Priorities</option>
+            <option value="URGENT">Urgent</option>
+            <option value="IMPORTANT">Important</option>
+            <option value="REQUIRES_ATTENTION">Requires Attention</option>
+            <option value="INFORMATIONAL">Informational</option>
+            <option value="ROUTINE">Routine</option>
+            <option value="LOW">Noise / Low</option>
+          </select>
         </div>
-        <div className="flex flex-wrap gap-1.5">
+
+        <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-2 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+            Mailboxes ({accounts.length})
+          </div>
+          <button
+            type="button"
+            onClick={() => setFilterAccountId('')}
+            className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium truncate hover:bg-[var(--bg-hover)]"
+            style={
+              filterAccountId === ''
+                ? { background: 'var(--bg-active)', color: 'var(--accent)', fontWeight: 700 }
+                : { color: 'var(--text-secondary)' }
+            }
+          >
+            All Accessible ({accounts.length})
+          </button>
+          {accounts.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              onClick={() => setFilterAccountId(a.id)}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-medium truncate hover:bg-[var(--bg-hover)]"
+              style={
+                filterAccountId === a.id
+                  ? { background: 'var(--bg-active)', color: 'var(--accent)', fontWeight: 700 }
+                  : { color: 'var(--text-secondary)' }
+              }
+              title={a.emailAddress ?? a.displayName}
+            >
+              {a.displayName} ({a.isPrivate ? 'Private' : 'Shared'})
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="shrink-0 p-2.5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+        <button
+          type="button"
+          data-testid="inbox-pending-approvals-btn"
+          onClick={() => {
+            setFoldersDrawerOpen(false);
+            setActiveTab('queue');
+          }}
+          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition hover:border-indigo-400"
+          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <span className="truncate">Action Queue</span>
+          <span
+            className="px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
+            {actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length}
+          </span>
+        </button>
+      </div>
+    </>
+  );
+
+  return (
+    <div
+      className="flex-1 h-full min-h-0 min-w-0 flex flex-col overflow-hidden"
+      data-testid="smart-email-dna-view"
+    >
+      {/* Compact Sticky Top Tab Bar */}
+      <div
+        className="shrink-0 px-3 sm:px-4 py-2 border-b flex items-center justify-between gap-2 overflow-x-auto tazko-scroll"
+        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex items-center gap-1.5 shrink-0">
           {(
             (
               hideExecutiveTabs
                 ? ([
-                    ['inbox', `📬 Email Threads (${threads.length})`],
-                    ['composer', '✍️ Compose & Reply'],
+                    ['inbox', `📬 Threads (${totalThreads.toLocaleString()})`],
+                    ['composer', '✍️ Compose'],
                     ['accounts', `🔐 Mailboxes (${accounts.length})`],
                     ['dna', `🧬 DNA (${dnaProfiles.length})`],
-                    ['queue', `⚡ Action Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
+                    ['queue', `⚡ Queue (${actionQueue.filter((a) => a.status === 'PENDING_REVIEW' || a.status === 'APPROVED').length})`],
                   ] as const)
                 : ([
-                    ['inbox', `📬 Email Threads (${threads.length})`],
+                    ['inbox', `📬 Email Threads (${totalThreads.toLocaleString()})`],
                     ['composer', '✍️ Smart Composer'],
                     ['accounts', `🔐 Accounts (${accounts.length})`],
                     ['dna', `🧬 Communication DNA (${dnaProfiles.length})`],
@@ -630,10 +895,10 @@ export function SmartEmailAndDnaView({
               type="button"
               data-testid={`email-tab-${id}`}
               onClick={() => setActiveTab(id)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
-                activeTab === id ? 'bg-indigo-600 text-white shadow' : 'border hover:bg-black/5'
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${
+                activeTab === id ? 'bg-indigo-600 text-white shadow-xs' : 'border hover:bg-[var(--bg-hover)]'
               }`}
-              style={activeTab === id ? undefined : { borderColor: 'var(--border-subtle)' }}
+              style={activeTab === id ? undefined : { borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
             >
               {label}
             </button>
@@ -641,308 +906,436 @@ export function SmartEmailAndDnaView({
         </div>
       </div>
 
-      {/* TAB 1: STRUCTURED EMAIL THREAD INBOX */}
+      {/* TAB 1: VIEWPORT-CONSTRAINED 3-PANE EMAIL INBOX */}
       {activeTab === 'inbox' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-5 tazko-card p-3 space-y-3">
-            <div className="flex flex-wrap gap-2">
-              <input
-                className="flex-1 min-w-[140px] px-3 py-1.5 text-xs tazko-input"
-                placeholder="Search subjects, projects (e.g. INSOCTOR), senders..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+        <div
+          ref={containerRef}
+          data-testid="pro-smart-inbox-workspace"
+          data-layout-mode={isThreePaneDesktop ? 'desktop-3pane' : isTwoPaneCompact ? 'compact-2pane' : 'mobile-1pane'}
+          className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative"
+          style={{ background: 'var(--bg-surface)' }}
+        >
+          {/* PANEL 1: Folder & Mailbox Rail */}
+          {isThreePaneDesktop && (
+            <>
+              <aside
+                data-testid="inbox-panel-folders"
+                className="h-full min-h-0 shrink-0 flex flex-col overflow-hidden"
+                style={{ width: `${effectiveFolderWidth}px`, background: 'var(--bg-subtle)' }}
+              >
+                {renderProFolderContent(false)}
+              </aside>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize folder panel"
+                data-testid="inbox-resizer-left"
+                data-dragging={draggingHandle === 'folder' ? 'true' : 'false'}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  startResize('folder', e.clientX);
+                }}
+                className="tazko-mail-resizer"
               />
-              <select
-                className="px-2.5 py-1.5 text-xs tazko-input"
-                value={filterAccountId}
-                onChange={(e) => setFilterAccountId(e.target.value)}
+            </>
+          )}
+
+          {isSinglePaneMobile && mobilePane === 'folders' && (
+            <aside
+              data-testid="inbox-panel-folders"
+              className="w-full h-full min-h-0 flex flex-col overflow-hidden"
+              style={{ background: 'var(--bg-subtle)' }}
+            >
+              {renderProFolderContent(true)}
+            </aside>
+          )}
+
+          {isTwoPaneCompact && foldersDrawerOpen && (
+            <div
+              className="absolute inset-0 z-30 bg-black/35 flex"
+              onClick={() => setFoldersDrawerOpen(false)}
+            >
+              <aside
+                data-testid="inbox-panel-folders"
+                className="w-60 max-w-[82%] h-full min-h-0 flex flex-col overflow-hidden border-r shadow-xl"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+                onClick={(e) => e.stopPropagation()}
               >
-                <option value="">All Accessible Accounts</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.displayName} ({a.isPrivate ? 'Private' : 'Shared'})
-                  </option>
-                ))}
-              </select>
-              <select
-                className="px-2.5 py-1.5 text-xs tazko-input"
-                value={filterFolder}
-                onChange={(e) => setFilterFolder(e.target.value)}
-              >
-                <option value="INBOX">Inbox ({folderCounts.inbox ?? 0})</option>
-                <option value="SENT">Sent ({folderCounts.sent ?? 0})</option>
-                <option value="DRAFTS">Drafts ({folderCounts.drafts ?? 0})</option>
-                <option value="ARCHIVE">Archive ({folderCounts.archive ?? 0})</option>
-                <option value="SPAM">Spam ({folderCounts.spam ?? 0})</option>
-                <option value="TRASH">Trash ({folderCounts.trash ?? 0})</option>
-                <option value="ALL">All Mail ({folderCounts.all ?? 0})</option>
-              </select>
-              <select
-                className="px-2.5 py-1.5 text-xs tazko-input"
-                value={filterPriority}
-                onChange={(e) => setFilterPriority(e.target.value)}
-              >
-                <option value="">All Priorities</option>
-                <option value="URGENT">Urgent</option>
-                <option value="IMPORTANT">Important</option>
-                <option value="REQUIRES_ATTENTION">Requires Attention</option>
-                <option value="INFORMATIONAL">Informational</option>
-                <option value="ROUTINE">Routine</option>
-                <option value="LOW">Noise / Low</option>
-              </select>
+                {renderProFolderContent(true)}
+              </aside>
             </div>
+          )}
 
-            {activeSyncAccount && (
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl border text-[11px]" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={proSyncRange}
-                    onChange={(e) => setProSyncRange(e.target.value)}
-                    className="px-2 py-1 rounded-lg text-[11px] tazko-input"
-                  >
-                    <option value="7d">7 days</option>
-                    <option value="30d">30 days</option>
-                    <option value="90d">90 days</option>
-                    <option value="1y">1 year</option>
-                    <option value="all">All emails</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => void triggerProSync(activeSyncAccount.id, 'backfill')}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-bold"
-                  >
-                    Backfill
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void triggerProSync(activeSyncAccount.id, 'incremental')}
-                    className="px-2 py-1 rounded-lg border font-semibold"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    ↻ Refresh
-                  </button>
-                </div>
-                <span style={{ color: 'var(--text-muted)' }}>
-                  {activeSyncAccount.backfillStatus === 'SYNCING'
-                    ? `Syncing ${activeSyncAccount.backfillSyncedCount ?? 0}…`
-                    : `${activeSyncAccount.messageCount ?? 0} msgs synced`}
-                </span>
-              </div>
-            )}
-
-            {threads.length === 0 ? (
-              <div className="p-6 text-center text-xs rounded-xl border border-dashed" style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)' }}>
-                No email threads yet. Add a Gmail, Outlook/M365, or Custom TLS IMAP/SMTP account in the <strong>Accounts</strong> tab.
-              </div>
-            ) : (
-              <div className="space-y-2 max-h-[540px] overflow-y-auto">
-                {threads.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setSelectedThreadId(t.id)}
-                    className={`w-full text-left p-3 rounded-xl border transition ${
-                      selectedThreadId === t.id ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/30' : 'hover:bg-black/5'
-                    }`}
-                    style={selectedThreadId === t.id ? undefined : { borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
-                        {t.account.provider} · {t.account.displayName}
-                      </span>
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${PRIORITY_COLORS[t.priority] ?? PRIORITY_COLORS.ROUTINE}`}>
-                        {t.priority}
+          {/* PANEL 2: Virtualized Thread List */}
+          {(!isSinglePaneMobile || mobilePane === 'list') && (
+            <>
+              <section
+                data-testid="inbox-panel-list"
+                className="h-full min-h-0 min-w-0 flex flex-col overflow-hidden shrink-0"
+                style={{
+                  width: isSinglePaneMobile ? '100%' : `${effectiveListWidth}px`,
+                  background: 'var(--bg-surface)',
+                  borderRight: isSinglePaneMobile ? undefined : '1px solid var(--border-subtle)',
+                }}
+              >
+                <div
+                  className="shrink-0 px-3 py-2 border-b space-y-2"
+                  style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+                >
+                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {!isThreePaneDesktop && (
+                        <button
+                          type="button"
+                          data-testid="inbox-mobile-folders-btn"
+                          aria-label="Open mail folders"
+                          onClick={() => {
+                            if (isSinglePaneMobile) setMobilePane('folders');
+                            else setFoldersDrawerOpen(true);
+                          }}
+                          className="p-1.5 rounded-lg border hover:border-indigo-400 shrink-0"
+                          style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-indigo-600" />
+                        </button>
+                      )}
+                      <h2 className="text-xs font-extrabold truncate" style={{ fontFamily: 'var(--font-display)' }}>
+                        {activeFolderLabel}
+                      </h2>
+                      <span
+                        data-testid="inbox-list-total-count"
+                        className="text-[11px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums shrink-0"
+                        style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                      >
+                        {totalThreads.toLocaleString()}
                       </span>
                     </div>
-                    <div className="font-bold text-xs truncate">{t.subject}</div>
-                    <div className="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                      {t.latestMessage?.fromName || t.latestMessage?.fromEmail || 'Sender'} — {t.snippet}
-                    </div>
-                    {t.priorityReason && (
-                      <div className="text-[10px] mt-1 text-indigo-700 dark:text-indigo-300">
-                        💡 {t.priorityReason}
-                      </div>
-                    )}
-                  </button>
-                ))}
-                {hasMoreThreads && (
-                  <button
-                    type="button"
-                    disabled={loadingMore}
-                    onClick={() => void loadMoreProThreads()}
-                    className="w-full py-2 rounded-xl border text-xs font-bold hover:border-indigo-400"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    {loadingMore ? 'Loading...' : `Load more (${threads.length} of ${totalThreads})`}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
 
-          {/* Thread Reader */}
-          <div className="lg:col-span-7 tazko-card p-4 space-y-3">
-            {!selectedThread ? (
-              <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center p-6">
-                <div className="text-3xl mb-2">📧</div>
-                <div className="font-bold text-sm">Select an email thread to view structured headers & thread intelligence</div>
-                <p className="text-xs mt-1 max-w-md" style={{ color: 'var(--text-muted)' }}>
-                  TAZKO displays emails with proper To/CC headers, sanitized HTML with remote tracker blocking, quoted-reply separation, and attachment AI summaries.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <div>
-                    <h3 className="font-extrabold text-sm">{selectedThread.subject}</h3>
-                    <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      Mailbox: <strong>{selectedThread.account.displayName}</strong> ({selectedThread.account.emailAddress}) ·{' '}
-                      <span className="font-semibold text-indigo-600">{selectedThread.priority}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="inbox-density-toggle"
+                        onClick={() => setDensity((d) => (d === 'compact' ? 'comfortable' : 'compact'))}
+                        title={density === 'compact' ? 'Density: Compact' : 'Density: Comfortable'}
+                        aria-label="Toggle inbox row density"
+                        className="p-1.5 rounded-lg border hover:border-indigo-400 shrink-0"
+                        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        {density === 'compact' ? <AlignJustify className="w-3.5 h-3.5" /> : <Rows3 className="w-3.5 h-3.5" />}
+                      </button>
+
+                      {activeSyncAccount && (
+                        <MailSyncPopover
+                          account={activeSyncAccount}
+                          selectedRange={proSyncRange}
+                          onChangeRange={setProSyncRange}
+                          onIncrementalSync={() => void triggerProSync(activeSyncAccount.id, 'incremental')}
+                          onBackfillSync={(range) => void triggerProSync(activeSyncAccount.id, 'backfill', range)}
+                          onCancelSync={() => void cancelProSync(activeSyncAccount.id)}
+                        />
+                      )}
                     </div>
                   </div>
-                  <div className="flex gap-1.5">
+
+                  <div className="relative">
+                    <Search
+                      className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                      style={{ color: 'var(--text-muted)' }}
+                    />
+                    <input
+                      type="search"
+                      data-testid="inbox-search-input"
+                      className="w-full h-8 pl-8 pr-2.5 text-xs tazko-input"
+                      placeholder="Search subjects, projects, senders..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <VirtualizedThreadList
+                  threads={threads}
+                  totalCount={totalThreads}
+                  hasMore={hasMoreThreads}
+                  loadingMore={loadingMore}
+                  isLoading={threadsLoading}
+                  density={density}
+                  selectedThreadId={selectedThreadId}
+                  securityAlertThreadIds={securityAlertThreadIds}
+                  showAccountTag
+                  emptyMessage="No email threads yet. Add a Gmail, Outlook/M365, or Custom TLS IMAP/SMTP account in Accounts."
+                  onSelectThread={selectProThread}
+                  onLoadMore={() => void loadMoreProThreads()}
+                  resetScrollKey={`${workspace.id}|${filterAccountId}|${filterFolder}|${filterPriority}|${searchQuery}`}
+                />
+              </section>
+
+              {!isSinglePaneMobile && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize email list panel"
+                  data-testid="inbox-resizer-middle"
+                  data-dragging={draggingHandle === 'list' ? 'true' : 'false'}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    startResize('list', e.clientX);
+                  }}
+                  className="tazko-mail-resizer"
+                />
+              )}
+            </>
+          )}
+
+          {/* PANEL 3: Thread Reader (Sticky Header + Independently Scrolling Content) */}
+          {(!isSinglePaneMobile || mobilePane === 'detail') && (
+            <section
+              data-testid="inbox-panel-reader"
+              className="flex-1 min-w-0 h-full min-h-0 flex flex-col overflow-hidden"
+              style={{ background: 'var(--bg-surface)' }}
+            >
+              {!selectedThread ? (
+                <div className="flex-1 min-h-0 flex flex-col items-center justify-center text-center p-6 space-y-2">
+                  {isSinglePaneMobile && (
                     <button
                       type="button"
-                      onClick={() => setShowHtml((v) => !v)}
-                      className="px-2.5 py-1 rounded-lg border text-[11px] font-semibold"
+                      data-testid="inbox-mobile-back-btn"
+                      onClick={() => setMobilePane('list')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold mb-2"
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
-                      {showHtml ? 'Plain Text' : 'Sanitized HTML'}
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span>Back to list</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const last = selectedThread.messages[selectedThread.messages.length - 1];
-                        setCompChannel('EMAIL');
-                        setCompAccountId(selectedThread.account.id);
-                        setCompTo(last?.fromEmail ?? '');
-                        setCompSubject(selectedThread.subject.startsWith('Re:') ? selectedThread.subject : `Re: ${selectedThread.subject}`);
-                        setCompInstruction(`Reply professionally to: ${last?.latestVisibleText?.slice(0, 180) ?? selectedThread.subject}`);
-                        setActiveTab('composer');
-                      }}
-                      className="px-3 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold"
-                    >
-                      ↩️ AI Reply
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCompChannel('EMAIL');
-                        setCompAccountId(selectedThread.account.id);
-                        setCompSubject(`Fwd: ${selectedThread.subject}`);
-                        setCompBody(`\n\n--- Forwarded Message ---\n${selectedThread.messages[selectedThread.messages.length - 1]?.latestVisibleText ?? ''}`);
-                        setActiveTab('composer');
-                      }}
-                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
-                    >
-                      ↪️ Forward
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void updateThreadFlags(selectedThread.id, { isRead: false })}
-                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
-                    >
-                      📩 Unread
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void updateThreadFlags(selectedThread.id, { isArchived: true })}
-                      className="px-2.5 py-1 rounded-lg border text-[11px] font-bold"
-                    >
-                      📦 Archive
-                    </button>
-                  </div>
-                </div>
-
-                {/* Contextual Security Alert Banner inside Thread View */}
-                {selectedThreadAlerts.length > 0 && (
+                  )}
                   <div
-                    data-testid="contextual-thread-security-alert"
-                    className="p-3 rounded-xl bg-rose-50 border-2 border-rose-300 text-rose-950 text-xs space-y-1"
+                    className="w-12 h-12 rounded-2xl flex items-center justify-center"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
-                    <div className="font-extrabold">🚨 Contextual Email Security Warning</div>
-                    {selectedThreadAlerts.map((a, idx) => (
-                      <div key={idx}>
-                        <strong>{a.alertType.replace(/_/g, ' ')}:</strong> {a.explanation}
+                    <MailOpen className="w-6 h-6" />
+                  </div>
+                  <div className="font-bold text-sm">Select an email thread to read</div>
+                  <p className="text-xs max-w-sm" style={{ color: 'var(--text-muted)' }}>
+                    View structured To/CC headers, constrained HTML with tracker blocking, thread intelligence, and attachment summaries.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+                  {/* Sticky Reader Header */}
+                  <div
+                    data-testid="inbox-reader-header"
+                    className="shrink-0 px-4 py-2.5 border-b flex flex-wrap items-start justify-between gap-2"
+                    style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+                  >
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                      {isSinglePaneMobile && (
+                        <button
+                          type="button"
+                          data-testid="inbox-mobile-back-btn"
+                          onClick={() => {
+                            setSelectedThreadId(null);
+                            setMobilePane('list');
+                          }}
+                          aria-label="Back to email list"
+                          className="p-1.5 rounded-lg border shrink-0"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                        </button>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <h3 className="font-extrabold text-sm leading-snug line-clamp-2 break-words">
+                          {selectedThread.subject}
+                        </h3>
+                        <div className="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                          Mailbox: <strong>{selectedThread.account.displayName}</strong> ({selectedThread.account.emailAddress}) ·{' '}
+                          <span className="font-semibold text-indigo-600">{selectedThread.priority}</span>
+                        </div>
                       </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="reader-toggle-html-btn"
+                        onClick={() => setShowHtml((v) => !v)}
+                        className="px-2 py-1 rounded-lg border text-[11px] font-semibold hover:border-indigo-400"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        {showHtml ? 'Plain Text' : 'HTML'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const last = selectedThread.messages[selectedThread.messages.length - 1];
+                          setCompChannel('EMAIL');
+                          setCompAccountId(selectedThread.account.id);
+                          setCompTo(last?.fromEmail ?? '');
+                          setCompSubject(selectedThread.subject.startsWith('Re:') ? selectedThread.subject : `Re: ${selectedThread.subject}`);
+                          setCompInstruction(`Reply professionally to: ${last?.latestVisibleText?.slice(0, 180) ?? selectedThread.subject}`);
+                          setActiveTab('composer');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-bold"
+                      >
+                        <Reply className="w-3 h-3" />
+                        <span>AI Reply</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompChannel('EMAIL');
+                          setCompAccountId(selectedThread.account.id);
+                          setCompSubject(`Fwd: ${selectedThread.subject}`);
+                          setCompBody(`\n\n--- Forwarded Message ---\n${selectedThread.messages[selectedThread.messages.length - 1]?.latestVisibleText ?? ''}`);
+                          setActiveTab('composer');
+                        }}
+                        title="Forward"
+                        className="p-1.5 rounded-lg border hover:border-indigo-400"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <Forward className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void updateThreadFlags(selectedThread.id, { isRead: false })}
+                        title="Mark unread"
+                        className="p-1.5 rounded-lg border hover:border-indigo-400"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <MailCheck className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void updateThreadFlags(selectedThread.id, { isArchived: true })}
+                        title="Archive"
+                        className="p-1.5 rounded-lg border hover:border-indigo-400"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <Archive className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Independently Scrolling Message & Intelligence Body */}
+                  <div
+                    data-testid="inbox-reader-scroll"
+                    className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden tazko-scroll p-4 space-y-3"
+                    style={{ background: 'var(--bg-app)' }}
+                  >
+                    {selectedThreadAlerts.length > 0 && (
+                      <div
+                        data-testid="contextual-thread-security-alert"
+                        className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 text-xs space-y-1"
+                      >
+                        <div className="font-extrabold">🚨 Contextual Email Security Warning</div>
+                        {selectedThreadAlerts.map((a, idx) => (
+                          <div key={idx} className="break-words">
+                            <strong>{a.alertType.replace(/_/g, ' ')}:</strong> {a.explanation}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {(selectedThread.intelligence.latestRequest || selectedThread.intelligence.deadlines?.length > 0) && (
+                      <div
+                        className="p-3 rounded-xl border text-xs space-y-1"
+                        style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent-border)' }}
+                      >
+                        <div className="font-bold" style={{ color: 'var(--accent)' }}>
+                          🧠 Email Thread Intelligence
+                        </div>
+                        {selectedThread.intelligence.latestRequest && (
+                          <div className="break-words">
+                            <strong>Latest Request:</strong> {selectedThread.intelligence.latestRequest}
+                          </div>
+                        )}
+                        {selectedThread.intelligence.deadlines?.length > 0 && (
+                          <div className="text-rose-700 font-semibold break-words">
+                            ⏰ Deadlines: {selectedThread.intelligence.deadlines.join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {selectedThread.messages.map((m) => (
+                      <article
+                        key={m.id}
+                        className="p-4 rounded-2xl border space-y-2.5 min-w-0 overflow-hidden"
+                        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] min-w-0">
+                          <div className="min-w-0 truncate">
+                            <strong>{m.fromName || m.fromEmail}</strong>{' '}
+                            <span style={{ color: 'var(--text-muted)' }}>&lt;{m.fromEmail}&gt;</span>
+                          </div>
+                          <span className="shrink-0 tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                            {new Date(m.receivedAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                          To: {(m.toRecipients ?? []).join(', ')}
+                          {m.ccRecipients?.length ? ` · CC: ${m.ccRecipients.join(', ')}` : ''}
+                        </div>
+                        {m.bodyHtmlSanitized && (showHtml || (!m.latestVisibleText?.trim() && !m.bodyPlain?.trim())) ? (
+                          <div className="w-full max-w-full overflow-hidden rounded-xl border" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <iframe
+                              title={`Sanitized email message ${m.id}`}
+                              sandbox=""
+                              referrerPolicy="no-referrer"
+                              srcDoc={buildConstrainedEmailHtmlDoc(m.bodyHtmlSanitized)}
+                              className="w-full max-w-full h-[460px] bg-white block"
+                            />
+                          </div>
+                        ) : (
+                          <div className="text-xs whitespace-pre-wrap font-sans leading-relaxed break-words [overflow-wrap:anywhere] max-w-full">
+                            {m.latestVisibleText || m.bodyPlain}
+                          </div>
+                        )}
+                        {m.hasQuotedContent && (
+                          <div className="text-[10px] px-2 py-0.5 rounded bg-amber-50 text-amber-800 inline-block">
+                            Quoted historical thread hidden from new-request extraction
+                          </div>
+                        )}
+                        {m.attachments.length > 0 && (
+                          <div className="pt-2 border-t flex flex-wrap gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                            {m.attachments.map((att) => (
+                              <div
+                                key={att.id}
+                                className="text-[11px] px-2.5 py-1.5 rounded-lg border flex items-center gap-2 max-w-full"
+                                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-subtle)' }}
+                              >
+                                <span className="truncate">📎 {att.filename}</span>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await apiFetch<{ summary: string }>(
+                                      `/api/v1/workspaces/${workspace.id}/email/attachments/${att.id}/summarize`,
+                                      { method: 'POST', workspaceId: workspace.id, body: JSON.stringify({}) },
+                                    );
+                                    qc.invalidateQueries({ queryKey: ['email-thread-detail', workspace.id, selectedThreadId] });
+                                    showToast(res.summary.slice(0, 140));
+                                  }}
+                                  className="text-indigo-600 font-bold hover:underline shrink-0"
+                                >
+                                  ✨ Summarize
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </article>
                     ))}
                   </div>
-                )}
-
-                {/* Thread Intelligence Summary */}
-                <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 text-xs space-y-1">
-                  <div className="font-bold text-indigo-800 dark:text-indigo-200">🧠 Email Thread Intelligence</div>
-                  {selectedThread.intelligence.latestRequest && (
-                    <div><strong>Latest Request:</strong> {selectedThread.intelligence.latestRequest}</div>
-                  )}
-                  {selectedThread.intelligence.deadlines?.length > 0 && (
-                    <div className="text-rose-700 font-semibold">⏰ Deadlines: {selectedThread.intelligence.deadlines.join(' · ')}</div>
-                  )}
                 </div>
-
-                {/* Messages */}
-                <div className="space-y-3 max-h-[380px] overflow-y-auto">
-                  {selectedThread.messages.map((m) => (
-                    <div key={m.id} className="p-3 rounded-xl border space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
-                      <div className="flex flex-wrap justify-between gap-2 text-[11px]">
-                        <div>
-                          <strong>{m.fromName || m.fromEmail}</strong>{' '}
-                          <span style={{ color: 'var(--text-muted)' }}>&lt;{m.fromEmail}&gt;</span>
-                        </div>
-                        <span style={{ color: 'var(--text-muted)' }}>{new Date(m.receivedAt).toLocaleString()}</span>
-                      </div>
-                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        To: {(m.toRecipients ?? []).join(', ')}{m.ccRecipients?.length ? ` · CC: ${m.ccRecipients.join(', ')}` : ''}
-                      </div>
-                      {showHtml && m.bodyHtmlSanitized ? (
-                        <iframe
-                          title={`Sanitized email message ${m.id}`}
-                          sandbox=""
-                          referrerPolicy="no-referrer"
-                          srcDoc={`<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.5;margin:8px;color:#111827;word-break:break-word;}</style></head><body>${m.bodyHtmlSanitized}</body></html>`}
-                          className="w-full min-h-[160px] rounded border bg-white"
-                          style={{ borderColor: 'var(--border-subtle)' }}
-                        />
-                      ) : (
-                        <pre className="text-xs whitespace-pre-wrap font-sans leading-relaxed">{m.latestVisibleText}</pre>
-                      )}
-                      {m.hasQuotedContent && (
-                        <div className="text-[10px] px-2 py-0.5 rounded bg-amber-50 text-amber-800 inline-block">
-                          Quoted historical thread hidden from new-request extraction
-                        </div>
-                      )}
-                      {m.attachments.length > 0 && (
-                        <div className="pt-2 border-t flex flex-wrap gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
-                          {m.attachments.map((att) => (
-                            <div key={att.id} className="text-[11px] px-2.5 py-1.5 rounded-lg border flex items-center gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
-                              <span>📎 {att.filename}</span>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await apiFetch<{ summary: string }>(
-                                    `/api/v1/workspaces/${workspace.id}/email/attachments/${att.id}/summarize`,
-                                    { method: 'POST', workspaceId: workspace.id, body: JSON.stringify({}) },
-                                  );
-                                  qc.invalidateQueries({ queryKey: ['email-thread-detail', workspace.id, selectedThreadId] });
-                                  showToast(res.summary.slice(0, 140));
-                                }}
-                                className="text-indigo-600 font-bold hover:underline"
-                              >
-                                ✨ Summarize
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
+              )}
+            </section>
+          )}
         </div>
       )}
 
+      {/* TAB 2+: SCROLLABLE CONTENT AREA FOR COMPOSER, ACCOUNTS, DNA, QUEUE, CALENDAR & VAULT */}
+      {activeTab !== 'inbox' && activeTab !== 'executive' && (
+        <div className="flex-1 min-h-0 overflow-y-auto tazko-scroll p-4 sm:p-5">
+          <div className="max-w-[1480px] mx-auto space-y-4">
       {/* TAB 2: CHANNEL-ADAPTIVE SMART COMPOSER */}
       {activeTab === 'composer' && (
         <div className="tazko-card p-4 space-y-4" data-testid="channel-adaptive-composer">
@@ -1375,15 +1768,6 @@ export function SmartEmailAndDnaView({
         </div>
       )}
 
-      {activeTab === 'executive' && (
-        <PersonalMailView
-          workspace={workspace}
-          activeTab="inbox"
-          onOpenVoice={() => onOpenVoice?.()}
-          embeddedInPro
-        />
-      )}
-
       {activeTab === 'calendar' && (
         <PersonalMailView
           workspace={workspace}
@@ -1400,6 +1784,20 @@ export function SmartEmailAndDnaView({
           onOpenVoice={() => onOpenVoice?.()}
           embeddedInPro
         />
+      )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'executive' && (
+        <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+          <PersonalMailView
+            workspace={workspace}
+            activeTab="inbox"
+            onOpenVoice={() => onOpenVoice?.()}
+            embeddedInPro
+          />
+        </div>
       )}
     </div>
   );

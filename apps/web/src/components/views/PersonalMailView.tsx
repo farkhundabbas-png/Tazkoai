@@ -32,11 +32,13 @@ export function PersonalMailView({
     if (onNavigateTab) onNavigateTab(tab);
   };
 
+  const isInbox = activeTab === 'inbox';
+
   return (
     <div
       data-testid={`personal-mail-view-${activeTab}`}
       data-embedded-in-pro={embeddedInPro ? 'true' : 'false'}
-      className="space-y-6"
+      className={isInbox ? 'flex-1 h-full min-h-0 min-w-0 flex flex-col overflow-hidden' : 'space-y-6'}
     >
       {activeTab === 'talk' && (
         <MailTalkView
